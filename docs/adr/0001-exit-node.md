@@ -158,6 +158,22 @@ What this says about pauses:
 - Spawning the two directions as separate tasks: 1.0–1.9 Gbit/s and pings up to 75 ms under load,
   so it was reverted.
 
+### Second pass (2026-12-18): fail-over and the peer API
+
+Same bench, fork `exit-next` with `runtime-routes` and `peerapi-dns`, the Go client from main.
+
+| | taillightd |
+|---|---|
+| new node, uplink targets not answering | offers nothing; offered 25 s after they answer (3 good rounds) |
+| restart with its key file | offers again at once, before the first uplink round |
+| uplink cut: exit routes gone from the client's netmap | 6.4, 8.0 s (2 rounds of 5 s) |
+| uplink back: exit routes in the client's netmap again | 15.3, 14.5 s (3 rounds) |
+| DoH `GET /dns-query` from the client | 200, `application/dns-message`, right answer |
+| Go client's own resolver (`tailscale dns query`, `dig @100.100.100.100`) | chose `http://<exit>:5252/dns-query` by itself; 6 of 6 answered |
+| TCP upload / download, 1 stream | 2.31 / 1.45 Gbit/s; 4 streams 2.04 / 1.57; IPv6 download 1.50 |
+| call-like UDP, 15 s | 0 lost, p99 10 ms |
+| restart gap in a call-like flow | 2.4, 7.5, 7.4 s (unchanged) |
+
 ## Gaps in the fork, and the plan
 
 | # | Gap | Needed for | Plan |
@@ -165,7 +181,7 @@ What this says about pauses:
 | 1 | Raw packets in and out of a node | everything | ts-app's `packet-overlay` (5c97bbf), merged here; needs to go into the fork's `main` |
 | 2 | Offering routes (`HostInfo.RoutableIPs`) | being an exit node | **built**: branch `advertise-routes` (7a0e197, off `.18`), port of Go's `Prefs.AdvertiseRoutes`; tests in `ts_control` and `ts_runtime` |
 | 2b | Changing the offered routes while running | withdrawing the exit routes when the uplink fails | **built**: branch `runtime-routes` (5af80ca, on `advertise-routes`), `Device::set_advertised_routes`; the routes are shared with the control actor, so a withdrawal outlives reconnects; test in `ts_runtime` |
-| 3 | Peer API with DoH at `/dns-query`, `Hostinfo.Services` (`peerapi4`, `peerapi6`, `peerapi-dns-proxy`), the filter letting peer-API traffic through, and a filter query for Go's access check (`CheckTCP(peer, 0.0.0.0, 53)`) | **Go clients' DNS.** From reading Go: a client whose exit node reports capability ≥ 26 sends all DNS to that node's DoH URL (`exitNodeCanProxyDNS`). Without a peer API that URL is broken. Taillight sends plain DNS through the exit node, which works now | **built**: fork branch `peerapi-dns` (on `runtime-routes`): `Config::peer_api_port`, the services, the exemption (new TCP connections to the node's own addresses at that port only) and `Device::allows_tcp`; tests in `ts_control`, `ts_dataplane` and an end-to-end `ts_runtime` test (a peer whose rules open only port 53 reaches the peer API and nothing else). The DoH server is in taillightd (`src/doh.rs`). Still to measure with a Go client in the bench |
+| 3 | Peer API with DoH at `/dns-query`, `Hostinfo.Services` (`peerapi4`, `peerapi6`, `peerapi-dns-proxy`), the filter letting peer-API traffic through, and a filter query for Go's access check (`CheckTCP(peer, 0.0.0.0, 53)`) | **Go clients' DNS.** From reading Go: a client whose exit node reports capability ≥ 26 sends all DNS to that node's DoH URL (`exitNodeCanProxyDNS`). Without a peer API that URL is broken. Taillight sends plain DNS through the exit node, which works now | **built**: fork branch `peerapi-dns` (on `runtime-routes`): `Config::peer_api_port`, the services, the exemption (new TCP connections to the node's own addresses at that port only) and `Device::allows_tcp`; tests in `ts_control`, `ts_dataplane` and an end-to-end `ts_runtime` test (a peer whose rules open only port 53 reaches the peer API and nothing else). The DoH server is in taillightd (`src/doh.rs`). Measured with Go's client (second pass) |
 | 4 | Recovery after the exit node restarts (5.3 s of drops) | the restart pause | option A, Go's behaviour only: shorten our start (bring the TUN and table up from the last addresses before control answers). Option B, not in Go: when a known peer sends to an unknown session, start a handshake to it at once (rate-limited). B removes most of the 5.3 s, but it is new behaviour. **Needs the user's decision** |
 | 5 | Throughput (a third of Go's) | busy exit nodes | port Go's TUN offloads (`tstun` with virtio-net headers, TSO split), UDP GSO/GRO in the underlay sockets, and batched crypto across cores, as separate change sets |
 | 6 | The node's runtime does not end on its own after `Device::shutdown` | clean restarts | worked around with `shutdown_timeout`; upstream PR 470 ("don't panic on runtime shutdown") is related; look at it in the fork |
@@ -182,8 +198,7 @@ Not gaps: the packet filter already applies the tailnet's rules to forwarded pac
 - Linux egress needs root (TUN, nftables, sysctls), as Go's does.
 - The tailnet's policy must allow clients `autogroup:internet` and approve the node's routes
   (or an `autoApprovers` rule for its tag).
-- Go clients' DNS goes through the peer API once it is measured in the bench; until then,
-  only Taillight clients should use this exit node.
+- Go clients' DNS goes through the peer API (measured in the bench with Go's client).
 - The tailnet's rules decide who may use the DNS proxy, as in Go: a client allowed
   `autogroup:internet` is allowed it.
 - Post-quantum only: clients older than upstream 1.106, or with hybrid handshakes turned off by

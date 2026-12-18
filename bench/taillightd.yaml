@@ -7,3 +7,11 @@ tun:
   name: taillight0
   mtu: 1280
 clamp_mss: true
+uplink:
+  targets: ["203.0.113.80:80", "[2001:db8:80::80]:80"]
+  interval_secs: 5
+  timeout_secs: 2
+  down_after: 2
+  up_after: 3
+peer_api:
+  port: 5252

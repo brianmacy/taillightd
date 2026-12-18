@@ -46,7 +46,9 @@ admin console (or with an `autoApprovers` rule).
 
 `bench/` sets up a Linux VM with three network namespaces, a private headscale and DERP
 server, Go's `tailscaled` as the client, and either taillightd or Go's `tailscaled` as the
-exit node: `topo.sh`, `client-up.sh`, `go-exit-up.sh`, `measure.sh`, `restart-gap.sh`.
+exit node: `topo.sh`, `client-up.sh`, `go-exit-up.sh`, `measure.sh`, `restart-gap.sh`,
+`uplink-failover.sh` (withdrawal and re-offer times) and `dns-check.sh` (Go clients' DNS
+through the peer API, with `dnsserver.py` as the "internet's" name server).
 
 ## Checks
 
