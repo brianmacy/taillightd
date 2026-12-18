@@ -10,11 +10,13 @@ out of the tailnet into a TUN device, and lets the kernel forward and NAT them, 
 
 ## Status
 
-First pass: forwards IPv4 and IPv6 for clients, measured against Go's exit node in a private
-bench. Post-quantum only: built without `classical-fallback`, checked at compile time, so
-upstream clients older than 1.106, or with hybrid handshakes turned off by policy, can't
-connect. Before real use, see the gaps in the ADR; in particular Go clients' DNS needs the peer
-API (gap 3).
+Forwards IPv4 and IPv6 for clients, measured against Go's exit node in a private bench. It
+offers the exit routes only while it can forward and reach the internet, and withdraws them
+when its uplink fails, so that clients choose another exit node. It answers Go clients' DNS
+through the peer API, as Go's exit nodes do. Post-quantum only: built without
+`classical-fallback`, checked at compile time, so upstream clients older than 1.106, or with
+hybrid handshakes turned off by policy, can't connect. Before real use, see the gaps in the
+ADR.
 
 ## Build
 
@@ -22,7 +24,8 @@ API (gap 3).
 cargo build --release
 ```
 
-The prototype builds against `../tsr-exit-fork` (branch `exit-next`). The feature
+The prototype builds against `../tsr-exit-fork` (branch `exit-next`, which merges the fork
+change sets `packet-overlay`, `advertise-routes`, `runtime-routes` and `peerapi-dns`). The feature
 `insecure-bench-control` is only for the bench's plain-HTTP headscale.
 
 ## Install (Linux, systemd)

@@ -78,6 +78,29 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
     which Go uses in its Kubernetes egress; cheap insurance against PMTU black holes);
   - **masquerade** of everything that leaves through another interface.
 - Forwarding sysctls are turned on if they are off (Go only warns; this machine has no other job).
+- **Offer only what works** (fail-over): Taillight drops a candidate exit node that does not
+  offer both default routes, and Go clients can't choose one. So:
+  - a new node offers nothing until the TUN, routes and nftables table are up; a node that
+    cannot set them up (no TUN, no netfilter to NAT with, as on the JetKVM) stays in the tailnet,
+    offers nothing, and tries again every `uplink.interval_secs`;
+  - a node restarting with its key file keeps offering through the restart, so that clients
+    don't leave it for those few seconds;
+  - the **uplink** is checked every 5 s with TCP connections to configured addresses (any one
+    answering is enough). After 2 failed rounds the exit routes are withdrawn, and offered again
+    after 3 good ones; subnet routes stay. The change reaches control in a map request at once
+    (fork change set `runtime-routes`, `Device::set_advertised_routes`). Withdrawing doesn't
+    replace the clients' own health checks (Taillight's notice a dead node within 5–7 s); it
+    keeps them from choosing or failing back to a node that cannot reach the internet.
+- **Peer API with DNS** (Go's `peerapi`): a Go client whose exit node offers
+  `peerapi-dns-proxy` sends it *all* its DNS queries as DoH (`/dns-query`), so names resolve as
+  they do where the traffic leaves, which matters for services that pick a server by the
+  resolver's location. taillightd serves it on both tailnet addresses (`peer_api.port`) with
+  the machine's resolvers (`resolv.conf`; UDP, TCP when cut short, next resolver after 2 s,
+  5 s in all), and answers peers that the tailnet's rules let reach the internet (Go's check,
+  `CheckTCP(peer, 0.0.0.0 or 2000::, 53)`, through `Device::allows_tcp`). The fork reports the
+  services and lets new connections to the port past the rules, as Go's `tstun`
+  (change set `peerapi-dns`). A node that cannot listen or read its resolvers offers nothing,
+  as a Go client told of a broken peer API loses DNS.
 - Both directions are pumped on one task. Spreading them over two tasks was slower in the bench
   (see below).
 
@@ -85,7 +108,8 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
 
 YAML, `config/taillightd.example.yaml`: key file, optional auth-key file (first sign-in only),
 control URL, hostname, tags, `exit_node`, extra `advertise_routes`, `tun.name`, `tun.mtu`
-(1280 by default, as Tailscale), `clamp_mss`. `taillightd check <file>` validates it.
+(1280 by default, as Tailscale), `clamp_mss`, `uplink` (targets, interval, timeout, rounds
+to go down and up) and `peer_api` (port, `resolv_conf`). `taillightd check <file>` validates it.
 
 ### Supervision
 
@@ -140,11 +164,13 @@ What this says about pauses:
 |---|---|---|---|
 | 1 | Raw packets in and out of a node | everything | ts-app's `packet-overlay` (5c97bbf), merged here; needs to go into the fork's `main` |
 | 2 | Offering routes (`HostInfo.RoutableIPs`) | being an exit node | **built**: branch `advertise-routes` (7a0e197, off `.18`), port of Go's `Prefs.AdvertiseRoutes`; tests in `ts_control` and `ts_runtime` |
-| 3 | Peer API with DoH at `/dns-query`, `Hostinfo.Services` (`peerapi4`, `peerapi6`, `peerapi-dns-proxy`), the filter letting peer-API traffic through, and a filter query for Go's access check (`CheckTCP(peer, 0.0.0.0, 53)`) | **Go clients' DNS.** From reading Go: a client whose exit node reports capability ≥ 26 sends all DNS to that node's DoH URL (`exitNodeCanProxyDNS`). Without a peer API that URL is broken. Taillight sends plain DNS through the exit node, which works now | next change set, `peerapi-dns`; port of `peerapi.go` `handleDNSQuery`, `dohQuery`, `isPeerAPIDNSAllowed`, and `tstun` `wrap.go`'s peer-API exemption. Must land before any Go client (the colleague's, if official) uses the node |
+| 2b | Changing the offered routes while running | withdrawing the exit routes when the uplink fails | **built**: branch `runtime-routes` (5af80ca, on `advertise-routes`), `Device::set_advertised_routes`; the routes are shared with the control actor, so a withdrawal outlives reconnects; test in `ts_runtime` |
+| 3 | Peer API with DoH at `/dns-query`, `Hostinfo.Services` (`peerapi4`, `peerapi6`, `peerapi-dns-proxy`), the filter letting peer-API traffic through, and a filter query for Go's access check (`CheckTCP(peer, 0.0.0.0, 53)`) | **Go clients' DNS.** From reading Go: a client whose exit node reports capability ≥ 26 sends all DNS to that node's DoH URL (`exitNodeCanProxyDNS`). Without a peer API that URL is broken. Taillight sends plain DNS through the exit node, which works now | **built**: fork branch `peerapi-dns` (on `runtime-routes`): `Config::peer_api_port`, the services, the exemption (new TCP connections to the node's own addresses at that port only) and `Device::allows_tcp`; tests in `ts_control`, `ts_dataplane` and an end-to-end `ts_runtime` test (a peer whose rules open only port 53 reaches the peer API and nothing else). The DoH server is in taillightd (`src/doh.rs`). Still to measure with a Go client in the bench |
 | 4 | Recovery after the exit node restarts (5.3 s of drops) | the restart pause | option A, Go's behaviour only: shorten our start (bring the TUN and table up from the last addresses before control answers). Option B, not in Go: when a known peer sends to an unknown session, start a handshake to it at once (rate-limited). B removes most of the 5.3 s, but it is new behaviour. **Needs the user's decision** |
 | 5 | Throughput (a third of Go's) | busy exit nodes | port Go's TUN offloads (`tstun` with virtio-net headers, TSO split), UDP GSO/GRO in the underlay sockets, and batched crypto across cores, as separate change sets |
 | 6 | The node's runtime does not end on its own after `Device::shutdown` | clean restarts | worked around with `shutdown_timeout`; upstream PR 470 ("don't panic on runtime shutdown") is related; look at it in the fork |
 | 7 | Netmon: the host's LANs are read once at start | guest Wi-Fi on hosts whose addresses change | recompute on the fork's netmon changes |
+| 9 | The peer API's DNS answers every name; Go refuses names in the netmap's `DNS.ExitNodeFilteredSet` and lets the node's own untagged user in without the rule check | Go parity | small: surface `ExitNodeFilteredSet` in the fork's state update. Clients resolve their tailnet's names themselves, so these queries rarely reach the node |
 | 8 | Docker or another firewall with a `drop` policy on `FORWARD` | hosts that run more than this | Go inserts jump rules into `FORWARD`; port that if the egress host needs it |
 
 Not gaps: the packet filter already applies the tailnet's rules to forwarded packets;
@@ -156,6 +182,9 @@ Not gaps: the packet filter already applies the tailnet's rules to forwarded pac
 - Linux egress needs root (TUN, nftables, sysctls), as Go's does.
 - The tailnet's policy must allow clients `autogroup:internet` and approve the node's routes
   (or an `autoApprovers` rule for its tag).
-- Until gap 3 is closed, only Taillight clients should use this exit node.
+- Go clients' DNS goes through the peer API once it is measured in the bench; until then,
+  only Taillight clients should use this exit node.
+- The tailnet's rules decide who may use the DNS proxy, as in Go: a client allowed
+  `autogroup:internet` is allowed it.
 - Post-quantum only: clients older than upstream 1.106, or with hybrid handshakes turned off by
   the tailnet's policy, cannot use this exit node; they need another exit node or an update.
