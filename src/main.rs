@@ -107,7 +107,6 @@ async fn start_device(config: &Config) -> anyhow::Result<Device> {
     // Room for bursts: an exit node carries everybody's traffic.
     ts.udp_buffer_size = 7 << 20;
     ts.udp_message_count = 4096;
-    ts.peer_api_port = config.peer_api.as_ref().map(|api| api.port);
 
     let auth_key = match &config.auth_key_file {
         Some(path) if path.exists() => Some(
@@ -236,6 +235,8 @@ async fn start_peer_api(
             .with_context(|| format!("listening on {ip} port {}", api.port))?;
         servers.spawn(doh::serve(listener, resolvers.clone(), access.clone()));
     }
+    // Only now that it listens: clients that are told of it send it all their DNS.
+    device.set_peerapi_port(Some(api.port)).await?;
     Ok(Box::pin(async move {
         match servers.join_next().await {
             Some(result) => result?,
