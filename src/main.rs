@@ -12,6 +12,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 
 mod config;
+mod doh;
 mod firewall;
 mod forward;
 mod host;
@@ -67,7 +68,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
 
-    let device = start_device(&config).await?;
+    let device = Arc::new(start_device(&config).await?);
     let result = tokio::select! {
         result = serve(&config, &device) => result,
         _ = terminate.recv() => Ok(()),
@@ -106,6 +107,7 @@ async fn start_device(config: &Config) -> anyhow::Result<Device> {
     // Room for bursts: an exit node carries everybody's traffic.
     ts.udp_buffer_size = 7 << 20;
     ts.udp_message_count = 4096;
+    ts.peer_api_port = config.peer_api.as_ref().map(|api| api.port);
 
     let auth_key = match &config.auth_key_file {
         Some(path) if path.exists() => Some(
@@ -123,7 +125,7 @@ async fn start_device(config: &Config) -> anyhow::Result<Device> {
     Ok(device)
 }
 
-async fn serve(config: &Config, device: &Device) -> anyhow::Result<()> {
+async fn serve(config: &Config, device: &Arc<Device>) -> anyhow::Result<()> {
     // The addresses come with the first netmap, after sign-in.
     let (v4, v6) = loop {
         match (device.ipv4_addr().await, device.ipv6_addr().await) {
@@ -135,9 +137,19 @@ async fn serve(config: &Config, device: &Device) -> anyhow::Result<()> {
 
     // A machine that cannot forward (no TUN, no netfilter to NAT with) must not be offered:
     // clients would lose the internet through it. It stays in the tailnet and tries again.
-    let tun = loop {
+    let (tun, peer_api) = loop {
         match set_up_forwarding(config, v4, v6).await {
-            Ok(tun) => break tun,
+            Ok(tun) => match start_peer_api(config, device, v4, v6).await {
+                Ok(peer_api) => break (tun, peer_api),
+                Err(e) => {
+                    tracing::error!(
+                        error = format!("{e:#}"),
+                        "cannot answer DNS; offering nothing"
+                    );
+                    offer(device, Vec::new()).await?;
+                    tokio::time::sleep(config.uplink.interval()).await;
+                }
+            },
             Err(e) => {
                 tracing::error!(error = format!("{e:#}"), "cannot forward; offering nothing");
                 offer(device, Vec::new()).await?;
@@ -171,6 +183,7 @@ async fn serve(config: &Config, device: &Device) -> anyhow::Result<()> {
         result = up => result.context("tun to tailnet"),
         result = down => result.context("tailnet to tun"),
         result = watch_uplink(config, device) => result.context("watching the uplink"),
+        result = peer_api => result.context("the peer api"),
         () = report => unreachable!(),
     }
 }
@@ -195,6 +208,55 @@ async fn set_up_forwarding(
     tracing::info!(lan = ?rules.lan, "clients cannot reach these through the default route");
     rules.apply().await?;
     Ok(tun)
+}
+
+/// Listens for the peer API's DNS queries on both tailnet addresses. Clients are told the port
+/// whether it answers or not, and a Go client that cannot reach it loses DNS, so a node that
+/// cannot serve it must not be offered.
+async fn start_peer_api(
+    config: &Config,
+    device: &Arc<Device>,
+    v4: std::net::Ipv4Addr,
+    v6: std::net::Ipv6Addr,
+) -> anyhow::Result<std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>> {
+    let Some(api) = &config.peer_api else {
+        return Ok(Box::pin(std::future::pending()));
+    };
+    let resolvers: Arc<[std::net::SocketAddr]> = doh::resolvers_in(&api.resolv_conf)?.into();
+    tracing::info!(
+        port = api.port,
+        ?resolvers,
+        "answering DNS for exit node clients"
+    );
+    let access = Arc::new(Rules(device.clone()));
+    let mut servers = tokio::task::JoinSet::new();
+    for ip in [std::net::IpAddr::from(v4), v6.into()] {
+        let listener = tokio::net::TcpListener::bind((ip, api.port))
+            .await
+            .with_context(|| format!("listening on {ip} port {}", api.port))?;
+        servers.spawn(doh::serve(listener, resolvers.clone(), access.clone()));
+    }
+    Ok(Box::pin(async move {
+        match servers.join_next().await {
+            Some(result) => result?,
+            None => Ok(()),
+        }
+    }))
+}
+
+/// The tailnet's rules decide who may ask, as in Go.
+struct Rules(Arc<Device>);
+
+impl doh::Access for Rules {
+    async fn allows(&self, peer: std::net::IpAddr) -> bool {
+        match self.0.allows_tcp(peer, doh::internet(peer), 53).await {
+            Ok(allowed) => allowed,
+            Err(e) => {
+                tracing::warn!(%peer, error = %e, "asking the rules about a DNS query");
+                false
+            }
+        }
+    }
 }
 
 /// Offers the exit routes while the uplink works and withdraws them while it doesn't, so that

@@ -14,6 +14,11 @@ tailscale = { path = "../tsr-exit-fork" }
 # is in the fork's main, `tailscale::POST_QUANTUM_ONLY` takes its place.
 ts_tunnel = { path = "../tsr-exit-fork/crates/net/protocol/ts_tunnel" }
 anyhow = "1"
+base64 = "0.22"
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 ipnet = { version = "2.12", features = ["serde"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

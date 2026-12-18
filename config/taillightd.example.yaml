@@ -44,3 +44,12 @@ uplink:
   # they are offered again.
   down_after: 2
   up_after: 3
+
+# The peer API, as Go's: Go clients that use this node as their exit node send it all their DNS
+# queries, so that names resolve as they do where the traffic leaves. Clients find the port in
+# the netmap, and the tailnet's rules must let them reach the internet. Leave out to have none;
+# Go clients then ask their own resolvers.
+peer_api:
+  port: 5252
+  # The name servers it asks.
+  resolv_conf: /etc/resolv.conf

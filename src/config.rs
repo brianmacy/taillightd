@@ -34,6 +34,25 @@ pub struct Config {
     pub clamp_mss: bool,
     #[serde(default)]
     pub uplink: Uplink,
+    #[serde(default)]
+    pub peer_api: Option<PeerApi>,
+}
+
+/// The peer API, through which Go clients of an exit node send it their DNS queries.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerApi {
+    /// Its TCP port on the node's tailnet addresses.
+    pub port: u16,
+    /// Where the name servers to ask are.
+    #[serde(default = "PeerApi::default_resolv_conf")]
+    pub resolv_conf: PathBuf,
+}
+
+impl PeerApi {
+    fn default_resolv_conf() -> PathBuf {
+        "/etc/resolv.conf".into()
+    }
 }
 
 /// How the node finds out whether it can reach the internet, to stop offering the exit routes
@@ -167,6 +186,9 @@ impl Config {
         if uplink.down_after == 0 || uplink.up_after == 0 {
             bail!("uplink.down_after and uplink.up_after must be above 0");
         }
+        if self.peer_api.as_ref().is_some_and(|api| api.port == 0) {
+            bail!("peer_api.port must be above 0: clients find it in the netmap");
+        }
         if !self.exit_node && self.advertise_routes.is_empty() {
             bail!("nothing to offer: set `exit_node: true` or `advertise_routes`");
         }
@@ -211,6 +233,9 @@ mod tests {
         );
         assert_eq!(config.uplink.targets.len(), 3);
         assert_eq!(config.uplink.interval(), Duration::from_secs(5));
+        let peer_api = config.peer_api.unwrap();
+        assert_eq!(peer_api.port, 5252);
+        assert_eq!(peer_api.resolv_conf, Path::new("/etc/resolv.conf"));
     }
 
     #[test]
@@ -243,6 +268,7 @@ mod tests {
             ("down_after: 2", "down_after: 0"),
             ("timeout_secs: 2", "timeout_secs: 9"),
             ("interval_secs: 5", "interval_secs: 0"),
+            ("port: 5252", "port: 0"),
         ] {
             let text = EXAMPLE.replace(from, to);
             assert_ne!(text, EXAMPLE, "{from}");
