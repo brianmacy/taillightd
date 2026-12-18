@@ -9,10 +9,34 @@ client side Taillight already fails over between exit nodes and carries the fork
 daemon replaces upstream Go `tailscaled` on the egress machine, so that the exit node's side is
 our code too, and so that we can find out which pauses the exit node causes.
 
+It should also help with post-quantum security (the user's goal): with our code on both ends,
+Taillight and taillightd, the whole hop from client to egress uses only hybrid post-quantum
+WireGuard handshakes.
+
 Rules it follows: Rust only, no embedded Go; ported from Tailscale's BSD Go code where Go has the
 behaviour; config in YAML; `unsafe` only where unavoidable, with `// SAFETY:` comments.
 
 ## Decision
+
+### Requirement: post-quantum only
+
+taillightd is built without the fork's `classical-fallback` feature, so its node uses only the
+hybrid post-quantum handshake, the fork's default since `.14`. This is enforced, not just a
+default: `main.rs` asserts `ts_tunnel::POST_QUANTUM_ONLY` at compile time, and the build fails if
+any crate turns `classical-fallback` on (Cargo would turn it on for the whole program). Once
+ts-app's `pq-flag` is in the fork's `main`, `tailscale::POST_QUANTUM_ONLY` replaces the direct
+`ts_tunnel` dependency.
+
+Clients that cannot use the node, and get no connection at all (the fork logs a warning for
+each):
+
+- upstream Tailscale clients older than 1.106, which have no hybrid handshake;
+- upstream clients of any version for which the tailnet's policy turns hybrid handshakes off;
+- anything else that only speaks classical WireGuard (for example plain WireGuard peers).
+
+Taillight on the fork, and current upstream clients with the policy's default, connect. The
+bench's client, Go `tailscaled` from main, connected to the post-quantum-only node, so every
+number below was measured with hybrid handshakes.
 
 ### Platforms
 
@@ -133,3 +157,5 @@ Not gaps: the packet filter already applies the tailnet's rules to forwarded pac
 - The tailnet's policy must allow clients `autogroup:internet` and approve the node's routes
   (or an `autoApprovers` rule for its tag).
 - Until gap 3 is closed, only Taillight clients should use this exit node.
+- Post-quantum only: clients older than upstream 1.106, or with hybrid handshakes turned off by
+  the tailnet's policy, cannot use this exit node; they need another exit node or an update.

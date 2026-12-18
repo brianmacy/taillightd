@@ -10,6 +10,9 @@ publish = false
 # The prototype builds against a local checkout of the fork's `exit-next` branch. Once the fork's
 # change sets are tagged, this becomes a git dependency on that tag.
 tailscale = { path = "../tsr-exit-fork" }
+# Only for its `POST_QUANTUM_ONLY`, which main.rs checks at compile time. Once ts-app's `pq-flag`
+# is in the fork's main, `tailscale::POST_QUANTUM_ONLY` takes its place.
+ts_tunnel = { path = "../tsr-exit-fork/crates/net/protocol/ts_tunnel" }
 anyhow = "1"
 ipnet = { version = "2.12", features = ["serde"] }
 libc = "0.2"

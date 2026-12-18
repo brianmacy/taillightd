@@ -19,6 +19,13 @@ mod tun;
 
 use config::Config;
 
+// Post-quantum only (ADR 0001): the build fails if anything turns on the fork's
+// `classical-fallback` feature, which Cargo would turn on for the whole program.
+const _: () = assert!(
+    ts_tunnel::POST_QUANTUM_ONLY,
+    "taillightd must be built without classical-fallback"
+);
+
 const USAGE: &str = "usage: taillightd run <config.yaml> | taillightd check <config.yaml>";
 
 fn main() -> anyhow::Result<()> {

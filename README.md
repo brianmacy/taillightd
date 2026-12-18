@@ -11,7 +11,9 @@ out of the tailnet into a TUN device, and lets the kernel forward and NAT them, 
 ## Status
 
 First pass: forwards IPv4 and IPv6 for clients, measured against Go's exit node in a private
-bench. Before real use, see the gaps in the ADR; in particular Go clients' DNS needs the peer
+bench. Post-quantum only: built without `classical-fallback`, checked at compile time, so
+upstream clients older than 1.106, or with hybrid handshakes turned off by policy, can't
+connect. Before real use, see the gaps in the ADR; in particular Go clients' DNS needs the peer
 API (gap 3).
 
 ## Build
