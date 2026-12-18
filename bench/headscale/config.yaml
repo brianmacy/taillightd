@@ -1,0 +1,42 @@
+server_url: http://10.99.0.1:8080
+listen_addr: 10.99.0.1:8080
+metrics_listen_addr: 127.0.0.1:9090
+grpc_listen_addr: 127.0.0.1:50443
+grpc_allow_insecure: true
+noise:
+  private_key_path: /var/lib/headscale/noise_private.key
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+derp:
+  server:
+    enabled: false
+    region_id: 999
+    region_code: bench
+    region_name: Bench
+    stun_listen_addr: 10.99.0.1:3478
+    private_key_path: /var/lib/headscale/derp_server_private.key
+    automatically_add_embedded_derp_region: true
+    ipv4: 10.99.0.1
+  urls: []
+  paths: [/bench/hs/derp.yaml]
+  auto_update_enabled: false
+disable_check_updates: true
+ephemeral_node_inactivity_timeout: 30m
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+log:
+  level: info
+dns:
+  magic_dns: false
+  override_local_dns: false
+  nameservers:
+    global: []
+policy:
+  mode: file
+  path: /bench/hs/policy.json
+unix_socket: /var/run/headscale/headscale.sock
+unix_socket_permission: "0770"

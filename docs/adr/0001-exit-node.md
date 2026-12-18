@@ -1,0 +1,135 @@
+# ADR 0001: taillightd, an exit node on tailscale-rs
+
+Status: proposed, first pass built and measured (2026-12-18, ET).
+
+## Context
+
+The user and a colleague see long pauses on conference calls while using an exit node. On the
+client side Taillight already fails over between exit nodes and carries the fork's fixes. This
+daemon replaces upstream Go `tailscaled` on the egress machine, so that the exit node's side is
+our code too, and so that we can find out which pauses the exit node causes.
+
+Rules it follows: Rust only, no embedded Go; ported from Tailscale's BSD Go code where Go has the
+behaviour; config in YAML; `unsafe` only where unavoidable, with `// SAFETY:` comments.
+
+## Decision
+
+### Platforms
+
+| Platform | Forwarding | Status |
+|---|---|---|
+| **Linux** (first) | kernel: TUN device + nftables NAT, as Go's `tailscaled` on Linux | built, measured |
+| macOS | kernel: utun + `pf` NAT and `net.inet.ip.forwarding` (Internet Sharing's way) | later, if an egress Mac is wanted; same design, other `host`/`firewall` modules |
+| any, without root | userspace NAT (terminating flows, as Go's `--tun=userspace-networking`) | rejected |
+
+Kernel forwarding, because it is what Go does on Linux, and the kernel already gets the hard
+parts right: connection tracking for NAT (TCP, UDP, ICMP and ICMP errors of tracked flows),
+ICMP "fragmentation needed" / "packet too big" from the 1280-byte TUN MTU, IPv6 NAT, and flows
+that survive a restart of the daemon (conntrack keeps them). A userspace NAT would have to
+rebuild all of this on smoltcp, which reassembles only up to 1500 bytes and cannot fragment
+IPv6 (see the fork's `.18` notes); it would be slower and a new source of pauses.
+
+### Architecture
+
+```
+client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN taillight0 ──▶ kernel: forward,
+                      filter (ACLs), src check            100.64.0.0/10,     nftables: guest-Wi-Fi
+                                                           fd7a:…/48 routes   rule, MSS clamp,
+       ◀──────────────────────────────────────────────────────────────────── masquerade ─▶ internet
+```
+
+- The fork's node signs in, offers `0.0.0.0/0` and `::/0` (`HostInfo.RoutableIPs`), and, once
+  approved, gets them in its own `AllowedIPs`. Its inbound router then hands every packet that
+  passed WireGuard, the source check and the tailnet's packet filter to the **packet tunnel**
+  (ts-app's `packet-overlay`), and taillightd writes them to the TUN device.
+- Replies come back through the TUN device (routes for the tailnet's ranges point at it) and go
+  into the tailnet with `PacketSender::send`, which routes them to the client by its address.
+- One nftables table, `inet taillightd`, replaced as a whole in one transaction:
+  - **guest Wi-Fi** (Go's `shrinkDefaultRoute` and `removeFromDefaultRoute`): through the
+    default route, clients cannot reach the host's LAN subnets, private and link-local ranges,
+    multicast or the tailnet's own ranges, except subnets the node offers explicitly. Same set as
+    Go; tested in the bench (the directly attached "internet" subnet was unreachable until moved
+    one hop away);
+  - **MSS clamping** of forwarded SYNs to the route's MTU, both ways (Go's `ClampMSSToPMTU`,
+    which Go uses in its Kubernetes egress; cheap insurance against PMTU black holes);
+  - **masquerade** of everything that leaves through another interface.
+- Forwarding sysctls are turned on if they are off (Go only warns; this machine has no other job).
+- Both directions are pumped on one task. Spreading them over two tasks was slower in the bench
+  (see below).
+
+### Configuration
+
+YAML, `config/taillightd.example.yaml`: key file, optional auth-key file (first sign-in only),
+control URL, hostname, tags, `exit_node`, extra `advertise_routes`, `tun.name`, `tun.mtu`
+(1280 by default, as Tailscale), `clamp_mss`. `taillightd check <file>` validates it.
+
+### Supervision
+
+- Linux: systemd, `dist/taillightd.service`: `Restart=always`, `RestartSec=1`, state in
+  `/var/lib/taillightd`, capabilities limited to `CAP_NET_ADMIN`/`CAP_NET_RAW`, and
+  `dist/99-taillightd.conf` for the sysctls. Logs go to the journal (no ANSI colours).
+- macOS, if ever: a launchd daemon, as Porthole's `rdd`.
+- SIGTERM: remove the nftables table, stop the node (3 s limit), then the runtime (1 s limit:
+  some of the node's blocking tasks never end, and without the limit the process hung after
+  `ending`, found in the bench).
+
+## Measurements
+
+Bench: one Linux VM (Apple `container`, Kata 6.18 kernel, 4 vCPUs) on the user's MacBook,
+three network namespaces (client, exit, "internet"), a private headscale 0.29.8 and Go's
+`derper` with a self-signed certificate. Nothing touched the user's tailnet. The client is
+always Go's `tailscaled` (main, 2026-12-18); only the exit node changes. All CPU is shared, so
+the numbers compare the two exit nodes; they are not what a real machine gets. Scripts:
+`bench/`.
+
+| | taillightd (fork `.18` + 2 change sets) | Go `tailscaled` exit node |
+|---|---|---|
+| TCP upload, 1 / 4 streams | 2.29 / 2.39 Gbit/s (2nd run 2.30 / 2.33) | 6.31 / 5.52 Gbit/s |
+| TCP download, 1 / 4 streams | 1.58 / 1.76 Gbit/s (2nd run 1.54 / 1.73) | 6.05 / 6.03 Gbit/s |
+| TCP download over IPv6 | 1.66 Gbit/s | 5.71 Gbit/s |
+| ping, idle, avg / max | 1.4–1.8 / 18–28 ms | 1.6 / 10 ms |
+| ping during a download, avg / max | 3.8–4.1 / 8–9 ms | 2.4 / 6 ms |
+| call-like UDP (50 × 160 B/s, 15 s), loss / p99 RTT | 0 / 13–15 ms | 0 / 18 ms |
+| **gap in a call-like flow when the exit node restarts** | **7.6, 7.7, 8.1, 7.4 s** | **5.9, 1.4, 6.2, 1.8 s** |
+| control server down (20 s) | no packet lost | not measured |
+| control and DERP down (20 s) | no packet lost | not measured |
+
+Baseline without the tailnet in the same VM: 83 Gbit/s, 0.1 ms.
+
+What this says about pauses:
+
+- **Restart is the one measured pause the exit node causes**, for both implementations. Ours:
+  about 2 s until the new process is in the tailnet and forwarding, then about 5.3 s in which
+  it drops the client's packets ("session not found": they still use the old WireGuard session)
+  until the client's WireGuard retries its handshake. Go's restarted node waits for the same
+  retry; it is only faster to start. Flows themselves survive: conntrack keeps the NAT state.
+- Outages of control or DERP did not interrupt a flow on a direct path.
+- Throughput is a third of Go's, latency under load slightly higher. Both far exceed a call's
+  needs. Go's lead comes from TUN and UDP offloads (GSO/GRO), batching, and crypto on several
+  cores; ours copies each packet twice and moves it with one syscall.
+- Spawning the two directions as separate tasks: 1.0–1.9 Gbit/s and pings up to 75 ms under load,
+  so it was reverted.
+
+## Gaps in the fork, and the plan
+
+| # | Gap | Needed for | Plan |
+|---|---|---|---|
+| 1 | Raw packets in and out of a node | everything | ts-app's `packet-overlay` (5c97bbf), merged here; needs to go into the fork's `main` |
+| 2 | Offering routes (`HostInfo.RoutableIPs`) | being an exit node | **built**: branch `advertise-routes` (7a0e197, off `.18`), port of Go's `Prefs.AdvertiseRoutes`; tests in `ts_control` and `ts_runtime` |
+| 3 | Peer API with DoH at `/dns-query`, `Hostinfo.Services` (`peerapi4`, `peerapi6`, `peerapi-dns-proxy`), the filter letting peer-API traffic through, and a filter query for Go's access check (`CheckTCP(peer, 0.0.0.0, 53)`) | **Go clients' DNS.** From reading Go: a client whose exit node reports capability ≥ 26 sends all DNS to that node's DoH URL (`exitNodeCanProxyDNS`). Without a peer API that URL is broken. Taillight sends plain DNS through the exit node, which works now | next change set, `peerapi-dns`; port of `peerapi.go` `handleDNSQuery`, `dohQuery`, `isPeerAPIDNSAllowed`, and `tstun` `wrap.go`'s peer-API exemption. Must land before any Go client (the colleague's, if official) uses the node |
+| 4 | Recovery after the exit node restarts (5.3 s of drops) | the restart pause | option A, Go's behaviour only: shorten our start (bring the TUN and table up from the last addresses before control answers). Option B, not in Go: when a known peer sends to an unknown session, start a handshake to it at once (rate-limited). B removes most of the 5.3 s, but it is new behaviour. **Needs the user's decision** |
+| 5 | Throughput (a third of Go's) | busy exit nodes | port Go's TUN offloads (`tstun` with virtio-net headers, TSO split), UDP GSO/GRO in the underlay sockets, and batched crypto across cores, as separate change sets |
+| 6 | The node's runtime does not end on its own after `Device::shutdown` | clean restarts | worked around with `shutdown_timeout`; upstream PR 470 ("don't panic on runtime shutdown") is related; look at it in the fork |
+| 7 | Netmon: the host's LANs are read once at start | guest Wi-Fi on hosts whose addresses change | recompute on the fork's netmon changes |
+| 8 | Docker or another firewall with a `drop` policy on `FORWARD` | hosts that run more than this | Go inserts jump rules into `FORWARD`; port that if the egress host needs it |
+
+Not gaps: the packet filter already applies the tailnet's rules to forwarded packets;
+`.16` already lets ICMPv6 "packet too big" and fragments in; IPv6 forwarding and NAT work
+(measured above).
+
+## Consequences
+
+- Linux egress needs root (TUN, nftables, sysctls), as Go's does.
+- The tailnet's policy must allow clients `autogroup:internet` and approve the node's routes
+  (or an `autoApprovers` rule for its tag).
+- Until gap 3 is closed, only Taillight clients should use this exit node.

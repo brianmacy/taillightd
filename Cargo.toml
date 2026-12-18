@@ -1,0 +1,32 @@
+[package]
+name = "taillightd"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+description = "A Tailscale exit node built on tailscale-rs"
+publish = false
+
+[dependencies]
+# The prototype builds against a local checkout of the fork's `exit-next` branch. Once the fork's
+# change sets are tagged, this becomes a git dependency on that tag.
+tailscale = { path = "../tsr-exit-fork" }
+anyhow = "1"
+ipnet = { version = "2.12", features = ["serde"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "3.1"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = { version = "2", features = ["serde"] }
+# Only for the bench's private headscale, which serves plain HTTP. Never in a release build.
+ts_control = { path = "../tsr-exit-fork/crates/control_plane/ts_control", optional = true }
+
+[features]
+insecure-bench-control = ["dep:ts_control", "ts_control/insecure-keyfetch", "ts_control/insecure-derp"]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+# Its own workspace, apart from the Porthole workspace around it.
+[workspace]

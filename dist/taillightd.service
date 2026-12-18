@@ -1,0 +1,30 @@
+[Unit]
+Description=taillightd, a Tailscale exit node built on tailscale-rs
+Documentation=file:///usr/share/doc/taillightd/README.md
+Wants=network-online.target
+After=network-online.target nftables.service
+
+[Service]
+ExecStart=/usr/local/bin/taillightd run /etc/taillightd/taillightd.yaml
+ExecStartPre=/usr/local/bin/taillightd check /etc/taillightd/taillightd.yaml
+Restart=always
+RestartSec=1
+# The node stops within 3 s; the runtime gets 1 s more.
+TimeoutStopSec=10
+StateDirectory=taillightd
+StateDirectoryMode=0700
+ConfigurationDirectory=taillightd
+# It needs root for the TUN device, nftables and the forwarding sysctls, and nothing else.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+DeviceAllow=/dev/net/tun rw
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+ReadWritePaths=/proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv6/conf/all/forwarding
+
+[Install]
+WantedBy=multi-user.target
