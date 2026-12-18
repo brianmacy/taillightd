@@ -186,7 +186,7 @@ Same bench, fork `exit-next` with `runtime-routes` and `peerapi-dns`, the Go cli
 | 5 | Throughput (a third of Go's) | busy exit nodes | port Go's TUN offloads (`tstun` with virtio-net headers, TSO split), UDP GSO/GRO in the underlay sockets, and batched crypto across cores, as separate change sets |
 | 6 | The node's runtime does not end on its own after `Device::shutdown` | clean restarts | worked around with `shutdown_timeout`; upstream PR 470 ("don't panic on runtime shutdown") is related; look at it in the fork |
 | 7 | Netmon: the host's LANs are read once at start | guest Wi-Fi on hosts whose addresses change | recompute on the fork's netmon changes |
-| 9 | The peer API's DNS answers every name; Go refuses names in the netmap's `DNS.ExitNodeFilteredSet` and lets the node's own untagged user in without the rule check | Go parity | small: surface `ExitNodeFilteredSet` in the fork's state update. Clients resolve their tailnet's names themselves, so these queries rarely reach the node |
+| 9 | The peer API's DNS answered every name; Go refuses names in the netmap's `DNS.ExitNodeFilteredSet` | Go parity | **built**: fork branch `exit-dns-filter` (aa1508e, on `peerapi-dns`): `StateUpdate::exit_node_filtered_set` and `Device::exit_node_dns_allows` (Go's matching: exact names, dot-prefixed suffixes, everything refused before the first netmap); taillightd answers a filtered name with `REFUSED` and the question, as Go. Tests in `ts_control`, `ts_runtime` (end to end through a node) and `src/doh.rs`. Not done: Go also lets the node's own untagged user in without the rule check; an exit node is normally tagged |
 | 8 | Docker or another firewall with a `drop` policy on `FORWARD` | hosts that run more than this | Go inserts jump rules into `FORWARD`; port that if the egress host needs it |
 
 Not gaps: the packet filter already applies the tailnet's rules to forwarded packets;
@@ -200,6 +200,6 @@ Not gaps: the packet filter already applies the tailnet's rules to forwarded pac
   (or an `autoApprovers` rule for its tag).
 - Go clients' DNS goes through the peer API (measured in the bench with Go's client).
 - The tailnet's rules decide who may use the DNS proxy, as in Go: a client allowed
-  `autogroup:internet` is allowed it.
+  `autogroup:internet` is allowed it, except for the names control filters.
 - Post-quantum only: clients older than upstream 1.106, or with hybrid handshakes turned off by
   the tailnet's policy, cannot use this exit node; they need another exit node or an update.

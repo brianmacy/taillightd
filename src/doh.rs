@@ -35,6 +35,10 @@ const DNS_MESSAGE: &str = "application/dns-message";
 /// Who may ask: a peer the tailnet's rules let reach the internet.
 pub trait Access: Send + Sync + 'static {
     fn allows(&self, peer: IpAddr) -> impl Future<Output = bool> + Send;
+
+    /// Whether the node may answer for `name` (lowercase, with its trailing dot): control
+    /// filters some names, such as the tailnet's own (Go's `ExitNodeFilteredSet`).
+    fn allows_name(&self, name: &str) -> impl Future<Output = bool> + Send;
 }
 
 /// Go's probe for "the internet" (`offersExitNodeOrAppConnectorAndPeerHasAutogroupInternet`):
@@ -104,11 +108,15 @@ async fn answer<A: Access>(
         Ok(query) => query,
         Err(public) => return reply(StatusCode::BAD_REQUEST, public),
     };
+    let Some(name) = question_name(&query) else {
+        return reply(StatusCode::BAD_REQUEST, "bad query");
+    };
+    if !access.allows_name(&name).await {
+        tracing::debug!(%peer, %name, "refused: control filters the name");
+        return dns_message(refused(&query));
+    }
     match timeout(QUERY_TIMEOUT, resolve(&query, resolvers)).await {
-        Ok(Ok(answer)) => Response::builder()
-            .header(header::CONTENT_TYPE, DNS_MESSAGE)
-            .body(Full::new(answer.into()))
-            .expect("a valid response"),
+        Ok(Ok(answer)) => dns_message(answer),
         Ok(Err(e)) => {
             tracing::debug!(%peer, error = format!("{e:#}"), "DNS forwarding");
             reply(StatusCode::INTERNAL_SERVER_ERROR, "DNS forwarding error")
@@ -118,6 +126,62 @@ async fn answer<A: Access>(
             "context deadline exceeded",
         ),
     }
+}
+
+fn dns_message(message: Vec<u8>) -> Response<Full<Bytes>> {
+    Response::builder()
+        .header(header::CONTENT_TYPE, DNS_MESSAGE)
+        .body(Full::new(message.into()))
+        .expect("a valid response")
+}
+
+/// The end of the first question, after its name, type and class.
+fn question_end(query: &[u8]) -> Option<usize> {
+    let mut at = HEADER;
+    loop {
+        let len = usize::from(*query.get(at)?);
+        if len == 0 {
+            let end = at + 1 + 4;
+            return (end <= query.len()).then_some(end);
+        }
+        // A question's name is never compressed; a pointer here is not a query.
+        if len > 63 {
+            return None;
+        }
+        at += 1 + len;
+    }
+}
+
+/// The name of the first question, lowercase with a trailing dot, as Go has it.
+fn question_name(query: &[u8]) -> Option<String> {
+    if u16::from_be_bytes([query[4], query[5]]) == 0 {
+        return None;
+    }
+    let end = question_end(query)?;
+    let mut name = String::new();
+    let mut at = HEADER;
+    while at < end - 5 {
+        let len = usize::from(query[at]);
+        name.push_str(&String::from_utf8_lossy(&query[at + 1..at + 1 + len]).to_lowercase());
+        name.push('.');
+        at += 1 + len;
+    }
+    if name.is_empty() {
+        name.push('.');
+    }
+    Some(name)
+}
+
+/// The answer Go gives for a filtered name: the question, `REFUSED`, nothing else.
+fn refused(query: &[u8]) -> Vec<u8> {
+    let end = question_end(query).unwrap_or(HEADER);
+    // QR, the query's opcode and RD, RA, and rcode 5.
+    let flags = 0x8000 | (u16::from_be_bytes([query[2], query[3]]) & 0x7900) | 0x0080 | 5;
+    let mut answer = query[..2].to_vec();
+    answer.extend(flags.to_be_bytes());
+    answer.extend([0, 1, 0, 0, 0, 0, 0, 0]);
+    answer.extend(&query[HEADER..end]);
+    answer
 }
 
 fn reply(status: StatusCode, text: &'static str) -> Response<Full<Bytes>> {
@@ -301,6 +365,50 @@ mod tests {
         async fn allows(&self, _: IpAddr) -> bool {
             self.0
         }
+
+        async fn allows_name(&self, name: &str) -> bool {
+            !name.ends_with(".ts.net.")
+        }
+    }
+
+    fn query_for(name: &str) -> Vec<u8> {
+        let mut query = vec![0x56, 0x78, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in name.split('.') {
+            query.push(label.len() as u8);
+            query.extend(label.as_bytes());
+        }
+        query.extend([0, 0, 1, 0, 1]);
+        query
+    }
+
+    #[test]
+    fn names_are_read_as_go_does() {
+        assert_eq!(question_name(&query()).as_deref(), Some("example.com."));
+        assert_eq!(
+            question_name(&query_for("Node.TS.net")).as_deref(),
+            Some("node.ts.net.")
+        );
+        let mut cut = query();
+        cut.truncate(cut.len() - 2);
+        assert_eq!(question_name(&cut), None);
+        let mut pointer = query()[..HEADER].to_vec();
+        pointer.extend([0xc0, 0x0c, 0, 1, 0, 1]);
+        assert_eq!(question_name(&pointer), None);
+    }
+
+    #[tokio::test]
+    async fn filtered_names_are_refused() {
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(query_for("node.tailnet.ts.net"));
+        let response = http(true, get(&format!("/dns-query?dns={encoded}"))).await;
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+        let body = &response[response.len() - query_for("node.tailnet.ts.net").len()..];
+        // Same ID, an answer, REFUSED, the question and no records.
+        assert_eq!(body[..2], [0x56, 0x78]);
+        assert_eq!(body[2] & 0x80, 0x80);
+        assert_eq!(body[3] & 0x0f, 5);
+        assert_eq!(body[4..12], [0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(body[12..], query_for("node.tailnet.ts.net")[12..]);
     }
 
     /// Sends one HTTP/1.1 request to a server for `access`, and returns the response.

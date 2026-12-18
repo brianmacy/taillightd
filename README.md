@@ -25,7 +25,7 @@ cargo build --release
 ```
 
 The prototype builds against `../tsr-exit-fork` (branch `exit-next`, which merges the fork
-change sets `packet-overlay`, `advertise-routes`, `runtime-routes` and `peerapi-dns`). The feature
+change sets `packet-overlay`, `advertise-routes`, `runtime-routes`, `peerapi-dns` and `exit-dns-filter`). The feature
 `insecure-bench-control` is only for the bench's plain-HTTP headscale.
 
 ## Install (Linux, systemd)

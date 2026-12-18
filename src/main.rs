@@ -257,6 +257,16 @@ impl doh::Access for Rules {
             }
         }
     }
+
+    async fn allows_name(&self, name: &str) -> bool {
+        match self.0.exit_node_dns_allows(name).await {
+            Ok(allowed) => allowed,
+            Err(e) => {
+                tracing::warn!(%name, error = %e, "asking whether control filters a name");
+                false
+            }
+        }
+    }
 }
 
 /// Offers the exit routes while the uplink works and withdraws them while it doesn't, so that
