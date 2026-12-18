@@ -31,3 +31,16 @@ tun:
 
 # Clamp the MSS of forwarded TCP SYNs to the route's MTU, both ways (Go's ClampMSSToPMTU).
 clamp_mss: true
+
+# While the node cannot reach the internet it withdraws its exit routes, so that clients choose
+# another exit node, and offers them again once it can. Subnet routes stay offered.
+uplink:
+  # Opened with TCP; the uplink works while any of them answers. Give addresses, not names, so
+  # the check does not hang on DNS. Without any, the node takes the uplink to work.
+  targets: ["1.1.1.1:443", "8.8.8.8:443", "[2606:4700:4700::1111]:443"]
+  interval_secs: 5
+  timeout_secs: 2
+  # Rounds in a row that fail before the exit routes are withdrawn, and that succeed before
+  # they are offered again.
+  down_after: 2
+  up_after: 3

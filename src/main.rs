@@ -16,8 +16,10 @@ mod firewall;
 mod forward;
 mod host;
 mod tun;
+mod uplink;
 
 use config::Config;
+use ipnet::IpNet;
 
 // Post-quantum only (ADR 0001): the build fails if anything turns on the fork's
 // `classical-fallback` feature, which Cargo would turn on for the whole program.
@@ -86,11 +88,18 @@ async fn start_device(config: &Config) -> anyhow::Result<Device> {
     if let Some(dir) = config.key_file.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
+    // A node that was forwarding before keeps offering its routes through a restart, so that
+    // clients don't leave it for those few seconds. A new one offers nothing until it forwards.
+    let restarting = config.key_file.exists();
     let mut ts = tailscale::Config::default_with_key_file(&config.key_file).await?;
     ts.client_name = Some("taillightd".into());
     ts.requested_hostname = Some(config.hostname.clone());
     ts.requested_tags = config.tags.clone();
-    ts.advertise_routes = config.routes();
+    ts.advertise_routes = if restarting {
+        config.routes()
+    } else {
+        Vec::new()
+    };
     if let Some(url) = &config.control_url {
         ts.control_server_url = url.clone();
     }
@@ -124,19 +133,18 @@ async fn serve(config: &Config, device: &Device) -> anyhow::Result<()> {
     };
     tracing::info!(%v4, %v6, routes = ?config.routes(), "in the tailnet");
 
-    let tun = Arc::new(tun::Tun::open(&config.tun.name)?);
-    host::configure(&config.tun.name, config.tun.mtu, v4, v6).await?;
-    host::enable_forwarding()?;
-    let rules = firewall::Rules {
-        tun: config.tun.name.clone(),
-        self_v4: v4,
-        self_v6: v6,
-        lan: host::lan_subnets(&config.tun.name).await?,
-        offered: config.advertise_routes.clone(),
-        clamp_mss: config.clamp_mss,
+    // A machine that cannot forward (no TUN, no netfilter to NAT with) must not be offered:
+    // clients would lose the internet through it. It stays in the tailnet and tries again.
+    let tun = loop {
+        match set_up_forwarding(config, v4, v6).await {
+            Ok(tun) => break tun,
+            Err(e) => {
+                tracing::error!(error = format!("{e:#}"), "cannot forward; offering nothing");
+                offer(device, Vec::new()).await?;
+                tokio::time::sleep(config.uplink.interval()).await;
+            }
+        }
     };
-    tracing::info!(lan = ?rules.lan, "clients cannot reach these through the default route");
-    rules.apply().await?;
 
     let tunnel = device.packet_tunnel().await?;
     let counters = Arc::new(forward::Counters::default());
@@ -162,6 +170,66 @@ async fn serve(config: &Config, device: &Device) -> anyhow::Result<()> {
     tokio::select! {
         result = up => result.context("tun to tailnet"),
         result = down => result.context("tailnet to tun"),
+        result = watch_uplink(config, device) => result.context("watching the uplink"),
         () = report => unreachable!(),
     }
+}
+
+/// Opens the TUN device, routes the tailnet's addresses to it and installs the NAT rules.
+async fn set_up_forwarding(
+    config: &Config,
+    v4: std::net::Ipv4Addr,
+    v6: std::net::Ipv6Addr,
+) -> anyhow::Result<Arc<tun::Tun>> {
+    let tun = Arc::new(tun::Tun::open(&config.tun.name)?);
+    host::configure(&config.tun.name, config.tun.mtu, v4, v6).await?;
+    host::enable_forwarding()?;
+    let rules = firewall::Rules {
+        tun: config.tun.name.clone(),
+        self_v4: v4,
+        self_v6: v6,
+        lan: host::lan_subnets(&config.tun.name).await?,
+        offered: config.advertise_routes.clone(),
+        clamp_mss: config.clamp_mss,
+    };
+    tracing::info!(lan = ?rules.lan, "clients cannot reach these through the default route");
+    rules.apply().await?;
+    Ok(tun)
+}
+
+/// Offers the exit routes while the uplink works and withdraws them while it doesn't, so that
+/// clients choose another exit node (Taillight drops nodes without both default routes).
+async fn watch_uplink(config: &Config, device: &Device) -> anyhow::Result<()> {
+    let uplink = &config.uplink;
+    let up = uplink::reachable(&uplink.targets, uplink.timeout()).await;
+    let mut health = uplink::Health::new(up, uplink.down_after, uplink.up_after);
+    offer(device, routes(config, up)).await?;
+
+    let mut every = tokio::time::interval(uplink.interval());
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    every.tick().await;
+    loop {
+        every.tick().await;
+        let ok = uplink::reachable(&uplink.targets, uplink.timeout()).await;
+        if let Some(up) = health.observe(ok) {
+            offer(device, routes(config, up)).await?;
+        }
+    }
+}
+
+fn routes(config: &Config, uplink_up: bool) -> Vec<IpNet> {
+    if uplink_up {
+        config.routes()
+    } else {
+        tracing::warn!(targets = ?config.uplink.targets, "the uplink is down");
+        config.routes_without_uplink()
+    }
+}
+
+async fn offer(device: &Device, routes: Vec<IpNet>) -> anyhow::Result<()> {
+    tracing::info!(?routes, "offering");
+    device
+        .set_advertised_routes(routes)
+        .await
+        .context("telling control which routes this node offers")
 }

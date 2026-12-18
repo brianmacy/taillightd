@@ -1,6 +1,10 @@
 //! The daemon's settings, from YAML.
 
-use std::path::{Path, PathBuf};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, bail};
 use ipnet::IpNet;
@@ -28,6 +32,67 @@ pub struct Config {
     pub tun: Tun,
     #[serde(default = "yes")]
     pub clamp_mss: bool,
+    #[serde(default)]
+    pub uplink: Uplink,
+}
+
+/// How the node finds out whether it can reach the internet, to stop offering the exit routes
+/// while it cannot (ADR 0001, fail-over).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Uplink {
+    /// Addresses to open TCP connections to. The uplink works while any of them answers. Without
+    /// any, the node takes the uplink to work.
+    #[serde(default)]
+    pub targets: Vec<SocketAddr>,
+    #[serde(default = "Uplink::default_interval")]
+    pub interval_secs: u64,
+    #[serde(default = "Uplink::default_timeout")]
+    pub timeout_secs: u64,
+    /// Rounds in a row that must fail before the exit routes are withdrawn.
+    #[serde(default = "Uplink::default_down_after")]
+    pub down_after: u32,
+    /// Rounds in a row that must succeed before they are offered again.
+    #[serde(default = "Uplink::default_up_after")]
+    pub up_after: u32,
+}
+
+impl Uplink {
+    fn default_interval() -> u64 {
+        5
+    }
+
+    fn default_timeout() -> u64 {
+        2
+    }
+
+    fn default_down_after() -> u32 {
+        2
+    }
+
+    fn default_up_after() -> u32 {
+        3
+    }
+
+    pub fn interval(&self) -> Duration {
+        Duration::from_secs(self.interval_secs)
+    }
+
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_secs)
+    }
+}
+
+impl Default for Uplink {
+    fn default() -> Self {
+        Self {
+            targets: Vec::new(),
+            interval_secs: Self::default_interval(),
+            timeout_secs: Self::default_timeout(),
+            down_after: Self::default_down_after(),
+            up_after: Self::default_up_after(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -92,6 +157,16 @@ impl Config {
                 bail!("{route} has host bits set; did you mean {}?", route.trunc());
             }
         }
+        let uplink = &self.uplink;
+        if uplink.interval_secs == 0 || uplink.timeout_secs == 0 {
+            bail!("uplink.interval_secs and uplink.timeout_secs must be above 0");
+        }
+        if uplink.timeout_secs > uplink.interval_secs {
+            bail!("uplink.timeout_secs must not be longer than uplink.interval_secs");
+        }
+        if uplink.down_after == 0 || uplink.up_after == 0 {
+            bail!("uplink.down_after and uplink.up_after must be above 0");
+        }
         if !self.exit_node && self.advertise_routes.is_empty() {
             bail!("nothing to offer: set `exit_node: true` or `advertise_routes`");
         }
@@ -100,8 +175,20 @@ impl Config {
 
     /// Everything this node offers, for `HostInfo.RoutableIPs`.
     pub fn routes(&self) -> Vec<IpNet> {
+        self.routes_with(true)
+    }
+
+    /// What it offers while the uplink is down: the subnets, which don't need it.
+    pub fn routes_without_uplink(&self) -> Vec<IpNet> {
+        self.routes_with(false)
+    }
+
+    fn routes_with(&self, uplink: bool) -> Vec<IpNet> {
         let exit = EXIT_ROUTES.map(|route| route.parse().expect("a valid route"));
-        let exit = self.exit_node.then_some(exit).into_iter().flatten();
+        let exit = (self.exit_node && uplink)
+            .then_some(exit)
+            .into_iter()
+            .flatten();
         exit.chain(self.advertise_routes.iter().copied()).collect()
     }
 }
@@ -122,6 +209,18 @@ mod tests {
             config.routes(),
             ["0.0.0.0/0", "::/0"].map(|r| r.parse::<IpNet>().unwrap())
         );
+        assert_eq!(config.uplink.targets.len(), 3);
+        assert_eq!(config.uplink.interval(), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn without_uplink_only_the_subnets_are_offered() {
+        let text = EXAMPLE.replace("advertise_routes: []", "advertise_routes: [192.168.7.0/24]");
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(
+            config.routes_without_uplink(),
+            ["192.168.7.0/24".parse::<IpNet>().unwrap()]
+        );
     }
 
     #[test]
@@ -141,6 +240,9 @@ mod tests {
             ("name: taillight0", "name: a-name-that-is-too-long"),
             ("exit_node: true", "exit_node: false"),
             ("clamp_mss: true", "clamp_mss: true\nunknown: 1"),
+            ("down_after: 2", "down_after: 0"),
+            ("timeout_secs: 2", "timeout_secs: 9"),
+            ("interval_secs: 5", "interval_secs: 0"),
         ] {
             let text = EXAMPLE.replace(from, to);
             assert_ne!(text, EXAMPLE, "{from}");
