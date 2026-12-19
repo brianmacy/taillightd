@@ -105,6 +105,7 @@ async fn start_device(config: &Config) -> anyhow::Result<Device> {
         ts.control_server_url = url.clone();
     }
     // Room for bursts: an exit node carries everybody's traffic.
+    ts.udp_port = config.udp_port;
     ts.udp_buffer_size = 7 << 20;
     ts.udp_message_count = 4096;
 

@@ -29,6 +29,10 @@ tun:
   # Tailscale's default MTU. Clients use it too, so TCP stays below it.
   mtu: 1280
 
+# The UDP port for WireGuard, as `tailscaled --port` (41641 by default). Keep it fixed: after a
+# restart, peers still send to it, and get through again at once. 0 picks any free port.
+udp_port: 41641
+
 # Clamp the MSS of forwarded TCP SYNs to the route's MTU, both ways (Go's ClampMSSToPMTU).
 clamp_mss: true
 

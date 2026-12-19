@@ -36,6 +36,10 @@ pub struct Config {
     pub uplink: Uplink,
     #[serde(default)]
     pub peer_api: Option<PeerApi>,
+    /// The UDP port for WireGuard. A fixed one, as Go's `tailscaled --port`, so that peers that
+    /// still send to it reach the node again as soon as it restarts. 0 means any.
+    #[serde(default = "Config::default_udp_port")]
+    pub udp_port: u16,
 }
 
 /// The peer API, through which Go clients of an exit node send it their DNS queries.
@@ -147,6 +151,11 @@ fn yes() -> bool {
 }
 
 impl Config {
+    /// Go's `tailscaled` default.
+    fn default_udp_port() -> u16 {
+        41641
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -236,6 +245,16 @@ mod tests {
         let peer_api = config.peer_api.unwrap();
         assert_eq!(peer_api.port, 5252);
         assert_eq!(peer_api.resolv_conf, Path::new("/etc/resolv.conf"));
+        assert_eq!(config.udp_port, 41641);
+    }
+
+    #[test]
+    fn the_udp_port_is_fixed_unless_told_otherwise() {
+        let without = EXAMPLE.replace("udp_port: 41641\n", "");
+        assert_ne!(without, EXAMPLE);
+        assert_eq!(Config::parse(&without).unwrap().udp_port, 41641);
+        let any = EXAMPLE.replace("udp_port: 41641", "udp_port: 0");
+        assert_eq!(Config::parse(&any).unwrap().udp_port, 0);
     }
 
     #[test]

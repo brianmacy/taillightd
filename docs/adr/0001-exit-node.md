@@ -109,7 +109,7 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
 
 YAML, `config/taillightd.example.yaml`: key file, optional auth-key file (first sign-in only),
 control URL, hostname, tags, `exit_node`, extra `advertise_routes`, `tun.name`, `tun.mtu`
-(1280 by default, as Tailscale), `clamp_mss`, `uplink` (targets, interval, timeout, rounds
+(1280 by default, as Tailscale), `udp_port` (41641 by default, as Go), `clamp_mss`, `uplink` (targets, interval, timeout, rounds
 to go down and up) and `peer_api` (port, `resolv_conf`). `taillightd check <file>` validates it.
 
 ### Supervision
@@ -175,6 +175,25 @@ Same bench, fork `exit-next` with `runtime-routes` and `peerapi-dns`, the Go cli
 | call-like UDP, 15 s | 0 lost, p99 10 ms |
 | restart gap in a call-like flow | 2.4, 7.5, 7.4 s (unchanged) |
 
+### Third pass (2026-12-19): the restart gap
+
+A call-like flow while taillightd restarts, the Go client on a direct path. "Before" is the fork
+without `unknown-session-handshake`, "after" with it; runs interleaved, same taillightd.
+
+| `udp_port` | before | after |
+|---|---|---|
+| 41641 (the default now) | 3.0, 2.4, 6.7, 2.3, 6.9 s (mean 4.3) | 2.4, 2.2, 2.2, 2.8, 2.4 s (mean 2.4) |
+| 0, a new port at each start | 6.7, 2.4, 7.0, 7.3, 6.8, 7.5 s (mean 6.3) | 2.3, 8.0, 6.3, 7.6, 2.4, 5.9 s (mean 5.4) |
+
+- The long gaps have two causes. With a random port, which taillightd used until now, the client
+  sends to the old port until it finds the new one; nothing arrives, so the node can't react. And
+  the client's own handshake often arrives before the netmap does, is dropped as from an unknown
+  key, and is repeated only 5 s later.
+- So it takes both: the fixed port, as Go's `tailscaled`, and the fork change. The fixed port alone
+  still left gaps of almost 7 s in 2 of 5 runs.
+- What remains, about 2 s, is the start of the node until it has its netmap.
+- Few runs, one client, one LAN. Not measured: a client behind NAT, or one that only uses DERP.
+
 ## Gaps in the fork, and the plan
 
 | # | Gap | Needed for | Plan |
@@ -183,7 +202,7 @@ Same bench, fork `exit-next` with `runtime-routes` and `peerapi-dns`, the Go cli
 | 2 | Offering routes (`HostInfo.RoutableIPs`) | being an exit node | **built**: branch `advertise-routes` (7a0e197, off `.18`), port of Go's `Prefs.AdvertiseRoutes`; tests in `ts_control` and `ts_runtime` |
 | 2b | Changing the offered routes while running | withdrawing the exit routes when the uplink fails | **built**: branch `runtime-routes` (5af80ca, on `advertise-routes`), `Device::set_advertised_routes`; the routes are shared with the control actor, so a withdrawal outlives reconnects; test in `ts_runtime` |
 | 3 | Peer API with DoH at `/dns-query`, `Hostinfo.Services` (`peerapi4`, `peerapi6`, `peerapi-dns-proxy`), the filter letting peer-API traffic through, and a filter query for Go's access check (`CheckTCP(peer, 0.0.0.0, 53)`) | **Go clients' DNS.** From reading Go: a client whose exit node reports capability ≥ 26 sends all DNS to that node's DoH URL (`exitNodeCanProxyDNS`). Without a peer API that URL is broken. Taillight sends plain DNS through the exit node, which works now | **built**: fork branch `peerapi-dns-19` (on `.19`, `runtime-routes-19` and ts-app's `peerapi-taildrop`, whose `Device::set_peerapi_port` sets the port): the `peerapi-dns-proxy` service, the exemption (new TCP connections to the node's own addresses at that port only) and `Device::allows_tcp`; tests in `ts_control`, `ts_dataplane` and an end-to-end `ts_runtime` test (a peer whose rules open only port 53 reaches the peer API and nothing else). The DoH server is in taillightd (`src/doh.rs`). Measured with Go's client (second pass) |
-| 4 | Recovery after the exit node restarts (5.3 s of drops) | the restart pause | option A, Go's behaviour only: shorten our start (bring the TUN and table up from the last addresses before control answers). Option B, not in Go: when a known peer sends to an unknown session, start a handshake to it at once (rate-limited). B removes most of the 5.3 s, but it is new behaviour. **Needs the user's decision** |
+| 4 | Recovery after the exit node restarts | the restart pause | **built**: fork branch `unknown-session-handshake` (11a85de, off `.19`), not in Go: when a known peer keeps sending for a session the node lost, the node starts a handshake with it after 250 ms, at most once per peer every 5 s. taillightd also keeps a fixed `udp_port`. Gap with both: 2.2–2.8 s (third pass). Left: the 2 s start, for which the TUN and table could come up before control answers |
 | 5 | Throughput (a third of Go's) | busy exit nodes | port Go's TUN offloads (`tstun` with virtio-net headers, TSO split), UDP GSO/GRO in the underlay sockets, and batched crypto across cores, as separate change sets |
 | 6 | The node's runtime does not end on its own after `Device::shutdown` | clean restarts | worked around with `shutdown_timeout`; upstream PR 470 ("don't panic on runtime shutdown") is related; look at it in the fork |
 | 7 | Netmon: the host's LANs are read once at start | guest Wi-Fi on hosts whose addresses change | recompute on the fork's netmon changes |
