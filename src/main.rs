@@ -25,7 +25,7 @@ use ipnet::IpNet;
 // Post-quantum only (ADR 0001): the build fails if anything turns on the fork's
 // `classical-fallback` feature, which Cargo would turn on for the whole program.
 const _: () = assert!(
-    ts_tunnel::POST_QUANTUM_ONLY,
+    tailscale::POST_QUANTUM_ONLY,
     "taillightd must be built without classical-fallback"
 );
 

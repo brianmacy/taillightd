@@ -7,12 +7,8 @@ description = "A Tailscale exit node built on tailscale-rs"
 publish = false
 
 [dependencies]
-# The prototype builds against a local checkout of the fork's `release-20` branch. Once the fork's
-# change sets are tagged, this becomes a git dependency on that tag.
-tailscale = { path = "../tsr-exit-fork" }
-# Only for its `POST_QUANTUM_ONLY`, which main.rs checks at compile time. Once ts-app's `pq-flag`
-# is in the fork's main, `tailscale::POST_QUANTUM_ONLY` takes its place.
-ts_tunnel = { path = "../tsr-exit-fork/crates/net/protocol/ts_tunnel" }
+# The fork's release; its CHANGELOG lists what it adds to upstream.
+tailscale = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.20" }
 anyhow = "1"
 base64 = "0.22"
 bytes = "1"
@@ -28,7 +24,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = { version = "2", features = ["serde"] }
 # Only for the bench's private headscale, which serves plain HTTP. Never in a release build.
-ts_control = { path = "../tsr-exit-fork/crates/control_plane/ts_control", optional = true }
+ts_control = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.20", optional = true }
 
 [features]
 insecure-bench-control = ["dep:ts_control", "ts_control/insecure-keyfetch", "ts_control/insecure-derp"]

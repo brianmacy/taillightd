@@ -24,8 +24,7 @@ ADR.
 cargo build --release
 ```
 
-The prototype builds against `../tsr-exit-fork` (branch `release-20`: the fork's `.20`, 301ee22,
-which has the change sets it needs). The feature
+It depends on the tailscale-rs fork by its release tag, `0.8.0+brianmacy.20`. The feature
 `insecure-bench-control` is only for the bench's plain-HTTP headscale.
 
 ## Install (Linux, systemd)
