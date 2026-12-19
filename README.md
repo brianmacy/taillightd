@@ -24,9 +24,8 @@ ADR.
 cargo build --release
 ```
 
-The prototype builds against `../tsr-exit-fork` (branch `exit-next-19`: fork `.19` with the
-change sets `advertise-routes`, `runtime-routes`, ts-app's `peerapi-taildrop`, `peerapi-dns`,
-`exit-dns-filter`, ts-app's `packet-overlay` and `unknown-session-handshake`). The feature
+The prototype builds against `../tsr-exit-fork` (branch `release-20-b`: the fork's prepared `.20`,
+which has the change sets it needs, with `unknown-session-handshake` merged). The feature
 `insecure-bench-control` is only for the bench's plain-HTTP headscale.
 
 ## Install (Linux, systemd)

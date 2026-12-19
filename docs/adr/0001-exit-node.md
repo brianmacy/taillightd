@@ -194,6 +194,23 @@ without `unknown-session-handshake`, "after" with it; runs interleaved, same tai
 - What remains, about 2 s, is the start of the node until it has its netmap.
 - Few runs, one client, one LAN. Not measured: a client behind NAT, or one that only uses DERP.
 
+### Fourth pass (2026-12-19): the restart gap on fork `.20`
+
+As the third pass; "before" is the prepared `.20` (dcacbab), "after" the same with
+`unknown-session-handshake` merged (56bd918).
+
+| `udp_port` | before | after |
+|---|---|---|
+| 41641 | 2.3, 2.1, 2.0, 2.7, 2.5, 6.6, 6.6, 7.0 s (mean 4.0) | 7.3, 2.9, 2.4, 2.3, 2.3, 2.3, 2.1, 2.6 s (mean 3.0) |
+| 0 | 6.9, 6.4, 7.1, 5.8 s (mean 6.6) | 7.3, 7.2, 2.8, 5.6 s (mean 5.7) |
+
+- When the client's handshake came before the netmap, it took 6.6-7.0 s before (3 of 3) and
+  2.3-2.4 s after (3 of 3).
+- The 7.3 s with the fixed port is a case the change misses: the client sent from its IPv6
+  link-local address, which the netmap doesn't have, and no handshake of its own had shown whose
+  it is. This takes a client on the same LAN. Learning addresses from disco pings, as Go does,
+  would close it.
+
 ## Gaps in the fork, and the plan
 
 | # | Gap | Needed for | Plan |
@@ -202,7 +219,7 @@ without `unknown-session-handshake`, "after" with it; runs interleaved, same tai
 | 2 | Offering routes (`HostInfo.RoutableIPs`) | being an exit node | **built**: branch `advertise-routes` (7a0e197, off `.18`), port of Go's `Prefs.AdvertiseRoutes`; tests in `ts_control` and `ts_runtime` |
 | 2b | Changing the offered routes while running | withdrawing the exit routes when the uplink fails | **built**: branch `runtime-routes` (5af80ca, on `advertise-routes`), `Device::set_advertised_routes`; the routes are shared with the control actor, so a withdrawal outlives reconnects; test in `ts_runtime` |
 | 3 | Peer API with DoH at `/dns-query`, `Hostinfo.Services` (`peerapi4`, `peerapi6`, `peerapi-dns-proxy`), the filter letting peer-API traffic through, and a filter query for Go's access check (`CheckTCP(peer, 0.0.0.0, 53)`) | **Go clients' DNS.** From reading Go: a client whose exit node reports capability ≥ 26 sends all DNS to that node's DoH URL (`exitNodeCanProxyDNS`). Without a peer API that URL is broken. Taillight sends plain DNS through the exit node, which works now | **built**: fork branch `peerapi-dns-19` (on `.19`, `runtime-routes-19` and ts-app's `peerapi-taildrop`, whose `Device::set_peerapi_port` sets the port): the `peerapi-dns-proxy` service, the exemption (new TCP connections to the node's own addresses at that port only) and `Device::allows_tcp`; tests in `ts_control`, `ts_dataplane` and an end-to-end `ts_runtime` test (a peer whose rules open only port 53 reaches the peer API and nothing else). The DoH server is in taillightd (`src/doh.rs`). Measured with Go's client (second pass) |
-| 4 | Recovery after the exit node restarts | the restart pause | **built**: fork branch `unknown-session-handshake` (11a85de, off `.19`), not in Go: when a known peer keeps sending for a session the node lost, the node starts a handshake with it after 250 ms, at most once per peer every 5 s. taillightd also keeps a fixed `udp_port`. Gap with both: 2.2–2.8 s (third pass). Left: the 2 s start, for which the TUN and table could come up before control answers |
+| 4 | Recovery after the exit node restarts | the restart pause | **built**: fork branch `unknown-session-handshake` (11a85de, off `.19`), not in Go: when a known peer keeps sending for a session the node lost, the node starts a handshake with it after 250 ms, at most once per peer every 5 s. taillightd also keeps a fixed `udp_port`. Gap with both: 2.1–2.9 s in 12 of 13 runs, 7.3 s in one (third and fourth pass). Left: learning peers' addresses from disco pings, for clients on the same LAN; and the 2 s start, for which the TUN and table could come up before control answers |
 | 5 | Throughput (a third of Go's) | busy exit nodes | port Go's TUN offloads (`tstun` with virtio-net headers, TSO split), UDP GSO/GRO in the underlay sockets, and batched crypto across cores, as separate change sets |
 | 6 | The node's runtime does not end on its own after `Device::shutdown` | clean restarts | worked around with `shutdown_timeout`; upstream PR 470 ("don't panic on runtime shutdown") is related; look at it in the fork |
 | 7 | Netmon: the host's LANs are read once at start | guest Wi-Fi on hosts whose addresses change | recompute on the fork's netmon changes |
