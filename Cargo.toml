@@ -7,7 +7,7 @@ description = "A Tailscale exit node built on tailscale-rs"
 publish = false
 
 [dependencies]
-# The prototype builds against a local checkout of the fork's `release-20-b` branch. Once the fork's
+# The prototype builds against a local checkout of the fork's `release-20` branch. Once the fork's
 # change sets are tagged, this becomes a git dependency on that tag.
 tailscale = { path = "../tsr-exit-fork" }
 # Only for its `POST_QUANTUM_ONLY`, which main.rs checks at compile time. Once ts-app's `pq-flag`

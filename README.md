@@ -24,8 +24,8 @@ ADR.
 cargo build --release
 ```
 
-The prototype builds against `../tsr-exit-fork` (branch `release-20-b`: the fork's prepared `.20`,
-which has the change sets it needs, with `unknown-session-handshake` merged). The feature
+The prototype builds against `../tsr-exit-fork` (branch `release-20`: the fork's `.20`, 301ee22,
+which has the change sets it needs). The feature
 `insecure-bench-control` is only for the bench's plain-HTTP headscale.
 
 ## Install (Linux, systemd)

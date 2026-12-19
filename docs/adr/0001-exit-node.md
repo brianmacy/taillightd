@@ -197,7 +197,7 @@ without `unknown-session-handshake`, "after" with it; runs interleaved, same tai
 ### Fourth pass (2026-12-19): the restart gap on fork `.20`
 
 As the third pass; "before" is the prepared `.20` (dcacbab), "after" the same with
-`unknown-session-handshake` merged (56bd918).
+`unknown-session-handshake` merged (56bd918; the release commit 301ee22 has the same code).
 
 | `udp_port` | before | after |
 |---|---|---|
