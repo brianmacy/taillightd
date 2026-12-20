@@ -26,6 +26,7 @@ tailnet. What it does:
 - Lets the tailnet log in with SSH, as its policy allows, if you turn that on.
 - Uses post-quantum handshakes only, checked at compile time. Tailscale clients older than 1.106, or
   with hybrid handshakes turned off by the tailnet's policy, can't connect.
+- Serves nobody on a tailnet with Tailnet Lock, because it cannot check the signatures. `status` says so.
 
 About a third as fast as Go's `tailscaled`: 1.5 to 2.4 Gbit/s in the bench.
 
