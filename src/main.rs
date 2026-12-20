@@ -119,8 +119,12 @@ async fn start_device(config: &Config) -> anyhow::Result<Device> {
         _ => None,
     };
     let device = Device::new(&ts, auth_key).await?;
-    if let AuthState::NotAuthorized(url) = device.is_authorized().await? {
-        tracing::warn!(%url, "sign in to add this node to the tailnet");
+    match device.is_authorized().await? {
+        AuthState::Authorized => {}
+        AuthState::NotAuthorized(url) => {
+            tracing::warn!(%url, "sign in to add this node to the tailnet");
+        }
+        AuthState::NeedsApproval => tracing::warn!("an admin has to approve this node"),
     }
     Ok(device)
 }

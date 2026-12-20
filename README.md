@@ -24,7 +24,7 @@ ADR.
 cargo build --release
 ```
 
-It depends on the tailscale-rs fork by its release tag, `0.8.0+brianmacy.20`. The feature
+It depends on the tailscale-rs fork by its release tag, `0.8.0+brianmacy.22`. The feature
 `insecure-bench-control` is only for the bench's plain-HTTP headscale.
 
 ## Install (Linux, systemd)
