@@ -4,12 +4,12 @@ Status: proposed, first pass built and measured (2026-12-18, ET).
 
 ## Context
 
-The user and a colleague see long pauses on conference calls while using an exit node. On the
+Conference calls through an exit node sometimes pause for long. On the
 client side Taillight already fails over between exit nodes and carries the fork's fixes. This
 daemon replaces upstream Go `tailscaled` on the egress machine, so that the exit node's side is
 our code too, and so that we can find out which pauses the exit node causes.
 
-It should also help with post-quantum security (the user's goal): with our code on both ends,
+It should also help with post-quantum security: with our code on both ends,
 Taillight and taillightd, the whole hop from client to egress uses only hybrid post-quantum
 WireGuard handshakes.
 
@@ -81,7 +81,7 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
 - **Offer only what works** (fail-over): Taillight drops a candidate exit node that does not
   offer both default routes, and Go clients can't choose one. So:
   - a new node offers nothing until the TUN, routes and nftables table are up; a node that
-    cannot set them up (no TUN, no netfilter to NAT with, as on the JetKVM) stays in the tailnet,
+    cannot set them up (no TUN, no netfilter to NAT with, as on some appliances) stays in the tailnet,
     offers nothing, and tries again every `uplink.interval_secs`;
   - a node restarting with its key file keeps offering through the restart, so that clients
     don't leave it for those few seconds;
@@ -124,9 +124,9 @@ to go down and up) and `peer_api` (port, `resolv_conf`). `taillightd check <file
 
 ## Measurements
 
-Bench: one Linux VM (Apple `container`, Kata 6.18 kernel, 4 vCPUs) on the user's MacBook,
+Bench: one Linux VM (Apple `container`, Kata 6.18 kernel, 4 vCPUs) on a MacBook,
 three network namespaces (client, exit, "internet"), a private headscale 0.29.8 and Go's
-`derper` with a self-signed certificate. Nothing touched the user's tailnet. The client is
+`derper` with a self-signed certificate. Nothing touched a real tailnet. The client is
 always Go's `tailscaled` (main, 2026-12-18); only the exit node changes. All CPU is shared, so
 the numbers compare the two exit nodes; they are not what a real machine gets. Scripts:
 `bench/`.
@@ -238,9 +238,9 @@ Seconds, every run.
 | 4 | Recovery after the exit node restarts | the restart pause | **built**: fork branch `unknown-session-handshake` (11a85de, off `.19`), not in Go: when a known peer keeps sending for a session the node lost, the node starts a handshake with it after 250 ms, at most once per peer every 5 s. taillightd also keeps a fixed `udp_port`. Gap with both: 2.1–2.9 s in 12 of 13 runs, 7.3 s in one (third and fourth pass). For clients on the same LAN, the fork's `disco-introductions` (for `.21`) learns their addresses from disco pings (fifth pass). Left: the 2 s start, for which the TUN and table could come up before control answers |
 | 5 | Throughput (a third of Go's) | busy exit nodes | port Go's TUN offloads (`tstun` with virtio-net headers, TSO split), UDP GSO/GRO in the underlay sockets, and batched crypto across cores, as separate change sets |
 | 6 | The node's runtime does not end on its own after `Device::shutdown` | clean restarts | worked around with `shutdown_timeout`; upstream PR 470 ("don't panic on runtime shutdown") is related; look at it in the fork |
-| 7 | Netmon: the host's LANs are read once at start | guest Wi-Fi on hosts whose addresses change | recompute on the fork's netmon changes |
+| 7 | The host's LANs were read once at start | guest Wi-Fi on hosts whose addresses change | **built**: read again every `uplink.interval_secs`, and the table is replaced when they changed |
 | 9 | The peer API's DNS answered every name; Go refuses names in the netmap's `DNS.ExitNodeFilteredSet` | Go parity | **built**: fork branch `exit-dns-filter` (aa1508e, on `peerapi-dns`): `StateUpdate::exit_node_filtered_set` and `Device::exit_node_dns_allows` (Go's matching: exact names, dot-prefixed suffixes, everything refused before the first netmap); taillightd answers a filtered name with `REFUSED` and the question, as Go. Tests in `ts_control`, `ts_runtime` (end to end through a node) and `src/doh.rs`. Not done: Go also lets the node's own untagged user in without the rule check; an exit node is normally tagged |
-| 8 | Docker or another firewall with a `drop` policy on `FORWARD` | hosts that run more than this | Go inserts jump rules into `FORWARD`; port that if the egress host needs it |
+| 8 | Docker, ufw or another iptables firewall with a `drop` policy | hosts that run more than this | **built** (`src/pass.rs`): where such a firewall filters, rules at the top of its `FORWARD` and `INPUT` let through what comes from the tunnel, the replies to it, WireGuard's port and the peer API's port; nothing else, where Go accepts all from the tunnel. Checked again every `uplink.interval_secs`, since a firewall that is loaded again throws them out. Not handled: firewalld, whose own table drops on its own; put the tunnel into its `trusted` zone |
 
 Not gaps: the packet filter already applies the tailnet's rules to forwarded packets;
 `.16` already lets ICMPv6 "packet too big" and fragments in; IPv6 forwarding and NAT work

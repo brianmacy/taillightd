@@ -1,5 +1,6 @@
 # taillightd: a Tailscale exit node built on tailscale-rs.
-# Copy to /etc/taillightd/taillightd.yaml and edit. `taillightd check <file>` validates it.
+# It works as it is: every setting below is the default or a good start. After a change:
+# `taillightd check <file>`, then `systemctl restart taillightd`.
 
 # The node's keys. Created on first start; keep it private (mode 0600).
 key_file: /var/lib/taillightd/keys.json
@@ -11,9 +12,11 @@ auth_key_file: /etc/taillightd/auth-key
 # Leave out for Tailscale's own control server.
 # control_url: https://controlplane.tailscale.com/
 
-hostname: egress-1
+# The name in the tailnet; the machine's own unless given.
+# hostname: egress-1
 
-# ACL tags to request. Tagged nodes do not expire; an exit node usually wants one.
+# ACL tags to request. Tagged nodes do not expire; an exit node usually wants one,
+# such as ["tag:exit"]. The tailnet's policy must name the tag and who may use it.
 tags: []
 
 # Offer this node as an exit node (0.0.0.0/0 and ::/0). An admin still has to approve it,

@@ -1,0 +1,38 @@
+[advisories]
+# It comes in through tailscale-rs. Everything else fails the check.
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek: only its AVX-512 code is wrong, and Apple silicon has none" },
+]
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+private = { ignore = true }
+# All needed by tailscale-rs.
+exceptions = [
+    { crate = "dyn-eq", allow = ["MPL-2.0"] },
+    { crate = "managed", allow = ["0BSD"] },
+    { crate = "smoltcp", allow = ["0BSD"] },
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# The fork at a tag counts as a wildcard, except in crates that are not published.
+allow-wildcard-paths = true
+
+[sources]
+unknown-git = "deny"
+unknown-registry = "deny"
+allow-git = ["https://github.com/brianmacy/tailscale-rs", "https://github.com/brianmacy/taillight"]
+required-git-spec = "tag"

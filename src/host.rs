@@ -30,6 +30,13 @@ pub async fn configure(tun: &str, mtu: u16, v4: Ipv4Addr, v6: Ipv6Addr) -> anyho
     Ok(())
 }
 
+/// The machine's name, without its domain.
+pub fn name() -> anyhow::Result<String> {
+    let path = "/proc/sys/kernel/hostname";
+    let name = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+    Ok(name.trim().split('.').next().unwrap_or_default().to_owned())
+}
+
 /// Turn on forwarding, which an exit node needs. Go only warns when it is off; this machine
 /// has no other job, so the daemon turns it on.
 pub fn enable_forwarding() -> anyhow::Result<()> {

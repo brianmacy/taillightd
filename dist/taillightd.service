@@ -5,8 +5,8 @@ Wants=network-online.target
 After=network-online.target nftables.service
 
 [Service]
-ExecStart=/usr/local/bin/taillightd run /etc/taillightd/taillightd.yaml
-ExecStartPre=/usr/local/bin/taillightd check /etc/taillightd/taillightd.yaml
+ExecStart=/usr/bin/taillightd run /etc/taillightd/taillightd.yaml
+ExecStartPre=/usr/bin/taillightd check /etc/taillightd/taillightd.yaml
 Restart=always
 RestartSec=1
 # The node stops within 3 s; the runtime gets 1 s more.
@@ -24,7 +24,8 @@ NoNewPrivileges=yes
 LockPersonality=yes
 RestrictNamespaces=yes
 SystemCallArchitectures=native
-ReadWritePaths=/proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv6/conf/all/forwarding
+# /run for the lock of iptables-legacy.
+ReadWritePaths=/run /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv6/conf/all/forwarding
 
 [Install]
 WantedBy=multi-user.target

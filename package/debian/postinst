@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    if [ -n "$2" ]; then
+        # An update: clients get through again within a few seconds.
+        systemctl try-restart taillightd.service
+    else
+        echo "Check /etc/taillightd/taillightd.yaml, then: systemctl enable --now taillightd"
+    fi
+fi

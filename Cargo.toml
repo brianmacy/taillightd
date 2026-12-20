@@ -26,6 +26,13 @@ url = { version = "2", features = ["serde"] }
 # Only for the bench's private headscale, which serves plain HTTP. Never in a release build.
 ts_control = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.22", optional = true }
 
+# musl's own allocator is slow, above all with several threads.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
+[profile.release]
+strip = true
+
 [features]
 insecure-bench-control = ["dep:ts_control", "ts_control/insecure-keyfetch", "ts_control/insecure-derp"]
 

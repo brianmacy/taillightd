@@ -10,13 +10,47 @@ out of the tailnet into a TUN device, and lets the kernel forward and NAT them, 
 
 ## Status
 
-Forwards IPv4 and IPv6 for clients, measured against Go's exit node in a private bench. It
-offers the exit routes only while it can forward and reach the internet, and withdraws them
-when its uplink fails, so that clients choose another exit node. It answers Go clients' DNS
-through the peer API, as Go's exit nodes do. Post-quantum only: built without
-`classical-fallback`, checked at compile time, so upstream clients older than 1.106, or with
-hybrid handshakes turned off by policy, can't connect. Before real use, see the gaps in the
-ADR.
+Works in a private test network, measured against Go's exit node. Not yet in daily use on a real
+tailnet. What it does:
+
+- Forwards IPv4 and IPv6 for its clients.
+- Offers the exit routes only while it can forward and reach the internet, and withdraws them when
+  its uplink fails, so that clients choose another exit node.
+- Keeps clients out of the machine's own networks, unless you offer them.
+- Answers Go clients' DNS through the peer API, as Go's exit nodes do.
+- Gets along with Docker, ufw and other firewalls made with iptables. With firewalld, put its tunnel
+  into the trusted zone: `firewall-cmd --permanent --zone=trusted --add-interface=taillight0`
+  (not tested).
+- Uses post-quantum handshakes only, checked at compile time. Tailscale clients older than 1.106, or
+  with hybrid handshakes turned off by the tailnet's policy, can't connect.
+
+About a third as fast as Go's `tailscaled`: 1.5 to 2.4 Gbit/s in the bench.
+
+## Install
+
+The program is static: it needs no C library, only `nft` and `ip`. On Debian and Ubuntu, with the
+package for your processor:
+
+```bash
+sudo apt install ./taillightd_*.deb
+```
+
+```bash
+sudo systemctl enable --now taillightd
+```
+
+```bash
+sudo journalctl -u taillightd | grep "sign in"
+```
+
+Open the link it shows and sign in. Then, in Tailscale's admin console, open the machine's *Edit route
+settings* and allow *Use as exit node*; an `autoApprovers` rule does that by itself. Turn off its key
+expiry there too, or give it a tag, so that it does not stop after some months.
+
+Settings are in `/etc/taillightd/taillightd.yaml`. To sign in without a browser, put an auth key into
+the file that `auth_key_file` names before the first start, readable only by root.
+
+Other Linux systems: unpack the tar archive over `/`, and install nftables and iproute2.
 
 ## Build
 
@@ -24,22 +58,9 @@ ADR.
 cargo build --release
 ```
 
-It depends on the tailscale-rs fork by its release tag, `0.8.0+brianmacy.22`. The feature
-`insecure-bench-control` is only for the bench's plain-HTTP headscale.
-
-## Install (Linux, systemd)
-
-```bash
-sudo install -m 755 target/release/taillightd /usr/local/bin/
-sudo install -D -m 644 config/taillightd.example.yaml /etc/taillightd/taillightd.yaml
-sudo install -m 644 dist/99-taillightd.conf /etc/sysctl.d/
-sudo install -m 644 dist/taillightd.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now taillightd
-```
-
-Edit `/etc/taillightd/taillightd.yaml` first, and put an auth key in the file it names, or
-open the sign-in link from `journalctl -u taillightd`. Then approve the exit node in the
-admin console (or with an `autoApprovers` rule).
+`package/build.sh` makes the static program, the package and the archive, on Linux with `musl-tools`. It depends on the tailscale-rs fork by
+its release tag, `0.8.0+brianmacy.22`. The feature `insecure-bench-control` is only for the bench's
+plain-HTTP headscale.
 
 ## Bench
 
@@ -55,4 +76,12 @@ through the peer API, with `dnsserver.py` as the "internet's" name server).
 cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test
 ```
 
-As root on Linux, `cargo test -- --ignored` also loads the nftables ruleset into the kernel.
+As root on a throwaway Linux, `cargo test -- --ignored` also tries the rules with the real nftables and
+iptables. GitHub does that for every change, on a host with Docker, and installs the package there.
+
+To release: raise `version` in `Cargo.toml`, and push a tag such as `v0.1.0`. GitHub builds the packages
+into a draft release; publish it by hand.
+
+## Licence
+
+BSD-3-Clause, as Tailscale's code that parts of it are ported from.

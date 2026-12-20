@@ -1,0 +1,37 @@
+# A tag such as v0.1.0 makes a draft release with the packages of both processors. Publish the draft by hand.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: ./.github/workflows/check.yml
+  draft:
+    name: Draft release
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ $GITHUB_REF_NAME == "v$(package/version.sh)" ]] || { echo "the tag is not Cargo.toml's version" >&2; exit 1; }
+          cat packages/SHA256SUMS-* > packages/SHA256SUMS
+          rm packages/SHA256SUMS-*
+          gh release create "$GITHUB_REF_NAME" packages/* --draft --title "taillightd ${GITHUB_REF_NAME#v}" \
+            --notes "For Linux on amd64 and arm64. One static program, with no C library to match."

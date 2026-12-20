@@ -1,0 +1,22 @@
+#!/bin/bash
+# Install the package on this machine, start the service, and see it ask for a sign-in. Nobody signs in, so nothing joins a
+# tailnet. For throwaway machines with systemd. Usage: test-install.sh DEB
+set -euo pipefail
+DEB=$(realpath "$1")
+sudo apt-get install -y "$DEB"
+systemd-analyze verify taillightd.service
+sudo taillightd check /etc/taillightd/taillightd.yaml
+sudo systemctl start taillightd
+asked() { sudo journalctl -u taillightd --no-pager | grep -q "sign in to add this node"; }
+for _ in {1..30}; do asked && break; sleep 1; done
+sudo journalctl -u taillightd --no-pager | sed -E 's|https://login[^ ]*|<link>|g' | tail -20
+asked
+# Nothing is forwarded or let through before somebody has signed in.
+if sudo iptables -S | grep -q taillightd; then
+    echo "there are rules already" >&2
+    exit 1
+fi
+# The keys are only root's.
+[[ $(sudo stat -c '%a %U' /var/lib/taillightd) == "700 root" ]]
+sudo apt-get purge -y taillightd
+[[ ! -e /var/lib/taillightd && ! -e /usr/bin/taillightd ]]

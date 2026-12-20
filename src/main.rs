@@ -16,6 +16,7 @@ mod doh;
 mod firewall;
 mod forward;
 mod host;
+mod pass;
 mod tun;
 mod uplink;
 
@@ -28,6 +29,10 @@ const _: () = assert!(
     tailscale::POST_QUANTUM_ONLY,
     "taillightd must be built without classical-fallback"
 );
+
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "usage: taillightd run <config.yaml> | taillightd check <config.yaml>";
 
@@ -79,6 +84,9 @@ async fn run(config: Config) -> anyhow::Result<()> {
     if let Err(e) = firewall::remove().await {
         tracing::warn!(error = %e, "taking the nftables table away");
     }
+    if let Err(e) = pass::remove().await {
+        tracing::warn!(error = %e, "taking our rules out of the other firewall");
+    }
     if !device.shutdown(Some(Duration::from_secs(3))).await {
         tracing::warn!("the node did not stop within 3 s");
     }
@@ -94,7 +102,10 @@ async fn start_device(config: &Config) -> anyhow::Result<Device> {
     let restarting = config.key_file.exists();
     let mut ts = tailscale::Config::default_with_key_file(&config.key_file).await?;
     ts.client_name = Some("taillightd".into());
-    ts.requested_hostname = Some(config.hostname.clone());
+    ts.requested_hostname = Some(match &config.hostname {
+        Some(name) => name.clone(),
+        None => host::name()?,
+    });
     ts.requested_tags = config.tags.clone();
     ts.advertise_routes = if restarting {
         config.routes()
@@ -141,10 +152,10 @@ async fn serve(config: &Config, device: &Arc<Device>) -> anyhow::Result<()> {
 
     // A machine that cannot forward (no TUN, no netfilter to NAT with) must not be offered:
     // clients would lose the internet through it. It stays in the tailnet and tries again.
-    let (tun, peer_api) = loop {
+    let (tun, rules, peer_api) = loop {
         match set_up_forwarding(config, v4, v6).await {
-            Ok(tun) => match start_peer_api(config, device, v4, v6).await {
-                Ok(peer_api) => break (tun, peer_api),
+            Ok((tun, rules)) => match start_peer_api(config, device, v4, v6).await {
+                Ok(peer_api) => break (tun, rules, peer_api),
                 Err(e) => {
                     tracing::error!(
                         error = format!("{e:#}"),
@@ -188,6 +199,7 @@ async fn serve(config: &Config, device: &Arc<Device>) -> anyhow::Result<()> {
         result = down => result.context("tailnet to tun"),
         result = watch_uplink(config, device) => result.context("watching the uplink"),
         result = peer_api => result.context("the peer api"),
+        () = keep_rules(config, rules) => unreachable!(),
         () = report => unreachable!(),
     }
 }
@@ -197,7 +209,7 @@ async fn set_up_forwarding(
     config: &Config,
     v4: std::net::Ipv4Addr,
     v6: std::net::Ipv6Addr,
-) -> anyhow::Result<Arc<tun::Tun>> {
+) -> anyhow::Result<(Arc<tun::Tun>, firewall::Rules)> {
     let tun = Arc::new(tun::Tun::open(&config.tun.name)?);
     host::configure(&config.tun.name, config.tun.mtu, v4, v6).await?;
     host::enable_forwarding()?;
@@ -211,7 +223,55 @@ async fn set_up_forwarding(
     };
     tracing::info!(lan = ?rules.lan, "clients cannot reach these through the default route");
     rules.apply().await?;
-    Ok(tun)
+    passes(config).apply().await?;
+    Ok((tun, rules))
+}
+
+/// What another firewall on this machine has to let through.
+fn passes(config: &Config) -> pass::Passes {
+    pass::Passes {
+        tun: config.tun.name.clone(),
+        udp_port: (config.udp_port != 0).then_some(config.udp_port),
+        peer_api_port: config.peer_api.as_ref().map(|api| api.port),
+    }
+}
+
+/// Keeps the rules right while the machine changes: its networks (another address from DHCP, a new
+/// Docker network), and another firewall that is loaded again without ours.
+async fn keep_rules(config: &Config, mut rules: firewall::Rules) {
+    let passes = passes(config);
+    let mut every = tokio::time::interval(config.uplink.interval());
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut failing = false;
+    loop {
+        every.tick().await;
+        let result = async {
+            let lan = host::lan_subnets(&config.tun.name).await?;
+            if lan != rules.lan {
+                tracing::info!(?lan, "this machine's networks changed");
+                let new = firewall::Rules {
+                    lan,
+                    ..rules.clone()
+                };
+                new.apply().await?;
+                rules = new;
+            }
+            passes.apply().await
+        }
+        .await;
+        match result {
+            Ok(()) => failing = false,
+            // Once, not every few seconds.
+            Err(e) if !failing => {
+                failing = true;
+                tracing::error!(
+                    error = format!("{e:#}"),
+                    "the firewall rules may be out of date"
+                );
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 /// Listens for the peer API's DNS queries on both tailnet addresses. Clients are told the port

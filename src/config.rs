@@ -21,7 +21,9 @@ pub struct Config {
     pub auth_key_file: Option<PathBuf>,
     #[serde(default)]
     pub control_url: Option<url::Url>,
-    pub hostname: String,
+    /// The machine's own name unless given.
+    #[serde(default)]
+    pub hostname: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default = "yes")]

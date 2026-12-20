@@ -10,6 +10,7 @@ use std::{
 use anyhow::{Context, bail};
 use tokio::io::{Interest, unix::AsyncFd};
 
+// The C libraries disagree on its type, hence the cast where it is used.
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const IFF_TUN: libc::c_short = 0x0001;
 const IFF_NO_PI: libc::c_short = 0x1000;
@@ -46,7 +47,7 @@ impl Tun {
         req.name[..name.len()].copy_from_slice(name.as_bytes());
         // SAFETY: TUNSETIFF reads and writes one `struct ifreq`; `req` has its layout and size
         // and lives for the whole call. The fd is open.
-        let rc = unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF, &mut req) };
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF as _, &mut req) };
         if rc < 0 {
             return Err(io::Error::last_os_error()).context("TUNSETIFF");
         }

@@ -26,7 +26,7 @@ pub const NEVER_V4: [&str; 6] = [
 pub const NEVER_V6: [&str; 3] = ["fe80::/10", "ff00::/8", "fd7a:115c:a1e0::/48"];
 
 /// What the table is built from.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Rules {
     pub tun: String,
     /// This node's tailnet addresses: the only local ones clients reach through the tunnel.
