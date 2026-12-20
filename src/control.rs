@@ -1,0 +1,774 @@
+//! The daemon's local socket, only for root: `taillightd status` asks it how things are, and the SSH
+//! service whom it may let in. One JSON value a line, both ways.
+
+use std::{
+    collections::HashMap,
+    io::ErrorKind,
+    net::IpAddr,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::{Arc, Mutex, atomic::Ordering::Relaxed},
+    time::{Duration, Instant, SystemTime},
+};
+
+use anyhow::{Context, bail};
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tailscale::{AuthState, Device, NodeStatus, PeerPath, SshAction};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
+    net::{UnixListener, UnixStream, unix::OwnedReadHalf, unix::OwnedWriteHalf},
+    time::timeout,
+};
+
+use crate::{
+    config::{Config, EXIT_ROUTES},
+    forward::Counters,
+    host,
+    policy::{self, Caller},
+};
+
+/// How often a connection that was let in is checked against the policy again.
+const RECHECK: Duration = Duration::from_secs(5);
+/// How long control may take to decide, as long as somebody needs to sign in again.
+const DECISION: Duration = Duration::from_secs(30 * 60);
+/// How long a daemon that has just started may take to hear of the tailnet again.
+const NETMAP: Duration = Duration::from_secs(60);
+/// How long the node may take to answer a question for the status.
+const ANSWER: Duration = Duration::from_secs(2);
+/// The longest request.
+const LONGEST: u64 = 16 << 10;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Request {
+    Status,
+    /// May this device log in as this user? The answer is [`Verdict`]s up to a final one.
+    Ssh {
+        peer: IpAddr,
+        user: String,
+    },
+    /// Says when a login that was allowed no longer is: one [`Verdict::No`].
+    SshWatch {
+        peer: IpAddr,
+        user: String,
+        local_user: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// Not yet: the user first has to do what the message says.
+    Wait {
+        message: String,
+    },
+    Yes {
+        local_user: String,
+        message: String,
+        /// After this the session ends; 0 means never.
+        session_secs: u64,
+    },
+    No {
+        reason: String,
+    },
+}
+
+impl Verdict {
+    fn no(reason: impl Into<String>) -> Self {
+        Self::No {
+            reason: reason.into(),
+        }
+    }
+}
+
+/// How the node is. Fields that an older daemon does not send are empty.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Status {
+    pub version: String,
+    pub state: State,
+    /// Where to sign in, while it needs that.
+    pub sign_in_url: Option<String>,
+    /// Why it does not work, if it does not.
+    pub problem: Option<String>,
+    pub name: String,
+    pub addresses: Vec<IpAddr>,
+    pub tags: Vec<String>,
+    pub up_secs: u64,
+    /// When the node has to sign in again, if it does.
+    pub key_expires: Option<String>,
+    /// Whether it is meant to be an exit node.
+    pub exit_node: bool,
+    /// What it offers now.
+    pub offered: Vec<IpNet>,
+    /// What of that an admin has approved.
+    pub approved: Vec<IpNet>,
+    /// Whether it reaches the internet; nothing while it does not forward.
+    pub uplink: Option<bool>,
+    pub to_tailnet_packets: u64,
+    pub from_tailnet_packets: u64,
+    pub ssh: bool,
+    pub peers: Vec<Peer>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    #[default]
+    Starting,
+    NeedsSignIn,
+    NeedsApproval,
+    Running,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Peer {
+    pub name: String,
+    pub address: Option<IpAddr>,
+    pub os: String,
+    pub online: Option<bool>,
+    /// How it is reached: an address, or `relay` and the region. Nothing while it is idle.
+    pub path: Option<String>,
+}
+
+/// What the daemon knows of itself, for the status.
+pub struct Daemon {
+    started: Instant,
+    name: String,
+    exit_node: bool,
+    ssh: bool,
+    pub counters: Arc<Counters>,
+    now: Mutex<Now>,
+}
+
+#[derive(Default)]
+struct Now {
+    device: Option<Arc<Device>>,
+    problem: Option<String>,
+    offered: Vec<IpNet>,
+    uplink: Option<bool>,
+}
+
+impl Daemon {
+    pub fn new(config: &Config, name: String) -> Self {
+        Self {
+            started: Instant::now(),
+            name,
+            exit_node: config.exit_node,
+            ssh: config.ssh.is_some(),
+            counters: Arc::default(),
+            now: Mutex::default(),
+        }
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Now)) {
+        change(&mut self.now.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    pub fn set_device(&self, device: Arc<Device>) {
+        self.change(|now| now.device = Some(device));
+    }
+
+    /// The node, to stop it. From now on nobody else gets it.
+    pub fn take_device(&self) -> Option<Arc<Device>> {
+        let mut now = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        now.device.take()
+    }
+
+    /// What keeps it from working, or that nothing does.
+    pub fn problem(&self, problem: Option<String>) {
+        self.change(|now| now.problem = problem);
+    }
+
+    pub fn offers(&self, routes: &[IpNet]) {
+        self.change(|now| now.offered = routes.to_vec());
+    }
+
+    pub fn uplink(&self, up: bool) {
+        self.change(|now| now.uplink = Some(up));
+    }
+
+    fn current_device(&self) -> Option<Arc<Device>> {
+        let now = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        now.device.clone()
+    }
+
+    async fn status(&self) -> Status {
+        let mut status = Status {
+            version: env!("CARGO_PKG_VERSION").into(),
+            name: self.name.clone(),
+            up_secs: self.started.elapsed().as_secs(),
+            exit_node: self.exit_node,
+            ssh: self.ssh,
+            to_tailnet_packets: self.counters.to_tailnet.load(Relaxed),
+            from_tailnet_packets: self.counters.from_tailnet.load(Relaxed),
+            ..Default::default()
+        };
+        self.change(|now| {
+            status.problem = now.problem.clone();
+            status.offered = now.offered.clone();
+            status.uplink = now.uplink;
+        });
+        let Some(device) = self.current_device() else {
+            return status;
+        };
+        match timeout(ANSWER, device.is_authorized()).await {
+            Ok(Ok(AuthState::Authorized)) => status.state = State::Running,
+            Ok(Ok(AuthState::NotAuthorized(url))) => {
+                status.state = State::NeedsSignIn;
+                status.sign_in_url = Some(url.to_string());
+            }
+            Ok(Ok(AuthState::NeedsApproval)) => status.state = State::NeedsApproval,
+            Ok(Err(e)) => status.problem = Some(e.to_string()),
+            Err(_) => {
+                let problem = "there is no answer from the control server";
+                status.problem.get_or_insert(problem.into());
+            }
+        }
+        if let Ok(Ok(node)) = timeout(ANSWER, device.self_node()).await {
+            let address = &node.tailnet_address;
+            status.addresses = vec![address.ipv4.addr().into(), address.ipv6.addr().into()];
+            status.name = node.hostname.clone();
+            status.tags = node.tags.clone();
+            status.key_expires = node.node_key_expiry.map(|at| at.to_string());
+            let offered = status.offered.iter().copied();
+            status.approved = offered
+                .filter(|route| node.accepted_routes.contains(route))
+                .collect();
+        }
+        if let Ok(Ok(peers)) = timeout(ANSWER, device.peers()).await {
+            let paths = timeout(ANSWER, device.peer_paths()).await;
+            let paths: HashMap<_, _> = paths
+                .ok()
+                .and_then(Result::ok)
+                .into_iter()
+                .flatten()
+                .collect();
+            status.peers = peers
+                .iter()
+                .map(|peer| Peer {
+                    name: peer.hostname.clone(),
+                    address: Some(peer.tailnet_address.ipv4.addr().into()),
+                    os: peer.os.clone(),
+                    online: match peer.status {
+                        NodeStatus::Unknown => None,
+                        NodeStatus::Online => Some(true),
+                        NodeStatus::Offline(_) => Some(false),
+                    },
+                    path: paths.get(&peer.node_key).map(|path| match path {
+                        PeerPath::Direct(address) => address.to_string(),
+                        PeerPath::Relay(region) => format!("relay {region}").trim_end().to_owned(),
+                    }),
+                })
+                .collect();
+        }
+        status
+    }
+
+    /// The rules' answer now. The outer `None` means that the node doesn't know the tailnet yet.
+    async fn rules(&self, peer: IpAddr, user: &str) -> anyhow::Result<Option<Option<Allowed>>> {
+        let Some(device) = self.current_device() else {
+            return Ok(None);
+        };
+        let Some(rules) = timeout(ANSWER, device.ssh_policy()).await?? else {
+            return Ok(None);
+        };
+        let Some(node) = device.peer_by_tailnet_ip(peer).await? else {
+            return Ok(Some(None));
+        };
+        let profile = device.user_by_tailnet_ip(peer).await?;
+        let caller = Caller {
+            stable_id: node.stable_id.0.clone(),
+            ip: peer,
+            login: profile.map(|user| user.login_name).unwrap_or_default(),
+        };
+        let uid = host::uid_of(user).await?;
+        let uid_of = |_: &str| uid;
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
+        let now = i64::try_from(now.as_millis())?;
+        let found = policy::evaluate(&rules, &caller, user, now, uid_of);
+        Ok(Some(found.map(|(action, local_user)| Allowed {
+            action: action.clone(),
+            local_user,
+            peer_id: node.id.to_string(),
+        })))
+    }
+
+    /// Decides about a login, telling the user what to do meanwhile.
+    async fn decide(
+        &self,
+        peer: IpAddr,
+        user: &str,
+        out: &mut OwnedWriteHalf,
+    ) -> anyhow::Result<Verdict> {
+        let Some(found) = self.rules(peer, user).await? else {
+            return Ok(Verdict::no(
+                "this machine has no SSH rules from the tailnet",
+            ));
+        };
+        let Some(Allowed {
+            mut action,
+            local_user,
+            peer_id,
+        }) = found
+        else {
+            return Ok(Verdict::no(format!(
+                "the tailnet's policy does not let this device log in as {user:?}"
+            )));
+        };
+        let deadline = tokio::time::Instant::now() + DECISION;
+        loop {
+            if action.reject {
+                return Ok(Verdict::no(if action.message.is_empty() {
+                    "the tailnet's policy refuses it".to_owned()
+                } else {
+                    action.message
+                }));
+            }
+            if !action.recorders.is_empty() {
+                let why =
+                    "the tailnet's policy wants the session recorded, which taillightd can't do";
+                return Ok(Verdict::no(why));
+            }
+            if action.accept {
+                if host::uid_of(&local_user).await?.is_none() {
+                    return Ok(Verdict::no(format!("there is no user {local_user:?} here")));
+                }
+                return Ok(Verdict::Yes {
+                    local_user,
+                    message: action.message,
+                    session_secs: u64::try_from(action.session_duration)?.div_ceil(1_000_000_000),
+                });
+            }
+            if action.hold_and_delegate.is_empty() {
+                return Ok(Verdict::no("the tailnet's rule says neither yes nor no"));
+            }
+            let device = self.current_device().context("the node has stopped")?;
+            let node = device.self_node().await?;
+            let own = match peer {
+                IpAddr::V4(_) => node.tailnet_address.ipv4.addr().to_string(),
+                IpAddr::V6(_) => node.tailnet_address.ipv6.addr().to_string(),
+            };
+            let url = policy::expand(
+                &action.hold_and_delegate,
+                &[
+                    ("SRC_NODE_IP", &peer.to_string()),
+                    ("SRC_NODE_ID", &peer_id),
+                    ("DST_NODE_IP", &own),
+                    ("DST_NODE_ID", &node.id.to_string()),
+                    ("SSH_USER", user),
+                    ("LOCAL_USER", &local_user),
+                ],
+            );
+            let message = action.message;
+            send(out, &Verdict::Wait { message }).await?;
+            let url = url.parse()?;
+            let next = ask_control(&device, &url);
+            let Ok(next) = tokio::time::timeout_at(deadline, next).await else {
+                return Ok(Verdict::no("nobody signed in in time"));
+            };
+            action = next;
+        }
+    }
+
+    /// Returns why the login is no longer allowed, once that is so.
+    async fn revoked(&self, peer: IpAddr, user: &str, local_user: &str) -> anyhow::Result<String> {
+        let mut unknown_since = None;
+        loop {
+            match self.rules(peer, user).await? {
+                None => {
+                    let since = *unknown_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > NETMAP {
+                        return Ok("the tailnet's rules are out of reach".into());
+                    }
+                }
+                Some(Some(now)) if now.still_allows(local_user) => unknown_since = None,
+                Some(_) => return Ok("the tailnet's policy no longer allows it".into()),
+            }
+            tokio::time::sleep(RECHECK).await;
+        }
+    }
+}
+
+struct Allowed {
+    action: SshAction,
+    local_user: String,
+    peer_id: String,
+}
+
+impl Allowed {
+    /// A rule that wants a sign-in first allows the logins that had one, as in Go.
+    fn still_allows(&self, local_user: &str) -> bool {
+        let action = &self.action;
+        !action.reject
+            && action.recorders.is_empty()
+            && (action.accept || !action.hold_and_delegate.is_empty())
+            && self.local_user == local_user
+    }
+}
+
+/// Asks until there is an answer.
+async fn ask_control(device: &Device, url: &url::Url) -> SshAction {
+    let mut wait = Duration::from_secs(1);
+    loop {
+        match device.ssh_action(url).await {
+            Ok(action) => return action,
+            Err(e) => tracing::warn!(error = %e, "asking about an SSH connection again"),
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(Duration::from_secs(10));
+    }
+}
+
+/// Opens the socket. One that is left from an earlier run is replaced.
+pub fn listen(path: &Path) -> anyhow::Result<UnixListener> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("replacing {}", path.display()));
+        }
+        _ => {}
+    }
+    let listener =
+        UnixListener::bind(path).with_context(|| format!("listening on {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+pub async fn serve(listener: UnixListener, daemon: Arc<Daemon>) -> anyhow::Result<()> {
+    loop {
+        let (conn, _) = listener.accept().await.context("the local socket")?;
+        // The folder may be open to others, and there is a moment before the socket's mode is set.
+        if conn.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
+            continue;
+        }
+        let daemon = daemon.clone();
+        tokio::spawn(async move {
+            if let Err(e) = answer(conn, &daemon).await {
+                tracing::debug!(error = format!("{e:#}"), "a request on the local socket");
+            }
+        });
+    }
+}
+
+async fn answer(conn: UnixStream, daemon: &Daemon) -> anyhow::Result<()> {
+    let (read, mut out) = conn.into_split();
+    let mut read = BufReader::new(read.take(LONGEST));
+    let mut line = String::new();
+    read.read_line(&mut line).await?;
+    let request: Request = serde_json::from_str(&line)?;
+    // Who asks says nothing more: its end is that it has gone, and with it the question.
+    let mut rest = Vec::new();
+    let gone = read.read_to_end(&mut rest);
+    let work = async {
+        match request {
+            Request::Status => send(&mut out, &daemon.status().await).await,
+            Request::Ssh { peer, user } => {
+                let verdict = daemon.decide(peer, &user, &mut out).await;
+                let verdict = verdict.unwrap_or_else(|e| {
+                    tracing::error!(error = format!("{e:#}"), "deciding about an SSH connection");
+                    Verdict::no("taillightd could not decide; its log says why")
+                });
+                tracing::info!(%peer, ?user, ?verdict, "SSH");
+                send(&mut out, &verdict).await
+            }
+            Request::SshWatch {
+                peer,
+                user,
+                local_user,
+            } => {
+                let reason = daemon.revoked(peer, &user, &local_user).await?;
+                tracing::info!(%peer, ?user, reason, "SSH login revoked");
+                send(&mut out, &Verdict::No { reason }).await
+            }
+        }
+    };
+    tokio::select! {
+        result = work => result,
+        _ = gone => Ok(()),
+    }
+}
+
+async fn send<T: Serialize>(out: &mut OwnedWriteHalf, value: &T) -> anyhow::Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    out.write_all(&line).await?;
+    Ok(())
+}
+
+/// The other end: asks the daemon.
+pub struct Client {
+    answers: Lines<BufReader<OwnedReadHalf>>,
+    /// Closing it would take the question back.
+    _out: OwnedWriteHalf,
+}
+
+impl Client {
+    pub async fn ask(socket: &Path, request: &Request) -> anyhow::Result<Self> {
+        let conn = match UnixStream::connect(socket).await {
+            Ok(conn) => conn,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                bail!("only root may ask taillightd: use sudo")
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+                bail!("taillightd is not running: systemctl status taillightd")
+            }
+            Err(e) => return Err(e).with_context(|| format!("asking at {}", socket.display())),
+        };
+        let (read, mut out) = conn.into_split();
+        send(&mut out, request).await?;
+        Ok(Self {
+            answers: BufReader::new(read).lines(),
+            _out: out,
+        })
+    }
+
+    /// The next answer; `None` if the daemon has gone.
+    pub async fn next<T: DeserializeOwned>(&mut self) -> anyhow::Result<Option<T>> {
+        match self.answers.next_line().await? {
+            Some(line) => Ok(Some(serde_json::from_str(&line)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+pub async fn status(socket: &Path) -> anyhow::Result<Status> {
+    let mut client = Client::ask(socket, &Request::Status).await?;
+    let status = timeout(ANSWER * 5, client.next()).await;
+    status
+        .context("taillightd does not answer")??
+        .context("taillightd has just stopped")
+}
+
+impl Status {
+    /// What `taillightd status` prints.
+    pub fn text(&self) -> String {
+        let mut lines = Vec::new();
+        let mut line = |label: &str, text: String| lines.push(format!("{label:<11}{text}"));
+        let state = match self.state {
+            State::Starting => "starting",
+            State::NeedsSignIn => "waiting for somebody to sign in",
+            State::NeedsApproval => "waiting for an admin to approve this machine",
+            State::Running => "connected",
+        };
+        line("State", format!("{state}, up {}", duration(self.up_secs)));
+        if let Some(url) = &self.sign_in_url {
+            line("Sign in", url.clone());
+        }
+        if let Some(problem) = &self.problem {
+            line("Problem", problem.clone());
+        }
+        let name = std::iter::once(&self.name).chain(&self.tags);
+        line("Name", join(name));
+        if !self.addresses.is_empty() {
+            line("Addresses", join(&self.addresses));
+        }
+        line("Exit node", self.exit_node_text());
+        let is_subnet = |route: &&IpNet| route.prefix_len() != 0;
+        let subnets: Vec<String> = self
+            .offered
+            .iter()
+            .filter(is_subnet)
+            .map(|route| match self.approved.contains(route) {
+                true => route.to_string(),
+                false => format!("{route} (not approved yet)"),
+            })
+            .collect();
+        if !subnets.is_empty() {
+            line("Subnets", join(&subnets));
+        }
+        if let Some(up) = self.uplink {
+            let up = if up { "reachable" } else { "out of reach" };
+            line("Internet", up.into());
+        }
+        line(
+            "Packets",
+            format!(
+                "{} from the tailnet, {} to it",
+                self.from_tailnet_packets, self.to_tailnet_packets
+            ),
+        );
+        line("SSH", if self.ssh { "on" } else { "off" }.into());
+        if let Some(at) = &self.key_expires {
+            line(
+                "Key",
+                format!("expires {at}; turn that off in the admin console"),
+            );
+        }
+        line("Version", self.version.clone());
+        if !self.peers.is_empty() {
+            lines.push(String::new());
+            let width = |text: fn(&Peer) -> usize| self.peers.iter().map(text).max().unwrap_or(0);
+            let name = width(|peer| peer.name.len());
+            let os = width(|peer| peer.os.len());
+            lines.extend(self.peers.iter().map(|peer| {
+                let address = peer.address.map(|ip| ip.to_string()).unwrap_or_default();
+                let path = match (&peer.path, peer.online) {
+                    (_, Some(false)) => "offline",
+                    (Some(path), _) => path,
+                    (None, _) => "idle",
+                };
+                format!(
+                    "{:<name$}  {address:<15}  {:<os$}  {path}",
+                    peer.name, peer.os
+                )
+            }));
+        }
+        lines.push(String::new());
+        lines.join("\n")
+    }
+
+    fn exit_node_text(&self) -> String {
+        let has_both = |routes: &[IpNet]| {
+            let mut exit = EXIT_ROUTES
+                .iter()
+                .map(|route| route.parse().expect("valid"));
+            exit.all(|route: IpNet| routes.contains(&route))
+        };
+        if !self.exit_node {
+            "off".into()
+        } else if !has_both(&self.offered) {
+            "not offered now".into()
+        } else if has_both(&self.approved) {
+            "offered and approved".into()
+        } else {
+            "offered; an admin has to approve it in the admin console".into()
+        }
+    }
+}
+
+fn join<T: ToString>(values: impl IntoIterator<Item = T>) -> String {
+    let values: Vec<String> = values.into_iter().map(|value| value.to_string()).collect();
+    values.join(", ")
+}
+
+fn duration(secs: u64) -> String {
+    match (secs / 86400, secs / 3600 % 24, secs / 60 % 60) {
+        (0, 0, 0) => format!("{secs} s"),
+        (0, 0, minutes) => format!("{minutes} min"),
+        (0, hours, minutes) => format!("{hours} h {minutes} min"),
+        (days, hours, _) => format!("{days} d {hours} h"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn daemon() -> Arc<Daemon> {
+        let config = Config::parse(include_str!("../config/taillightd.example.yaml")).unwrap();
+        Arc::new(Daemon::new(&config, "egress-1".into()))
+    }
+
+    /// The daemon's socket in a folder that goes away with the test.
+    fn started(daemon: Arc<Daemon>) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("run").join("control.sock");
+        tokio::spawn(serve(listen(&socket).unwrap(), daemon));
+        (dir, socket)
+    }
+
+    #[tokio::test]
+    async fn status_is_there_before_the_node_is() {
+        let daemon = daemon();
+        daemon.problem(Some("no way".into()));
+        let (_dir, socket) = started(daemon);
+        let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let status = status(&socket).await.unwrap();
+        assert_eq!(status.state, State::Starting);
+        assert_eq!(status.name, "egress-1");
+        assert!(
+            status.text().contains("Problem    no way"),
+            "{}",
+            status.text()
+        );
+    }
+
+    #[tokio::test]
+    async fn without_the_tailnet_s_rules_nobody_logs_in() {
+        let (_dir, socket) = started(daemon());
+        let request = Request::Ssh {
+            peer: "100.64.0.7".parse().unwrap(),
+            user: "root".into(),
+        };
+        let mut client = Client::ask(&socket, &request).await.unwrap();
+        let verdict = client.next::<Verdict>().await.unwrap().unwrap();
+        assert!(matches!(verdict, Verdict::No { .. }), "{verdict:?}");
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_is_not_there_is_said_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = status(&dir.path().join("none.sock")).await.unwrap_err();
+        assert!(error.to_string().contains("not running"), "{error}");
+    }
+
+    #[test]
+    fn status_says_what_an_admin_has_to_do() {
+        let routes: Vec<IpNet> = ["0.0.0.0/0", "::/0", "192.168.7.0/24"]
+            .map(|route| route.parse().unwrap())
+            .into();
+        let mut status = Status {
+            state: State::Running,
+            name: "egress-1".into(),
+            tags: vec!["tag:exit".into()],
+            up_secs: 3700,
+            exit_node: true,
+            offered: routes.clone(),
+            uplink: Some(true),
+            peers: vec![Peer {
+                name: "macbook".into(),
+                address: Some("100.64.0.7".parse().unwrap()),
+                os: "macOS".into(),
+                online: Some(true),
+                path: Some("relay nyc".into()),
+            }],
+            ..Default::default()
+        };
+        let text = status.text();
+        for expected in [
+            "State      connected, up 1 h 1 min",
+            "Name       egress-1, tag:exit",
+            "Exit node  offered; an admin has to approve it",
+            "Subnets    192.168.7.0/24 (not approved yet)",
+            "macbook  100.64.0.7       macOS  relay nyc",
+        ] {
+            assert!(text.contains(expected), "{expected}\n{text}");
+        }
+        status.approved = routes;
+        assert!(status.text().contains("offered and approved"));
+        status.offered.remove(0);
+        assert!(status.text().contains("not offered now"));
+    }
+
+    #[test]
+    fn a_login_stays_allowed_only_under_the_same_terms() {
+        let allowed = |action| Allowed {
+            action,
+            local_user: "alice".into(),
+            peer_id: "1".into(),
+        };
+        let accept = SshAction {
+            accept: true,
+            ..Default::default()
+        };
+        let checked = SshAction {
+            hold_and_delegate: "https://unused/".into(),
+            ..Default::default()
+        };
+        assert!(allowed(accept.clone()).still_allows("alice"));
+        assert!(allowed(checked).still_allows("alice"));
+        assert!(!allowed(accept.clone()).still_allows("root"));
+        let reject = SshAction {
+            reject: true,
+            ..accept
+        };
+        assert!(!allowed(reject).still_allows("alice"));
+        assert!(!allowed(SshAction::default()).still_allows("alice"));
+    }
+}

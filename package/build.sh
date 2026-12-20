@@ -19,7 +19,7 @@ rm -rf "$OUT"
 install -D -m 755 "$PROGRAM" "$STAGE/usr/bin/taillightd"
 install -D -m 644 config/taillightd.example.yaml "$STAGE/etc/taillightd/taillightd.yaml"
 install -D -m 644 dist/99-taillightd.conf "$STAGE/usr/lib/sysctl.d/99-taillightd.conf"
-install -D -m 644 dist/taillightd.service "$STAGE/usr/lib/systemd/system/taillightd.service"
+install -D -m 644 -t "$STAGE/usr/lib/systemd/system" dist/*.service
 install -D -m 644 -t "$STAGE/usr/share/doc/taillightd" README.md LICENSE
 tar -C "$STAGE" --owner=0 --group=0 -czf "$OUT/taillightd-$VERSION-linux-$ARCH.tar.gz" usr etc
 
@@ -33,6 +33,7 @@ Architecture: $ARCH
 Maintainer: Brian Macy <24964308+brianmacy@users.noreply.github.com>
 Depends: nftables, iproute2
 Recommends: iptables
+Suggests: openssh-sftp-server
 Section: net
 Priority: optional
 Homepage: https://github.com/brianmacy/taillightd

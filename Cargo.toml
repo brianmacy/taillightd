@@ -8,23 +8,30 @@ publish = false
 
 [dependencies]
 # The fork's release; its CHANGELOG lists what it adds to upstream.
-tailscale = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.22" }
+tailscale = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.23" }
 anyhow = "1"
 base64 = "0.22"
 bytes = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server"] }
+hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 ipnet = { version = "2.12", features = ["serde"] }
 libc = "0.2"
+pty-process = { version = "0.5.4", features = ["async"] }
+rand = "0.10"
+russh = { version = "0.66", default-features = false, features = ["aws-lc-rs", "flate2"] }
+rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "3.1"
+serde_json = "1"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = { version = "2", features = ["serde"] }
+# TLS with the roots the fork trusts, to ask Tailscale's API for an auth key.
+ts_tls_util = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.23" }
 # Only for the bench's private headscale, which serves plain HTTP. Never in a release build.
-ts_control = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.22", optional = true }
+ts_control = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.23", optional = true }
 
 # musl's own allocator is slow, above all with several threads.
 [target.'cfg(target_env = "musl")'.dependencies]
@@ -35,6 +42,9 @@ strip = true
 
 [features]
 insecure-bench-control = ["dep:ts_control", "ts_control/insecure-keyfetch", "ts_control/insecure-derp"]
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

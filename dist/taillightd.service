@@ -12,6 +12,9 @@ RestartSec=1
 # The node stops within 3 s; the runtime gets 1 s more.
 TimeoutStopSec=10
 StateDirectory=taillightd
+# For `taillightd status` and the SSH service.
+RuntimeDirectory=taillightd
+RuntimeDirectoryMode=0700
 StateDirectoryMode=0700
 ConfigurationDirectory=taillightd
 # It needs root for the TUN device, nftables and the forwarding sysctls, and nothing else.

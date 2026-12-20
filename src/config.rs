@@ -20,6 +20,8 @@ pub struct Config {
     #[serde(default)]
     pub auth_key_file: Option<PathBuf>,
     #[serde(default)]
+    pub oauth: OAuth,
+    #[serde(default)]
     pub control_url: Option<url::Url>,
     /// The machine's own name unless given.
     #[serde(default)]
@@ -38,10 +40,64 @@ pub struct Config {
     pub uplink: Uplink,
     #[serde(default)]
     pub peer_api: Option<PeerApi>,
+    /// SSH under the tailnet's rules; off without it.
+    #[serde(default)]
+    pub ssh: Option<Ssh>,
+    /// Where `taillightd status` and the SSH service ask the daemon.
+    #[serde(default = "Config::default_socket")]
+    pub socket: PathBuf,
     /// The UDP port for WireGuard. A fixed one, as Go's `tailscaled --port`, so that peers that
     /// still send to it reach the node again as soon as it restarts. 0 means any.
     #[serde(default = "Config::default_udp_port")]
     pub udp_port: u16,
+}
+
+/// What the auth key is like that an OAuth client's secret in `auth_key_file` gets.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OAuth {
+    /// Whether the tailnet forgets the node once it has been offline for a while.
+    pub ephemeral: bool,
+    /// Whether the node needs no approval in a tailnet where an admin approves new devices.
+    pub preauthorized: bool,
+    pub api_url: url::Url,
+}
+
+impl Default for OAuth {
+    fn default() -> Self {
+        Self {
+            ephemeral: false,
+            preauthorized: false,
+            api_url: "https://api.tailscale.com".parse().expect("a valid URL"),
+        }
+    }
+}
+
+/// Logging in from the tailnet with SSH, as `tailscale set --ssh`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ssh {
+    /// The port where the SSH service listens. Clients use port 22, which is redirected to this one, so
+    /// that another SSH server can have port 22 for the other networks.
+    #[serde(default = "Ssh::default_port")]
+    pub port: u16,
+    /// The host key. Without one, the machine's own is used if it has OpenSSH's, so that clients
+    /// that know it don't see another, or else one is made beside `key_file`.
+    #[serde(default)]
+    pub host_key_file: Option<PathBuf>,
+    /// For `scp` and `sftp`.
+    #[serde(default = "Ssh::default_sftp_server")]
+    pub sftp_server: PathBuf,
+}
+
+impl Ssh {
+    fn default_port() -> u16 {
+        5253
+    }
+
+    fn default_sftp_server() -> PathBuf {
+        "/usr/lib/openssh/sftp-server".into()
+    }
 }
 
 /// The peer API, through which Go clients of an exit node send it their DNS queries.
@@ -158,6 +214,10 @@ impl Config {
         41641
     }
 
+    fn default_socket() -> PathBuf {
+        "/run/taillightd/control.sock".into()
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -199,6 +259,14 @@ impl Config {
         }
         if self.peer_api.as_ref().is_some_and(|api| api.port == 0) {
             bail!("peer_api.port must be above 0: clients find it in the netmap");
+        }
+        if self.oauth.api_url.scheme() != "https" {
+            bail!("oauth.api_url must start with https://: the secret is sent there");
+        }
+        if let Some(ssh) = &self.ssh
+            && (ssh.port == 0 || self.peer_api.as_ref().is_some_and(|a| a.port == ssh.port))
+        {
+            bail!("ssh.port must be above 0 and differ from peer_api.port");
         }
         if !self.exit_node && self.advertise_routes.is_empty() {
             bail!("nothing to offer: set `exit_node: true` or `advertise_routes`");
@@ -260,6 +328,15 @@ mod tests {
     }
 
     #[test]
+    fn ssh_is_off_unless_asked_for() {
+        assert!(Config::parse(EXAMPLE).unwrap().ssh.is_none());
+        let ssh = Config::parse(&EXAMPLE.replace("# ssh: {}", "ssh: {}"))
+            .unwrap()
+            .ssh;
+        assert_eq!(ssh.unwrap().port, 5253);
+    }
+
+    #[test]
     fn without_uplink_only_the_subnets_are_offered() {
         let text = EXAMPLE.replace("advertise_routes: []", "advertise_routes: [192.168.7.0/24]");
         let config = Config::parse(&text).unwrap();
@@ -290,6 +367,12 @@ mod tests {
             ("timeout_secs: 2", "timeout_secs: 9"),
             ("interval_secs: 5", "interval_secs: 0"),
             ("port: 5252", "port: 0"),
+            ("# ssh: {}", "ssh: { port: 5252 }"),
+            ("# ssh: {}", "ssh: { port: 0 }"),
+            (
+                "tags: []",
+                "tags: []\noauth: { api_url: 'http://api.example.com' }",
+            ),
         ] {
             let text = EXAMPLE.replace(from, to);
             assert_ne!(text, EXAMPLE, "{from}");

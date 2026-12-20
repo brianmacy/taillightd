@@ -4,13 +4,17 @@
 set -euo pipefail
 DEB=$(realpath "$1")
 sudo apt-get install -y "$DEB"
-systemd-analyze verify taillightd.service
+systemd-analyze verify taillightd.service taillightd-ssh.service
 sudo taillightd check /etc/taillightd/taillightd.yaml
 sudo systemctl start taillightd
 asked() { sudo journalctl -u taillightd --no-pager | grep -q "sign in to add this node"; }
 for _ in {1..30}; do asked && break; sleep 1; done
 sudo journalctl -u taillightd --no-pager | sed -E 's|https://login[^ ]*|<link>|g' | tail -20
 asked
+sudo taillightd status
+sudo taillightd status --json | grep -q '"state": "needs_sign_in"'
+# Without `ssh` in the settings, its service has nothing to do.
+sudo systemctl start taillightd-ssh
 # Nothing is forwarded or let through before somebody has signed in.
 if sudo iptables -S | grep -q taillightd; then
     echo "there are rules already" >&2

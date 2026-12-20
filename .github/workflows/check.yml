@@ -45,8 +45,8 @@ jobs:
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Tests
         run: cargo test --locked
-      # On this host's own firewall, with nftables and both kinds of iptables.
-      - name: Tests with the real firewall
+      # On this host's own firewall, with nftables and both kinds of iptables, and with its SSH client.
+      - name: Tests with the real firewall and SSH
         run: |
           sudo iptables -S FORWARD
           test=$(cargo test --locked --no-run --message-format=json | jq -r 'select(.executable != null and .profile.test) | .executable')

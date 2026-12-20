@@ -12,15 +12,21 @@ use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 
 mod config;
+mod control;
 mod doh;
+mod enroll;
 mod firewall;
 mod forward;
 mod host;
 mod pass;
+mod policy;
+mod ssh;
 mod tun;
 mod uplink;
 
 use config::Config;
+use control::Daemon;
+use enroll::Credential;
 use ipnet::IpNet;
 
 // Post-quantum only (ADR 0001): the build fails if anything turns on the fork's
@@ -34,48 +40,113 @@ const _: () = assert!(
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "usage: taillightd run <config.yaml> | taillightd check <config.yaml>";
+const DEFAULT_CONFIG: &str = "/etc/taillightd/taillightd.yaml";
+
+const USAGE: &str = "\
+usage: taillightd <command> [config.yaml]
+
+  status   show how the node is; with --json for programs
+  check    check the settings
+  run      run the node (the service taillightd does)
+  ssh      let the tailnet log in (the service taillightd-ssh does)
+  version  print the version
+
+The settings are in /etc/taillightd/taillightd.yaml unless another file is given.";
 
 fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let before = args.len();
+    args.retain(|arg| arg != "--json");
+    let json = args.len() != before;
     let (command, path) = match args.as_slice() {
+        [command] => (command.as_str(), PathBuf::from(DEFAULT_CONFIG)),
         [command, path] => (command.as_str(), PathBuf::from(path)),
         _ => bail!(USAGE),
     };
-    let config = Config::load(&path)?;
+    if json && command != "status" {
+        bail!(USAGE);
+    }
     match command {
+        "help" | "--help" | "-h" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        "version" | "--version" | "-V" => {
+            println!("{}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "check" => {
+            let config = Config::load(&path)?;
             println!("{} is valid; offers {:?}", path.display(), config.routes());
             Ok(())
         }
+        "status" => {
+            let config = Config::load(&path)?;
+            let status = block_on(control::status(&config.socket))?;
+            match json {
+                true => println!("{}", serde_json::to_string_pretty(&status)?),
+                false => print!("{}", status.text()),
+            }
+            Ok(())
+        }
         "run" => {
-            tracing_subscriber::fmt()
-                .with_ansi(false)
-                .with_env_filter(
-                    EnvFilter::builder()
-                        .with_default_directive(LevelFilter::INFO.into())
-                        .from_env_lossy(),
-                )
-                .init();
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
-            let result = runtime.block_on(run(config));
-            // Dropping the runtime would wait for blocking tasks of the node that never end.
-            runtime.shutdown_timeout(Duration::from_secs(1));
-            result
+            let config = Config::load(&path)?;
+            log();
+            block_on(run(config))
+        }
+        "ssh" => {
+            let config = Config::load(&path)?;
+            log();
+            block_on(async {
+                let mut terminate = signal(SignalKind::terminate())?;
+                tokio::select! {
+                    result = ssh::run(&config) => result,
+                    _ = terminate.recv() => Ok(()),
+                }
+            })
         }
         _ => bail!(USAGE),
     }
+}
+
+fn log() {
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_env_filter(
+            EnvFilter::builder()
+                .with_default_directive(LevelFilter::INFO.into())
+                .from_env_lossy(),
+        )
+        .init();
+}
+
+fn block_on<T>(work: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(work);
+    // Dropping the runtime would wait for blocking tasks of the node that never end.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
 }
 
 async fn run(config: Config) -> anyhow::Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
 
-    let device = Arc::new(start_device(&config).await?);
+    let name = match &config.hostname {
+        Some(name) => name.clone(),
+        None => host::name()?,
+    };
+    let daemon = Arc::new(Daemon::new(&config, name.clone()));
+    let local = control::serve(control::listen(&config.socket)?, daemon.clone());
+    let work = async {
+        let device = start_device(&config, name, &daemon).await?;
+        serve(&config, &device, &daemon).await
+    };
     let result = tokio::select! {
-        result = serve(&config, &device) => result,
+        result = work => result,
+        result = local => result,
         _ = terminate.recv() => Ok(()),
         _ = interrupt.recv() => Ok(()),
     };
@@ -87,13 +158,27 @@ async fn run(config: Config) -> anyhow::Result<()> {
     if let Err(e) = pass::remove().await {
         tracing::warn!(error = %e, "taking our rules out of the other firewall");
     }
-    if !device.shutdown(Some(Duration::from_secs(3))).await {
-        tracing::warn!("the node did not stop within 3 s");
+    if let Some(device) = daemon.take_device() {
+        stop(&device).await;
+    }
+    // The next one replaces it, but until then nobody should wait at it.
+    if let Err(e) = std::fs::remove_file(&config.socket) {
+        tracing::warn!(error = %e, "taking the local socket away");
     }
     result
 }
 
-async fn start_device(config: &Config) -> anyhow::Result<Device> {
+async fn stop(device: &Device) {
+    if !device.shutdown(Some(Duration::from_secs(3))).await {
+        tracing::warn!("the node did not stop within 3 s");
+    }
+}
+
+async fn start_device(
+    config: &Config,
+    name: String,
+    daemon: &Daemon,
+) -> anyhow::Result<Arc<Device>> {
     if let Some(dir) = config.key_file.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -102,10 +187,7 @@ async fn start_device(config: &Config) -> anyhow::Result<Device> {
     let restarting = config.key_file.exists();
     let mut ts = tailscale::Config::default_with_key_file(&config.key_file).await?;
     ts.client_name = Some("taillightd".into());
-    ts.requested_hostname = Some(match &config.hostname {
-        Some(name) => name.clone(),
-        None => host::name()?,
-    });
+    ts.requested_hostname = Some(name);
     ts.requested_tags = config.tags.clone();
     ts.advertise_routes = if restarting {
         config.routes()
@@ -119,17 +201,35 @@ async fn start_device(config: &Config) -> anyhow::Result<Device> {
     ts.udp_port = config.udp_port;
     ts.udp_buffer_size = 7 << 20;
     ts.udp_message_count = 4096;
+    if let Some(ssh) = &config.ssh {
+        // Control sends the rules for SSH only to nodes that have keys for it.
+        let key = ssh::host_key(config, ssh)?;
+        ts.ssh_host_keys = vec![ssh::public_key(&key)?];
+    }
 
-    let auth_key = match &config.auth_key_file {
-        Some(path) if path.exists() => Some(
-            std::fs::read_to_string(path)
-                .with_context(|| format!("reading {}", path.display()))?
-                .trim()
-                .to_owned(),
-        ),
-        _ => None,
+    let credential = match &config.auth_key_file {
+        Some(path) => Credential::read(path)?,
+        None => None,
     };
-    let device = Device::new(&ts, auth_key).await?;
+    let mut auth_key = None;
+    match credential {
+        Some(Credential::AuthKey(key)) => auth_key = Some(key),
+        Some(Credential::OAuthSecret(secret)) => {
+            // Only a node that isn't in the tailnet needs an auth key.
+            if restarting {
+                let device = new_device(&ts, None, daemon).await?;
+                match device.is_authorized().await? {
+                    AuthState::NotAuthorized(_) => {}
+                    AuthState::Authorized | AuthState::NeedsApproval => return Ok(device),
+                }
+                daemon.take_device();
+                stop(&device).await;
+            }
+            auth_key = Some(enrolled_key(config, &secret, daemon).await);
+        }
+        None => {}
+    }
+    let device = new_device(&ts, auth_key, daemon).await?;
     match device.is_authorized().await? {
         AuthState::Authorized => {}
         AuthState::NotAuthorized(url) => {
@@ -140,7 +240,39 @@ async fn start_device(config: &Config) -> anyhow::Result<Device> {
     Ok(device)
 }
 
-async fn serve(config: &Config, device: &Arc<Device>) -> anyhow::Result<()> {
+async fn new_device(
+    ts: &tailscale::Config,
+    auth_key: Option<String>,
+    daemon: &Daemon,
+) -> anyhow::Result<Arc<Device>> {
+    let device = Arc::new(Device::new(ts, auth_key).await?);
+    daemon.set_device(device.clone());
+    Ok(device)
+}
+
+/// An auth key for the OAuth client's secret, however many attempts it takes: the machine may have started
+/// before its network, and somebody may put the client right meanwhile.
+async fn enrolled_key(config: &Config, secret: &str, daemon: &Daemon) -> String {
+    let mut wait = Duration::from_secs(2);
+    loop {
+        match enroll::auth_key(secret, &config.tags, &config.oauth).await {
+            Ok(key) => {
+                tracing::info!("got an auth key to join the tailnet with");
+                daemon.problem(None);
+                return key;
+            }
+            Err(e) => {
+                let problem = format!("can't join with the OAuth client: {e:#}");
+                tracing::error!(problem, "trying again in {} s", wait.as_secs());
+                daemon.problem(Some(problem));
+            }
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(Duration::from_secs(60));
+    }
+}
+
+async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow::Result<()> {
     // The addresses come with the first netmap, after sign-in.
     let (v4, v6) = loop {
         match (device.ipv4_addr().await, device.ipv6_addr().await) {
@@ -157,24 +289,26 @@ async fn serve(config: &Config, device: &Arc<Device>) -> anyhow::Result<()> {
             Ok((tun, rules)) => match start_peer_api(config, device, v4, v6).await {
                 Ok(peer_api) => break (tun, rules, peer_api),
                 Err(e) => {
-                    tracing::error!(
-                        error = format!("{e:#}"),
-                        "cannot answer DNS; offering nothing"
-                    );
-                    offer(device, Vec::new()).await?;
+                    let problem = format!("cannot answer DNS: {e:#}");
+                    tracing::error!(problem, "offering nothing");
+                    daemon.problem(Some(problem));
+                    offer(device, Vec::new(), daemon).await?;
                     tokio::time::sleep(config.uplink.interval()).await;
                 }
             },
             Err(e) => {
-                tracing::error!(error = format!("{e:#}"), "cannot forward; offering nothing");
-                offer(device, Vec::new()).await?;
+                let problem = format!("cannot forward: {e:#}");
+                tracing::error!(problem, "offering nothing");
+                daemon.problem(Some(problem));
+                offer(device, Vec::new(), daemon).await?;
                 tokio::time::sleep(config.uplink.interval()).await;
             }
         }
     };
 
     let tunnel = device.packet_tunnel().await?;
-    let counters = Arc::new(forward::Counters::default());
+    let counters = daemon.counters.clone();
+    daemon.problem(None);
     let mtu = usize::from(config.tun.mtu);
     // Both directions on this task: on a small machine, handing packets between threads
     // costs more than it gains (measured in the bench, ADR 0001).
@@ -197,9 +331,9 @@ async fn serve(config: &Config, device: &Arc<Device>) -> anyhow::Result<()> {
     tokio::select! {
         result = up => result.context("tun to tailnet"),
         result = down => result.context("tailnet to tun"),
-        result = watch_uplink(config, device) => result.context("watching the uplink"),
+        result = watch_uplink(config, device, daemon) => result.context("watching the uplink"),
         result = peer_api => result.context("the peer api"),
-        () = keep_rules(config, rules) => unreachable!(),
+        () = keep_rules(config, rules, daemon) => unreachable!(),
         () = report => unreachable!(),
     }
 }
@@ -220,6 +354,7 @@ async fn set_up_forwarding(
         lan: host::lan_subnets(&config.tun.name).await?,
         offered: config.advertise_routes.clone(),
         clamp_mss: config.clamp_mss,
+        ssh_port: config.ssh.as_ref().map(|ssh| ssh.port),
     };
     tracing::info!(lan = ?rules.lan, "clients cannot reach these through the default route");
     rules.apply().await?;
@@ -232,13 +367,15 @@ fn passes(config: &Config) -> pass::Passes {
     pass::Passes {
         tun: config.tun.name.clone(),
         udp_port: (config.udp_port != 0).then_some(config.udp_port),
-        peer_api_port: config.peer_api.as_ref().map(|api| api.port),
+        tcp_ports: (config.peer_api.iter().map(|api| api.port))
+            .chain(config.ssh.iter().map(|ssh| ssh.port))
+            .collect(),
     }
 }
 
 /// Keeps the rules right while the machine changes: its networks (another address from DHCP, a new
 /// Docker network), and another firewall that is loaded again without ours.
-async fn keep_rules(config: &Config, mut rules: firewall::Rules) {
+async fn keep_rules(config: &Config, mut rules: firewall::Rules, daemon: &Daemon) {
     let passes = passes(config);
     let mut every = tokio::time::interval(config.uplink.interval());
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -260,14 +397,17 @@ async fn keep_rules(config: &Config, mut rules: firewall::Rules) {
         }
         .await;
         match result {
-            Ok(()) => failing = false,
+            Ok(()) if failing => {
+                failing = false;
+                daemon.problem(None);
+            }
+            Ok(()) => {}
             // Once, not every few seconds.
             Err(e) if !failing => {
                 failing = true;
-                tracing::error!(
-                    error = format!("{e:#}"),
-                    "the firewall rules may be out of date"
-                );
+                let problem = format!("the firewall rules may be out of date: {e:#}");
+                tracing::error!(problem);
+                daemon.problem(Some(problem));
             }
             Err(_) => {}
         }
@@ -337,11 +477,12 @@ impl doh::Access for Rules {
 
 /// Offers the exit routes while the uplink works and withdraws them while it doesn't, so that
 /// clients choose another exit node (Taillight drops nodes without both default routes).
-async fn watch_uplink(config: &Config, device: &Device) -> anyhow::Result<()> {
+async fn watch_uplink(config: &Config, device: &Device, daemon: &Daemon) -> anyhow::Result<()> {
     let uplink = &config.uplink;
     let up = uplink::reachable(&uplink.targets, uplink.timeout()).await;
     let mut health = uplink::Health::new(up, uplink.down_after, uplink.up_after);
-    offer(device, routes(config, up)).await?;
+    daemon.uplink(up);
+    offer(device, routes(config, up), daemon).await?;
 
     let mut every = tokio::time::interval(uplink.interval());
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -350,7 +491,8 @@ async fn watch_uplink(config: &Config, device: &Device) -> anyhow::Result<()> {
         every.tick().await;
         let ok = uplink::reachable(&uplink.targets, uplink.timeout()).await;
         if let Some(up) = health.observe(ok) {
-            offer(device, routes(config, up)).await?;
+            daemon.uplink(up);
+            offer(device, routes(config, up), daemon).await?;
         }
     }
 }
@@ -364,7 +506,8 @@ fn routes(config: &Config, uplink_up: bool) -> Vec<IpNet> {
     }
 }
 
-async fn offer(device: &Device, routes: Vec<IpNet>) -> anyhow::Result<()> {
+async fn offer(device: &Device, routes: Vec<IpNet>, daemon: &Daemon) -> anyhow::Result<()> {
+    daemon.offers(&routes);
     tracing::info!(?routes, "offering");
     device
         .set_advertised_routes(routes)

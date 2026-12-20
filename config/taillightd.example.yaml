@@ -5,9 +5,17 @@
 # The node's keys. Created on first start; keep it private (mode 0600).
 key_file: /var/lib/taillightd/keys.json
 
-# A file holding an auth key, used only to sign in the first time. Optional: without one, the
-# log shows a sign-in link instead. The file can be deleted once the node is in the tailnet.
+# A file holding an auth key or the secret of an OAuth client (`tskey-client-...`), used only to
+# join the tailnet. Optional: without the file, `taillightd status` shows a sign-in link instead.
+# Readable only by root. It can be deleted once the node is in the tailnet.
 auth_key_file: /etc/taillightd/auth-key
+
+# With an OAuth client's secret, which needs the scope `auth_keys` and the `tags` below:
+# oauth:
+#   # The tailnet forgets the node once it has been offline for a while.
+#   ephemeral: false
+#   # No admin has to approve the node, in a tailnet where devices need that.
+#   preauthorized: false
 
 # Leave out for Tailscale's own control server.
 # control_url: https://controlplane.tailscale.com/
@@ -60,3 +68,7 @@ peer_api:
   port: 5252
   # The name servers it asks.
   resolv_conf: /etc/resolv.conf
+
+# Logging in from the tailnet with SSH, as `tailscale set --ssh`: without passwords or keys, as
+# the `ssh` section of the tailnet's policy allows. Off unless this is here.
+# ssh: {}

@@ -1,0 +1,18 @@
+[Unit]
+Description=SSH logins from the tailnet, for taillightd
+Documentation=file:///usr/share/doc/taillightd/README.md
+After=taillightd.service
+
+[Service]
+# Ends at once when there is no `ssh` in the settings. Not locked down as taillightd is: the sessions run
+# in this service, and people do everything in them.
+ExecStart=/usr/bin/taillightd ssh /etc/taillightd/taillightd.yaml
+Restart=on-failure
+RestartSec=1
+StateDirectory=taillightd
+StateDirectoryMode=0700
+# An update restarts only the service; sessions that still run are not killed with it.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

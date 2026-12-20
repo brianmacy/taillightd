@@ -37,6 +37,37 @@ pub fn name() -> anyhow::Result<String> {
     Ok(name.trim().split('.').next().unwrap_or_default().to_owned())
 }
 
+/// The number of a local user, if there is one of exactly this name. Asks `getent`, as only that knows all
+/// the places that users come from: the program is static and can't load the system's modules for it.
+pub async fn uid_of(name: &str) -> anyhow::Result<Option<u32>> {
+    if !is_user_name(name) {
+        return Ok(None);
+    }
+    let out = Command::new("getent")
+        .args(["passwd", name])
+        .output()
+        .await
+        .context("running getent")?;
+    Ok(out
+        .status
+        .success()
+        .then(|| parse_uid(&String::from_utf8_lossy(&out.stdout), name))
+        .flatten())
+}
+
+/// Names that no program takes for an option or for several words.
+fn is_user_name(name: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._@-".contains(c);
+    !name.is_empty() && name.len() <= 256 && !name.starts_with('-') && name.chars().all(plain)
+}
+
+/// From a line as in `/etc/passwd`. `getent` takes numbers for names too, so the name has to be the same.
+fn parse_uid(line: &str, name: &str) -> Option<u32> {
+    let mut fields = line.trim().split(':');
+    (fields.next()? == name).then_some(())?;
+    fields.nth(1)?.parse().ok()
+}
+
 /// Turn on forwarding, which an exit node needs. Go only warns when it is off; this machine
 /// has no other job, so the daemon turns it on.
 pub fn enable_forwarding() -> anyhow::Result<()> {
@@ -120,6 +151,19 @@ mod tests {
 5: taillight0    inet 100.64.0.9/32 scope global taillight0\\       valid_lft forever preferred_lft forever
 6: tailscale0    inet 100.100.1.1/10 scope global tailscale0\\       valid_lft forever preferred_lft forever
 ";
+
+    #[test]
+    fn users_are_found_by_their_exact_name() {
+        assert_eq!(
+            parse_uid("root:x:0:0:root:/root:/bin/bash\n", "root"),
+            Some(0)
+        );
+        assert_eq!(parse_uid("root:x:0:0:root:/root:/bin/bash\n", "0"), None);
+        for bad in ["", "-c", "a b", "a;b", "a:b", "a\nb"] {
+            assert!(!is_user_name(bad), "{bad:?}");
+        }
+        assert!(is_user_name("alice.b-c_1@example.com"));
+    }
 
     #[test]
     fn lans_are_the_interfaces_subnets() {

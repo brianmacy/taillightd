@@ -21,6 +21,9 @@ tailnet. What it does:
 - Gets along with Docker, ufw and other firewalls made with iptables. With firewalld, put its tunnel
   into the trusted zone: `firewall-cmd --permanent --zone=trusted --add-interface=taillight0`
   (not tested).
+- Joins with a sign-in link, an auth key, or an OAuth client's secret.
+- Says how it is: `sudo taillightd status`, or `--json` for programs.
+- Lets the tailnet log in with SSH, as its policy allows, if you turn that on.
 - Uses post-quantum handshakes only, checked at compile time. Tailscale clients older than 1.106, or
   with hybrid handshakes turned off by the tailnet's policy, can't connect.
 
@@ -40,17 +43,46 @@ sudo systemctl enable --now taillightd
 ```
 
 ```bash
-sudo journalctl -u taillightd | grep "sign in"
+sudo taillightd status
 ```
 
 Open the link it shows and sign in. Then, in Tailscale's admin console, open the machine's *Edit route
 settings* and allow *Use as exit node*; an `autoApprovers` rule does that by itself. Turn off its key
 expiry there too, or give it a tag, so that it does not stop after some months.
 
-Settings are in `/etc/taillightd/taillightd.yaml`. To sign in without a browser, put an auth key into
-the file that `auth_key_file` names before the first start, readable only by root.
+Settings are in `/etc/taillightd/taillightd.yaml`.
 
 Other Linux systems: unpack the tar archive over `/`, and install nftables and iproute2.
+
+### Joining without a browser
+
+Before the first start, put one of these into the file that `auth_key_file` names, readable only by root:
+
+- An **auth key**. It is used once, and expires after at most 90 days.
+- The secret of an **OAuth client** (`tskey-client-...`) with the scope `auth_keys`. It does not expire, so it
+  suits machines that are set up again and again. The node gets the `tags` in the settings, which the client
+  must be allowed to give. taillightd exchanges the secret for an auth key that works once and for ten minutes,
+  and only when the node isn't in the tailnet yet. `oauth` in the settings says whether the node is ephemeral
+  and approved beforehand.
+
+## SSH
+
+Like Tailscale SSH: no passwords or keys, as the tailnet knows who connects, and the `ssh` section of its policy
+says who may log in as whom. To turn it on, add `ssh: {}` to the settings, then:
+
+```bash
+sudo systemctl restart taillightd && sudo systemctl enable --now taillightd-ssh
+```
+
+- Only port 22 on the node's tailnet addresses goes there. The machine's own SSH server keeps port 22 for its
+  other networks, but the tailnet no longer reaches it.
+- Rules with `"action": "check"` work: the user gets a link to sign in again.
+- Sessions end within a few seconds when the policy no longer allows them.
+- It offers shells, commands, `scp` and `sftp` (which needs `openssh-sftp-server`). It refuses port, agent and X11
+  forwarding, does not pass on the client's environment variables, and refuses rules that want sessions recorded,
+  as it can't do that.
+- It needs util-linux's `su`, which starts the sessions through PAM, and `getent`. Alpine's BusyBox `su` will not do.
+- It runs in a service of its own, without taillightd's sandbox, as people do everything in a shell.
 
 ## Build
 
@@ -58,8 +90,8 @@ Other Linux systems: unpack the tar archive over `/`, and install nftables and i
 cargo build --release
 ```
 
-`package/build.sh` makes the static program, the package and the archive, on Linux with `musl-tools`. It depends on the tailscale-rs fork by
-its release tag, `0.8.0+brianmacy.22`. The feature `insecure-bench-control` is only for the bench's
+`package/build.sh` makes the static program, the package and the archive, on Linux with `musl-tools`.
+taillightd depends on the tailscale-rs fork by its release tag, `0.8.0+brianmacy.23`. The feature `insecure-bench-control` is only for the bench's
 plain-HTTP headscale.
 
 ## Bench
@@ -77,7 +109,7 @@ cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings &&
 ```
 
 As root on a throwaway Linux, `cargo test -- --ignored` also tries the rules with the real nftables and
-iptables. GitHub does that for every change, on a host with Docker, and installs the package there.
+iptables, and real SSH sessions with OpenSSH's client. GitHub does that for every change, on a host with Docker, and installs the package there.
 
 To release: raise `version` in `Cargo.toml`, and push a tag such as `v0.1.0`. GitHub builds the packages
 into a draft release; publish it by hand.

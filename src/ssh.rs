@@ -1,0 +1,1031 @@
+//! Logging in from the tailnet with SSH, as Go's Tailscale SSH: no passwords or keys, as WireGuard already
+//! says who connects and the tailnet's policy says as whom they may log in. The daemon decides
+//! ([`crate::control`]); this only asks it and runs the sessions, in a process and a service of its own. So
+//! the daemon keeps its sandbox, which a login shell could not live in.
+//!
+//! `su` starts the sessions: it knows the machine's PAM rules, groups and login shells.
+
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    process::{ExitStatus, Stdio},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::{Context, bail};
+use russh::{
+    Channel, ChannelId, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, MethodKind, MethodSet, Sig,
+    keys::{Algorithm, PrivateKey, ssh_key::LineEnding},
+    server::{Auth, ChannelOpenHandle, Handle, Handler, Msg, Session},
+};
+use rustix::process::{Pid, Signal, kill_process_group};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    process::{Child, Command},
+    sync::{Semaphore, watch},
+    task::JoinSet,
+    time::{sleep, timeout},
+};
+
+use crate::{
+    config::{Config, Ssh},
+    control::{self, Client, Request, Verdict},
+};
+
+const OPENSSH_HOST_KEY: &str = "/etc/ssh/ssh_host_ed25519_key";
+const HOST_KEY: &str = "ssh_host_ed25519_key";
+/// Connections at once, from the whole tailnet.
+const CONNECTIONS: usize = 64;
+/// Sessions at once in one connection, OpenSSH's `MaxSessions`.
+const SESSIONS: usize = 10;
+/// How long a client may take until it is let in.
+const LOGIN: Duration = Duration::from_secs(60);
+/// How long sessions live on without the daemon, such as while it restarts for an update that somebody
+/// installs in one.
+const WITHOUT_DAEMON: Duration = Duration::from_secs(60);
+/// How long the rest of a terminal's output may take once its program has ended.
+const LAST_OUTPUT: Duration = Duration::from_secs(10);
+/// SSH's number for what goes to standard error.
+const STDERR: u32 = 1;
+
+/// The host key, made if there is none.
+pub fn host_key(config: &Config, ssh: &Ssh) -> anyhow::Result<PrivateKey> {
+    let path = match &ssh.host_key_file {
+        Some(path) => path.clone(),
+        None if Path::new(OPENSSH_HOST_KEY).exists() => OPENSSH_HOST_KEY.into(),
+        None => config.key_file.with_file_name(HOST_KEY),
+    };
+    if path.exists() {
+        return russh::keys::load_secret_key(&path, None)
+            .with_context(|| format!("reading {}", path.display()));
+    }
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // Only its owner may read the file.
+    key.write_openssh_file(&path, LineEnding::LF)
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(key)
+}
+
+/// The host key's public half as clients see it, without a comment.
+pub fn public_key(key: &PrivateKey) -> anyhow::Result<String> {
+    let line = key.public_key().to_openssh()?;
+    Ok(line.split(' ').take(2).collect::<Vec<_>>().join(" "))
+}
+
+/// Serves until it fails.
+pub async fn run(config: &Config) -> anyhow::Result<()> {
+    let Some(ssh) = &config.ssh else {
+        tracing::info!("SSH is off: there is no `ssh` in the settings");
+        return Ok(());
+    };
+    let settings = Arc::new(Settings {
+        socket: config.socket.clone(),
+        sftp_server: ssh.sftp_server.clone(),
+    });
+    let addresses = tailnet_addresses(&settings.socket).await;
+    let server = Arc::new(server_config(host_key(config, ssh)?));
+    let places = Arc::new(Semaphore::new(CONNECTIONS));
+    let mut listeners = JoinSet::new();
+    for ip in addresses {
+        let listener = listen((ip, ssh.port).into()).await;
+        tracing::info!(%ip, port = ssh.port, "waiting for SSH connections");
+        let (settings, server, places) = (settings.clone(), server.clone(), places.clone());
+        listeners.spawn(accept(listener, settings, server, places));
+    }
+    match listeners.join_next().await {
+        Some(result) => result?,
+        None => bail!("the node has no addresses"),
+    }
+}
+
+struct Settings {
+    socket: PathBuf,
+    sftp_server: PathBuf,
+}
+
+fn server_config(key: PrivateKey) -> russh::server::Config {
+    russh::server::Config {
+        methods: MethodSet::from(&[MethodKind::None][..]),
+        auth_rejection_time: Duration::ZERO,
+        keys: vec![key],
+        inactivity_timeout: None,
+        // Notices within two minutes that a client has gone.
+        keepalive_interval: Some(Duration::from_secs(30)),
+        nodelay: true,
+        ..Default::default()
+    }
+}
+
+/// Waits until the node is in the tailnet.
+async fn tailnet_addresses(socket: &Path) -> Vec<IpAddr> {
+    let mut said = false;
+    loop {
+        match control::status(socket).await {
+            Ok(status) if !status.addresses.is_empty() => return status.addresses,
+            Ok(_) => {}
+            Err(e) if !said => {
+                said = true;
+                tracing::warn!(error = format!("{e:#}"), "waiting for taillightd");
+            }
+            Err(_) => {}
+        }
+        sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// Waits until the address is there: the daemon gives it to the tunnel only once it forwards.
+async fn listen(address: SocketAddr) -> TcpListener {
+    let mut said = false;
+    loop {
+        match TcpListener::bind(address).await {
+            Ok(listener) => return listener,
+            Err(e) if !said => {
+                said = true;
+                tracing::warn!(%address, error = %e, "can't listen yet");
+            }
+            Err(_) => {}
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn accept(
+    listener: TcpListener,
+    settings: Arc<Settings>,
+    server: Arc<russh::server::Config>,
+    places: Arc<Semaphore>,
+) -> anyhow::Result<()> {
+    loop {
+        let place = places.clone().acquire_owned().await?;
+        let (conn, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            // As when the client has already gone, or there are too many open files.
+            Err(e) => {
+                tracing::warn!(error = %e, "accepting an SSH connection");
+                sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let (settings, server) = (settings.clone(), server.clone());
+        tokio::spawn(async move {
+            if let Err(e) = connection(conn, peer, settings, server).await {
+                tracing::debug!(%peer, error = format!("{e:#}"), "an SSH connection ended");
+            }
+            drop(place);
+        });
+    }
+}
+
+async fn connection(
+    conn: TcpStream,
+    peer: SocketAddr,
+    settings: Arc<Settings>,
+    server: Arc<russh::server::Config>,
+) -> anyhow::Result<()> {
+    let (login, mut logged_in) = watch::channel(None);
+    let handler = Connection {
+        peer,
+        own: conn.local_addr()?,
+        settings,
+        login,
+        channels: JoinSet::new(),
+    };
+    let mut running = std::pin::pin!(async {
+        let session = russh::server::run_stream(server, conn, handler).await?;
+        session.await
+    });
+    tokio::select! {
+        result = &mut running => return result,
+        result = timeout(LOGIN, logged_in.wait_for(Option::is_some)) => {
+            result.context("the client did not log in in time")?.ok();
+        }
+    }
+    running.await
+}
+
+/// Where a login stands. It changes while the connection lasts.
+#[derive(Debug, Clone)]
+enum Login {
+    /// Until the user has done what the message says.
+    Waiting(String),
+    Allowed(Grant),
+    Refused(String),
+}
+
+#[derive(Debug, Clone)]
+struct Grant {
+    local_user: String,
+    message: String,
+    limit: Option<Duration>,
+}
+
+impl From<Verdict> for Login {
+    fn from(verdict: Verdict) -> Self {
+        match verdict {
+            Verdict::Wait { message } => Self::Waiting(message),
+            Verdict::Yes {
+                local_user,
+                message,
+                session_secs,
+            } => Self::Allowed(Grant {
+                local_user,
+                message,
+                limit: (session_secs > 0).then(|| Duration::from_secs(session_secs)),
+            }),
+            Verdict::No { reason } => Self::Refused(reason),
+        }
+    }
+}
+
+struct Connection {
+    peer: SocketAddr,
+    own: SocketAddr,
+    settings: Arc<Settings>,
+    /// `None` until the client has asked to log in.
+    login: watch::Sender<Option<Login>>,
+    /// Ends with the connection: the sessions, and what watches the login.
+    channels: JoinSet<()>,
+}
+
+impl Handler for Connection {
+    type Error = anyhow::Error;
+
+    async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
+        // Each connection gets one answer: what it may do hangs on the user it asked for.
+        if self.login.borrow().is_some() {
+            return Ok(Auth::reject());
+        }
+        let (peer, user) = (self.peer.ip(), user.to_owned());
+        let request = Request::Ssh {
+            peer,
+            user: user.clone(),
+        };
+        let mut client = Client::ask(&self.settings.socket, &request).await?;
+        let first: Verdict = client.next().await?.context("taillightd has stopped")?;
+        let first = Login::from(first);
+        if let Login::Refused(reason) = &first {
+            tracing::info!(%peer, ?user, reason, "SSH login refused");
+            return Ok(Auth::reject());
+        }
+        self.login.send_replace(Some(first));
+        let (login, socket) = (self.login.clone(), self.settings.socket.clone());
+        self.channels.spawn(async move {
+            let reason = match follow(client, &login, &socket, peer, user).await {
+                Ok(reason) => reason,
+                Err(e) => format!("{e:#}"),
+            };
+            login.send_replace(Some(Login::Refused(reason)));
+        });
+        Ok(Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        while self.channels.try_join_next().is_some() {}
+        // One of them watches the login.
+        if self.channels.len() > SESSIONS {
+            // Dropping `reply` refuses the channel.
+            return Ok(());
+        }
+        reply.accept().await;
+        let task = SessionTask {
+            id: channel.id(),
+            handle: session.handle(),
+            login: self.login.subscribe(),
+            settings: self.settings.clone(),
+            peer: self.peer,
+            own: self.own,
+        };
+        self.channels.spawn(async move {
+            let id = task.id;
+            if let Err(e) = task.run(channel).await {
+                tracing::debug!(%id, error = format!("{e:#}"), "an SSH session ended");
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Follows the daemon's decision, then watches that the login stays allowed. Returns why it is not.
+async fn follow(
+    mut client: Client,
+    login: &watch::Sender<Option<Login>>,
+    socket: &Path,
+    peer: IpAddr,
+    user: String,
+) -> anyhow::Result<String> {
+    let grant = loop {
+        let now = login.borrow().clone();
+        match now {
+            Some(Login::Allowed(grant)) => break grant,
+            Some(Login::Refused(reason)) => return Ok(reason),
+            _ => {}
+        }
+        let next: Verdict = client.next().await?.context("taillightd has stopped")?;
+        login.send_replace(Some(next.into()));
+    };
+    tracing::info!(%peer, ?user, local_user = grant.local_user, "SSH login");
+
+    let request = Request::SshWatch {
+        peer,
+        user,
+        local_user: grant.local_user,
+    };
+    let mut last_seen = tokio::time::Instant::now();
+    loop {
+        if let Ok(mut client) = Client::ask(socket, &request).await {
+            if let Ok(Some(Verdict::No { reason })) = client.next().await {
+                return Ok(reason);
+            }
+            last_seen = tokio::time::Instant::now();
+        } else if last_seen.elapsed() > WITHOUT_DAEMON {
+            return Ok("taillightd does not run any more".into());
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// The terminal that a client asked for.
+#[derive(Debug, Clone)]
+struct Terminal {
+    term: String,
+    columns: u16,
+    rows: u16,
+}
+
+impl Terminal {
+    fn new(term: &str, columns: u32, rows: u32) -> Self {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "-+._".contains(c);
+        let term = match !term.is_empty() && term.len() <= 64 && term.chars().all(plain) {
+            true => term,
+            false => "dumb",
+        };
+        let cells = |count: u32| u16::try_from(count).unwrap_or(u16::MAX);
+        Self {
+            term: term.to_owned(),
+            columns: cells(columns),
+            rows: cells(rows),
+        }
+    }
+
+    fn size(&self) -> pty_process::Size {
+        pty_process::Size::new(self.rows, self.columns)
+    }
+}
+
+/// What a session runs.
+enum Program {
+    Shell,
+    /// A command line for the user's shell.
+    Command(String),
+}
+
+/// One session: a shell, a command or a file transfer.
+struct SessionTask {
+    id: ChannelId,
+    handle: Handle,
+    login: watch::Receiver<Option<Login>>,
+    settings: Arc<Settings>,
+    peer: SocketAddr,
+    own: SocketAddr,
+}
+
+impl SessionTask {
+    async fn run(mut self, channel: Channel<Msg>) -> anyhow::Result<()> {
+        let (mut requests, out) = channel.split();
+        let Some((program, terminal)) = self.wanted(&mut requests).await? else {
+            return Ok(());
+        };
+        let status = match self.allowed(&out, terminal.is_some()).await? {
+            Ok(grant) => {
+                self.session(requests, &out, program, terminal, grant)
+                    .await?
+            }
+            Err(reason) => {
+                say(&out, &format!("taillightd: {reason}"), terminal.is_some()).await?;
+                255
+            }
+        };
+        out.eof().await?;
+        out.exit_status(status).await?;
+        out.close().await?;
+        Ok(())
+    }
+
+    /// What the client wants to run. `None` if it goes away before it says so.
+    async fn wanted(
+        &self,
+        requests: &mut ChannelReadHalf,
+    ) -> anyhow::Result<Option<(Program, Option<Terminal>)>> {
+        let mut terminal = None;
+        while let Some(message) = requests.wait().await {
+            let (program, want_reply) = match message {
+                ChannelMsg::RequestPty {
+                    want_reply,
+                    term,
+                    col_width,
+                    row_height,
+                    ..
+                } => {
+                    terminal = Some(Terminal::new(&term, col_width, row_height));
+                    self.reply(want_reply, true).await?;
+                    continue;
+                }
+                ChannelMsg::RequestShell { want_reply } => (Program::Shell, want_reply),
+                ChannelMsg::Exec {
+                    want_reply,
+                    command,
+                } => match String::from_utf8(command) {
+                    Ok(command) if !command.contains('\0') => {
+                        (Program::Command(command), want_reply)
+                    }
+                    _ => {
+                        self.reply(want_reply, false).await?;
+                        continue;
+                    }
+                },
+                ChannelMsg::RequestSubsystem { want_reply, name } => {
+                    let server = &self.settings.sftp_server;
+                    if name != "sftp" || !server.exists() {
+                        self.reply(want_reply, false).await?;
+                        continue;
+                    }
+                    let server = quoted(&server.to_string_lossy());
+                    (Program::Command(format!("exec {server}")), want_reply)
+                }
+                // The environment, the agent and X11 are not passed on.
+                ChannelMsg::SetEnv { want_reply, .. }
+                | ChannelMsg::AgentForward { want_reply }
+                | ChannelMsg::RequestX11 { want_reply, .. } => {
+                    self.reply(want_reply, false).await?;
+                    continue;
+                }
+                ChannelMsg::WindowChange {
+                    col_width,
+                    row_height,
+                    ..
+                } => {
+                    if let Some(terminal) = &mut terminal {
+                        *terminal = Terminal::new(&terminal.term, col_width, row_height);
+                    }
+                    continue;
+                }
+                ChannelMsg::Close => return Ok(None),
+                _ => continue,
+            };
+            self.reply(want_reply, true).await?;
+            return Ok(Some((program, terminal)));
+        }
+        Ok(None)
+    }
+
+    async fn reply(&self, wanted: bool, success: bool) -> anyhow::Result<()> {
+        if wanted {
+            let sent = match success {
+                true => self.handle.channel_success(self.id).await,
+                false => self.handle.channel_failure(self.id).await,
+            };
+            sent.map_err(|()| anyhow::anyhow!("the connection has ended"))?;
+        }
+        Ok(())
+    }
+
+    /// Waits for the decision, and passes on what the user has to do for it.
+    async fn allowed(
+        &mut self,
+        out: &ChannelWriteHalf<Msg>,
+        terminal: bool,
+    ) -> anyhow::Result<Result<Grant, String>> {
+        loop {
+            let login = self.login.borrow_and_update().clone();
+            match login {
+                Some(Login::Allowed(grant)) => {
+                    say(out, &grant.message, terminal).await?;
+                    return Ok(Ok(grant));
+                }
+                Some(Login::Refused(reason)) => return Ok(Err(reason)),
+                Some(Login::Waiting(message)) => say(out, &message, terminal).await?,
+                None => {}
+            }
+            self.login.changed().await?;
+        }
+    }
+
+    /// Runs the program to its end, or until the login is no longer allowed. Returns its exit status.
+    async fn session(
+        mut self,
+        requests: ChannelReadHalf,
+        out: &ChannelWriteHalf<Msg>,
+        program: Program,
+        terminal: Option<Terminal>,
+        grant: Grant,
+    ) -> anyhow::Result<u32> {
+        let has_terminal = terminal.is_some();
+        let mut running = self.start(&program, terminal.as_ref(), &grant.local_user)?;
+        let group = Group::of(&running.child)?;
+
+        let mut output = JoinSet::new();
+        if let Some(from) = running.stdout.take() {
+            output.spawn(copy(from, out.make_writer()));
+        }
+        if let Some(from) = running.stderr.take() {
+            output.spawn(copy(from, out.make_writer_ext(Some(STDERR))));
+        }
+        let input = feed(
+            requests,
+            running.stdin.take(),
+            running.resize.take(),
+            &group,
+        );
+        let ended = async {
+            let status = running.child.wait().await?;
+            // As OpenSSH: without a terminal, until nothing writes any more.
+            let last = async { while output.join_next().await.is_some() {} };
+            match has_terminal {
+                true => _ = timeout(LAST_OUTPUT, last).await,
+                false => last.await,
+            }
+            anyhow::Ok(status)
+        };
+        let refused = async {
+            let refused = |login: &Option<Login>| matches!(login, Some(Login::Refused(_)));
+            match self.login.wait_for(refused).await.as_deref() {
+                Ok(Some(Login::Refused(reason))) => reason.clone(),
+                _ => "the connection has ended".into(),
+            }
+        };
+        let too_long = async {
+            match grant.limit {
+                Some(limit) => sleep(limit).await,
+                None => std::future::pending().await,
+            }
+        };
+        let why = tokio::select! {
+            status = ended => {
+                group.ended();
+                return Ok(exit_status(status?));
+            }
+            () = input => bail!("the client has gone"),
+            why = refused => why,
+            () = too_long => "the session has lasted as long as the tailnet's policy allows".into(),
+        };
+        tracing::info!(peer = %self.peer, why, "ending an SSH session");
+        say(out, &format!("\ntaillightd: {why}"), has_terminal).await?;
+        Ok(255)
+    }
+
+    fn start(
+        &self,
+        program: &Program,
+        terminal: Option<&Terminal>,
+        local_user: &str,
+    ) -> anyhow::Result<Running> {
+        let (args, environment) = self.su(program, terminal, local_user);
+        let Some(terminal) = terminal else {
+            let mut child = Command::new("su")
+                .args(args)
+                .env_clear()
+                .envs(environment)
+                .current_dir("/")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .context("running su")?;
+            return Ok(Running {
+                stdin: child.stdin.take().map(|to| Box::new(to) as _),
+                stdout: child.stdout.take().map(|from| Box::new(from) as _),
+                stderr: child.stderr.take().map(|from| Box::new(from) as _),
+                resize: None,
+                child,
+            });
+        };
+        let (pty, pts) = pty_process::open().context("opening a terminal")?;
+        pty.resize(terminal.size())?;
+        // This makes it the leader of a session of its own, with the terminal as its own.
+        let child = pty_process::Command::new("su")
+            .args(args)
+            .env_clear()
+            .envs(environment)
+            .current_dir("/")
+            .spawn(pts)
+            .context("running su")?;
+        let (from, to) = pty.into_split();
+        let to = Arc::new(tokio::sync::Mutex::new(to));
+        Ok(Running {
+            stdin: None,
+            stdout: Some(Box::new(from)),
+            stderr: None,
+            resize: Some(to),
+            child,
+        })
+    }
+
+    /// `su`'s arguments and environment. It clears the environment but for what it is told to keep.
+    fn su(
+        &self,
+        program: &Program,
+        terminal: Option<&Terminal>,
+        local_user: &str,
+    ) -> (Vec<String>, HashMap<&'static str, String>) {
+        let (peer, own) = (self.peer, self.own);
+        // Clients connect to port 22, whatever the port here is.
+        let connection = format!("{} {} {} 22", peer.ip(), peer.port(), own.ip());
+        let mut environment = HashMap::from([
+            ("PATH", std::env::var("PATH").unwrap_or_default()),
+            ("SSH_CONNECTION", connection),
+        ]);
+        if let Some(terminal) = terminal {
+            environment.insert("TERM", terminal.term.clone());
+        }
+        let mut args = vec![
+            "--login".to_owned(),
+            "--whitelist-environment=SSH_CONNECTION".to_owned(),
+        ];
+        if let Program::Command(command) = program {
+            // Unlike `--command`, this keeps the terminal and the process group.
+            args.push(format!("--session-command={command}"));
+        }
+        args.extend(["--".to_owned(), local_user.to_owned()]);
+        (args, environment)
+    }
+}
+
+type Input = Box<dyn AsyncWrite + Send + Unpin>;
+type Output = Box<dyn AsyncRead + Send + Unpin>;
+type TerminalInput = Arc<tokio::sync::Mutex<pty_process::OwnedWritePty>>;
+
+/// A program that has been started, and the ways to it.
+struct Running {
+    child: Child,
+    stdin: Option<Input>,
+    stdout: Option<Output>,
+    stderr: Option<Output>,
+    /// With a terminal, its input and size instead of `stdin`.
+    resize: Option<TerminalInput>,
+}
+
+/// The session's processes. They are told to end when this goes before they have.
+struct Group(Mutex<Option<Pid>>);
+
+impl Group {
+    fn of(child: &Child) -> anyhow::Result<Self> {
+        let id = child.id().context("the program has already ended")?;
+        let pid = Pid::from_raw(i32::try_from(id)?).context("a process has the number 0")?;
+        Ok(Self(Mutex::new(Some(pid))))
+    }
+
+    fn signal(&self, signal: Signal) {
+        if let Some(pid) = *self.0.lock().unwrap_or_else(|e| e.into_inner())
+            && let Err(e) = kill_process_group(pid, signal)
+        {
+            tracing::debug!(error = %e, "signalling a session");
+        }
+    }
+
+    /// Its number may soon be that of others.
+    fn ended(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.signal(Signal::HUP);
+        // `su` takes this one to end what it has started.
+        self.signal(Signal::TERM);
+    }
+}
+
+/// Passes on what the client sends. Returns when it closes the channel.
+async fn feed(
+    mut requests: ChannelReadHalf,
+    mut stdin: Option<Input>,
+    terminal: Option<TerminalInput>,
+    group: &Group,
+) {
+    while let Some(message) = requests.wait().await {
+        match message {
+            ChannelMsg::Data { data } => {
+                let written = match (&mut stdin, &terminal) {
+                    (Some(stdin), _) => stdin.write_all(&data).await,
+                    (None, Some(terminal)) => terminal.lock().await.write_all(&data).await,
+                    (None, None) => Ok(()),
+                };
+                // The program reads no more; it may still write.
+                if written.is_err() {
+                    stdin = None;
+                }
+            }
+            ChannelMsg::Eof => stdin = None,
+            ChannelMsg::WindowChange {
+                col_width,
+                row_height,
+                ..
+            } => {
+                if let Some(terminal) = &terminal {
+                    let size = Terminal::new("", col_width, row_height).size();
+                    if let Err(e) = terminal.lock().await.resize(size) {
+                        tracing::debug!(error = %e, "resizing a terminal");
+                    }
+                }
+            }
+            ChannelMsg::Signal { signal } => {
+                if let Some(signal) = known(&signal) {
+                    group.signal(signal);
+                }
+            }
+            ChannelMsg::Close => return,
+            _ => {}
+        }
+    }
+}
+
+fn known(signal: &Sig) -> Option<Signal> {
+    Some(match signal {
+        Sig::HUP => Signal::HUP,
+        Sig::INT => Signal::INT,
+        Sig::KILL => Signal::KILL,
+        Sig::QUIT => Signal::QUIT,
+        Sig::TERM => Signal::TERM,
+        Sig::USR1 => Signal::USR1,
+        _ => return None,
+    })
+}
+
+/// Copies until either end has gone. A terminal's end shows as an error on Linux.
+async fn copy(mut from: Output, to: impl AsyncWrite) {
+    let mut to = std::pin::pin!(to);
+    let mut buffer = vec![0; 32 << 10];
+    while let Ok(count @ 1..) = from.read(&mut buffer).await {
+        if to.write_all(&buffer[..count]).await.is_err() || to.flush().await.is_err() {
+            break;
+        }
+    }
+}
+
+/// Shows text to the user. A terminal needs the cursor moved to the line's start.
+async fn say(out: &ChannelWriteHalf<Msg>, text: &str, terminal: bool) -> anyhow::Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let mut text = text.to_owned();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    if terminal {
+        text = text.replace('\n', "\r\n");
+    }
+    out.extended_data_bytes(STDERR, text.into_bytes()).await?;
+    Ok(())
+}
+
+/// As shells number it: the status, or 128 and the signal.
+fn exit_status(status: ExitStatus) -> u32 {
+    use std::os::unix::process::ExitStatusExt;
+    let code = status.code().or(status.signal().map(|signal| 128 + signal));
+    code.and_then(|code| code.try_into().ok()).unwrap_or(255)
+}
+
+/// One word for a shell.
+fn quoted(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_host_key_stays_the_same_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::parse(include_str!("../config/taillightd.example.yaml")).unwrap();
+        config.key_file = dir.path().join("state").join("keys.json");
+        let path = dir.path().join("state").join(HOST_KEY);
+        let ssh = Ssh {
+            port: 5253,
+            host_key_file: Some(path.clone()),
+            sftp_server: "/none".into(),
+        };
+        let first = public_key(&host_key(&config, &ssh).unwrap()).unwrap();
+        assert!(first.starts_with("ssh-ed25519 AAAA"), "{first}");
+        assert_eq!(first.split(' ').count(), 2);
+        assert_eq!(
+            public_key(&host_key(&config, &ssh).unwrap()).unwrap(),
+            first
+        );
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn terminals_have_harmless_names() {
+        assert_eq!(
+            Terminal::new("xterm-256color", 80, 24).term,
+            "xterm-256color"
+        );
+        for bad in ["", "a b", "../../x", "x\n"] {
+            assert_eq!(Terminal::new(bad, 80, 24).term, "dumb", "{bad:?}");
+        }
+        assert_eq!(Terminal::new("vt100", 1 << 20, 24).columns, u16::MAX);
+    }
+
+    #[test]
+    fn words_are_quoted() {
+        assert_eq!(quoted("/a b/it's"), r"'/a b/it'\''s'");
+    }
+
+    /// A daemon that lets everybody in as root, and `late` only after a sign-in, until it is told to stop.
+    async fn daemon(listener: tokio::net::UnixListener, mut allowed: watch::Receiver<bool>) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        loop {
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut changes = allowed.clone();
+            allowed.borrow_and_update();
+            tokio::spawn(async move {
+                let (read, mut out) = conn.into_split();
+                let line = BufReader::new(read).lines().next_line().await.unwrap();
+                let yes = Verdict::Yes {
+                    local_user: "root".into(),
+                    message: String::new(),
+                    session_secs: 0,
+                };
+                let no = |reason: &str| Verdict::No {
+                    reason: reason.into(),
+                };
+                let request = serde_json::from_str(&line.unwrap()).unwrap();
+                let answers = match request {
+                    Request::Ssh { user, .. } if user == "stranger" => vec![no("strangers")],
+                    Request::Ssh { user, .. } if user == "late" => vec![
+                        Verdict::Wait {
+                            message: "open https://example.com/a/1".into(),
+                        },
+                        yes,
+                    ],
+                    Request::Ssh { .. } => vec![yes],
+                    Request::SshWatch { .. } => {
+                        changes.wait_for(|allowed| !allowed).await.unwrap();
+                        vec![no("revoked")]
+                    }
+                    Request::Status => vec![],
+                };
+                for answer in answers {
+                    let line = serde_json::to_string(&answer).unwrap() + "\n";
+                    // Who watched a session has gone with it.
+                    if out.write_all(line.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    }
+
+    struct Client {
+        port: u16,
+    }
+
+    impl Client {
+        async fn run(&self, options: &[&str], user: &str, command: &str, input: &str) -> Ran {
+            let mut child = Command::new("ssh")
+                .args(["-F", "none", "-o", "UserKnownHostsFile=/dev/null"])
+                .args(["-o", "StrictHostKeyChecking=no", "-o", "LogLevel=ERROR"])
+                .args(["-o", "BatchMode=yes", "-p", &self.port.to_string()])
+                .args(options)
+                .arg(format!("{user}@127.0.0.1"))
+                .args((!command.is_empty()).then_some(command))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(input.as_bytes()).await.unwrap();
+            drop(stdin);
+            let out = timeout(Duration::from_secs(20), child.wait_with_output());
+            let out = out.await.expect("ssh ends").unwrap();
+            Ran {
+                code: out.status.code().unwrap(),
+                out: String::from_utf8_lossy(&out.stdout).into_owned(),
+                err: String::from_utf8_lossy(&out.stderr).into_owned(),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct Ran {
+        code: i32,
+        out: String,
+        err: String,
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs root, util-linux's su and OpenSSH's client: only in a throwaway Linux"]
+    async fn openssh_s_client_gets_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let (allow, allowed) = watch::channel(true);
+        tokio::spawn(daemon(control::listen(&socket).unwrap(), allowed));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let settings = Settings {
+            socket,
+            sftp_server: "/usr/lib/openssh/sftp-server".into(),
+        };
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let server = Arc::new(server_config(key));
+        let places = Arc::new(Semaphore::new(CONNECTIONS));
+        tokio::spawn(accept(listener, Arc::new(settings), server, places));
+        let client = Client { port };
+
+        // A command: its output, errors, input and status, in a login environment.
+        let ran = client
+            .run(
+                &[],
+                "root",
+                "cat; echo err >&2; id -un; echo $HOME; exit 7",
+                "in\n",
+            )
+            .await;
+        assert_eq!(
+            (ran.code, ran.out.as_str()),
+            (7, "in\nroot\n/root\n"),
+            "{ran:?}"
+        );
+        assert_eq!(ran.err, "err\n");
+        let ran = client.run(&[], "root", "echo $SSH_CONNECTION", "").await;
+        assert!(ran.out.starts_with("127.0.0.1 "), "{ran:?}");
+        assert!(ran.out.ends_with(" 127.0.0.1 22\n"), "{ran:?}");
+        // Much output arrives whole.
+        let ran = client
+            .run(&[], "root", "head -c 20000000 /dev/zero | tr '\\0' x", "")
+            .await;
+        assert_eq!((ran.code, ran.out.len()), (0, 20_000_000));
+
+        // A terminal, and a shell in it.
+        let ran = client
+            .run(&["-tt"], "root", "tty; echo $TERM; exit 3", "")
+            .await;
+        assert_eq!(ran.code, 3, "{ran:?}");
+        assert!(ran.out.starts_with("/dev/pts/"), "{ran:?}");
+        let ran = client
+            .run(&["-tt"], "root", "", "echo a$((1+1))b\nexit 4\n")
+            .await;
+        assert_eq!(ran.code, 4, "{ran:?}");
+        assert!(ran.out.contains("a2b"), "{ran:?}");
+
+        // Refused, and after a sign-in.
+        let ran = client.run(&[], "stranger", "id", "").await;
+        assert_eq!((ran.code, ran.out.as_str()), (255, ""), "{ran:?}");
+        let ran = client.run(&[], "late", "id -un", "").await;
+        assert_eq!(ran.out, "root\n", "{ran:?}");
+
+        // A file transfer.
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        std::fs::write(&from, vec![7; 3_000_000]).unwrap();
+        let status = Command::new("scp")
+            .args(["-F", "none", "-o", "UserKnownHostsFile=/dev/null"])
+            .args(["-o", "StrictHostKeyChecking=no", "-P", &port.to_string()])
+            .arg(&from)
+            .arg(format!("root@127.0.0.1:{}", to.display()))
+            .status();
+        assert!(status.await.unwrap().success());
+        assert_eq!(std::fs::read(&to).unwrap(), vec![7; 3_000_000]);
+
+        // Forwarding is refused.
+        let ran = client.run(&["-W", "127.0.0.1:9"], "root", "", "").await;
+        assert_eq!(ran.code, 255, "{ran:?}");
+
+        // When the login is revoked, the session ends with all it has started.
+        let mark = dir.path().join("pid");
+        let command = format!("sleep 300 & echo $! > {}; wait", mark.display());
+        let session = tokio::spawn(async move { client.run(&[], "root", &command, "").await });
+        while !mark.exists() {
+            sleep(Duration::from_millis(50)).await;
+        }
+        allow.send_replace(false);
+        let ran = session.await.unwrap();
+        assert_eq!(ran.code, 255, "{ran:?}");
+        assert!(ran.err.contains("revoked"), "{ran:?}");
+        let pid = std::fs::read_to_string(&mark).unwrap();
+        let process = PathBuf::from(format!("/proc/{}", pid.trim()));
+        for _ in 0..40 {
+            if !process.exists() {
+                return;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the session's program still runs");
+    }
+}

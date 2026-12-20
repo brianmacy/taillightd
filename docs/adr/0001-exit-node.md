@@ -122,6 +122,22 @@ to go down and up) and `peer_api` (port, `resolv_conf`). `taillightd check <file
   some of the node's blocking tasks never end, and without the limit the process hung after
   `ending`, found in the bench).
 
+### Enrollment, status and SSH (2026-12-20)
+
+- **OAuth.** A secret is exchanged for a single-use auth key only if the node isn't in the tailnet: if it has keys, it
+  first starts with those. The settings replace the `?ephemeral=...` that Go reads from the secret.
+- **Status.** The daemon answers on a Unix socket that only root may open, one JSON value a line. Fields that are
+  missing are empty, so that one version's program can ask the other's daemon.
+- **SSH is a second process.** The daemon holds few capabilities and sees little of the file system, and a login
+  shell would inherit that. `taillightd ssh` runs the sessions without that sandbox; for every login it asks the
+  daemon, which has the tailnet's policy and evaluates it as Go does, and which then watches that the login stays
+  allowed. Without the daemon, nobody new gets in, and sessions end after a minute.
+- **Port 22 is redirected** by the daemon's own nftables table, for the tunnel only. Listening on it would fail
+  where OpenSSH already holds port 22 on all addresses.
+- **`su --login` starts the sessions**, not code of ours: PAM, groups, limits and login shells are the machine's.
+  Users are looked up with `getent`, as a static program can't load the system's modules for that.
+- **Not built:** forwarding, the client's environment, session recording (such rules are refused).
+
 ## Measurements
 
 Bench: one Linux VM (Apple `container`, Kata 6.18 kernel, 4 vCPUs) on a MacBook,

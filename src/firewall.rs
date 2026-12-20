@@ -38,6 +38,8 @@ pub struct Rules {
     /// Subnets this node offers: reachable even where they overlap the blocked ones.
     pub offered: Vec<IpNet>,
     pub clamp_mss: bool,
+    /// Where the SSH service listens, if there is one: clients' port 22 is redirected there.
+    pub ssh_port: Option<u16>,
 }
 
 impl Rules {
@@ -63,6 +65,17 @@ impl Rules {
             String::new()
         };
 
+        let ssh = match self.ssh_port {
+            Some(port) => format!(
+                "\tchain prerouting {{\n\
+                 \t\ttype nat hook prerouting priority dstnat; policy accept;\n\
+                 \t\tiifname \"{tun}\" ip daddr {self_v4} tcp dport 22 redirect to :{port}\n\
+                 \t\tiifname \"{tun}\" ip6 daddr {self_v6} tcp dport 22 redirect to :{port}\n\
+                 \t}}\n"
+            ),
+            None => String::new(),
+        };
+
         // `add` then `delete` makes the delete safe when the table does not exist yet.
         format!(
             "add table inet {TABLE}\n\
@@ -71,6 +84,7 @@ impl Rules {
              \tset blocked_v4 {{\n\t\ttype ipv4_addr; flags interval; auto-merge\n\t\telements = {{ {blocked_v4} }}\n\t}}\n\
              \tset blocked_v6 {{\n\t\ttype ipv6_addr; flags interval; auto-merge\n\t\telements = {{ {blocked_v6} }}\n\t}}\n\
              {offered}\
+             {ssh}\
              \tchain input {{\n\
              \t\ttype filter hook input priority filter; policy accept;\n\
              \t\tiifname \"{tun}\" ip daddr {self_v4} accept\n\
@@ -175,6 +189,7 @@ mod tests {
             ],
             offered: vec!["192.168.7.0/24".parse().unwrap()],
             clamp_mss: true,
+            ssh_port: Some(5253),
         }
     }
 
@@ -190,6 +205,7 @@ mod tests {
             "iifname \"taillight0\" ip daddr @offered_v4 accept\n\t\tiifname \"taillight0\" ip6 daddr @offered_v6 accept\n\t\tiifname \"taillight0\" ip daddr @blocked_v4 drop",
             "iifname \"taillight0\" ip6 daddr fd7a:115c:a1e0::9 accept",
             "iifname \"taillight0\" oifname != \"taillight0\" masquerade",
+            "iifname \"taillight0\" ip daddr 100.64.0.9 tcp dport 22 redirect to :5253",
             "oifname \"taillight0\" tcp flags syn tcp option maxseg size set rt mtu",
         ] {
             assert!(ruleset.contains(expected), "{expected}\n{ruleset}");
@@ -197,12 +213,14 @@ mod tests {
     }
 
     #[test]
-    fn clamping_can_be_left_out() {
+    fn clamping_and_ssh_can_be_left_out() {
         let ruleset = Rules {
             clamp_mss: false,
+            ssh_port: None,
             ..rules()
         }
         .ruleset();
+        assert!(!ruleset.contains("redirect"));
         assert!(!ruleset.contains("maxseg"));
     }
 

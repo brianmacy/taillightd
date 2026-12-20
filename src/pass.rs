@@ -18,8 +18,8 @@ pub struct Passes {
     pub tun: String,
     /// WireGuard's port, unless it changes with each start.
     pub udp_port: Option<u16>,
-    /// The peer API's port.
-    pub peer_api_port: Option<u16>,
+    /// The TCP ports that are open to the tailnet: the peer API's and SSH's.
+    pub tcp_ports: Vec<u16>,
 }
 
 impl Passes {
@@ -36,7 +36,7 @@ impl Passes {
         if let Some(port) = self.udp_port {
             rules.push(("INPUT", format!("-p udp -m udp --dport {port}")));
         }
-        if let Some(port) = self.peer_api_port {
+        for port in &self.tcp_ports {
             rules.push(("INPUT", format!("-i {tun} -p tcp -m tcp --dport {port}")));
         }
         rules
@@ -154,7 +154,7 @@ mod tests {
         Passes {
             tun: "taillight0".into(),
             udp_port: Some(41641),
-            peer_api_port: Some(5252),
+            tcp_ports: vec![5252],
         }
     }
 
@@ -192,7 +192,7 @@ mod tests {
     fn ports_that_change_or_are_not_used_are_not_opened() {
         let passes = Passes {
             udp_port: None,
-            peer_api_port: None,
+            tcp_ports: vec![],
             ..passes()
         };
         assert!(
