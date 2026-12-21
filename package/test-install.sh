@@ -20,6 +20,13 @@ if sudo nsenter -t "$pid" -m sh -c 'touch /run/taillightd-probe' 2>/dev/null; th
     echo "the service may write anywhere in /run" >&2
     exit 1
 fi
+# A second one refuses to start beside it.
+if sudo taillightd run 2>/tmp/second; then
+    echo "a second taillightd ran" >&2
+    exit 1
+fi
+grep -q "already runs" /tmp/second
+systemd-analyze security taillightd --no-pager | tail -1
 # Without `ssh` in the settings, its service has nothing to do.
 sudo systemctl start taillightd-ssh
 # Nothing is forwarded or let through before somebody has signed in.

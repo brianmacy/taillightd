@@ -131,6 +131,8 @@ fn block_on<T>(work: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<
 }
 
 async fn run(config: Config) -> anyhow::Result<()> {
+    // Before anything that another one would lose: its socket, its table, its node.
+    let _only = only_instance(state_dir(&config))?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
 
@@ -245,12 +247,41 @@ async fn start_device(
 
 /// Where Tailnet Lock's chain is kept: the folder `tailnet-lock` beside the key file.
 fn tailnet_lock_dir(config: &Config) -> std::path::PathBuf {
-    let dir = config
+    state_dir(config).join(TAILNET_LOCK_FOLDER)
+}
+
+/// The folder of the key file, where the node keeps its state.
+fn state_dir(config: &Config) -> &std::path::Path {
+    config
         .key_file
         .parent()
-        .unwrap_or(std::path::Path::new("."));
-    dir.join(TAILNET_LOCK_FOLDER)
+        .unwrap_or(std::path::Path::new("."))
 }
+
+/// Takes the lock of the state folder, which is held while the node runs: two nodes with the same
+/// keys would take each other's place in the tailnet, and the second would replace the first's
+/// socket, table and routes.
+fn only_instance(dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    use rustix::fs::{FlockOperation, flock};
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join(INSTANCE_LOCK);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(file),
+        Err(rustix::io::Errno::WOULDBLOCK) => bail!(
+            "taillightd already runs with {}: stop it first (systemctl stop taillightd)",
+            dir.display()
+        ),
+        Err(e) => Err(e).with_context(|| format!("locking {}", path.display())),
+    }
+}
+
+const INSTANCE_LOCK: &str = "taillightd.lock";
 
 const TAILNET_LOCK_FOLDER: &str = "tailnet-lock";
 
@@ -593,3 +624,20 @@ async fn offer(device: &Device, routes: Vec<IpNet>, daemon: &Daemon) -> anyhow::
         .context("telling control which routes this node offers")
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_one_instance_runs_with_a_state_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let first = only_instance(&state).unwrap();
+        let error = only_instance(&state).unwrap_err().to_string();
+        assert!(error.contains("already runs"), "{error}");
+        // Another folder is another node.
+        only_instance(dir.path()).unwrap();
+        drop(first);
+        only_instance(&state).unwrap();
+    }
+}
