@@ -96,8 +96,9 @@ fn forwarding_error(path: &str, e: std::io::Error) -> anyhow::Error {
     anyhow::Error::new(e).context(what)
 }
 
-/// The subnets of the host's interfaces, other than the tunnel's and single addresses: Go's
-/// `interfaceRoutes`, which an exit node's default route must not reach.
+/// The subnets of the host's interfaces, other than the tunnel's: Go's `interfaceRoutes`, which an
+/// exit node's default route must not reach. Single addresses (`/32`, `/128`, as a cloud VM's public
+/// address or one from DHCPv6) are the host's own, which Go keeps from the default route too.
 pub async fn lan_subnets(tun: &str) -> anyhow::Result<Vec<IpNet>> {
     let out = Command::new("ip")
         .args(["-o", "addr", "show"])
@@ -124,9 +125,8 @@ fn parse_subnets(text: &str, tun: &str) -> Vec<IpNet> {
                 return None;
             }
             let net: IpNet = addr.parse().ok()?;
-            let single = net.prefix_len() == net.max_prefix_len();
             let ours = tailnet.iter().any(|t| t.contains(&net.addr()));
-            (!single && !ours).then(|| net.trunc())
+            (!ours).then(|| net.trunc())
         })
         .collect();
     nets.sort();
@@ -172,6 +172,8 @@ mod tests {
 2: eth0    inet 203.0.113.10/24 brd 203.0.113.255 scope global eth0\\       valid_lft forever preferred_lft forever
 2: eth0    inet6 2001:db8:1::10/64 scope global \\       valid_lft forever preferred_lft forever
 2: eth0    inet6 fe80::1/64 scope link \\       valid_lft forever preferred_lft forever
+2: eth0    inet 198.51.100.7/32 scope global eth0\\       valid_lft forever preferred_lft forever
+2: eth0    inet6 2001:db8:2::7/128 scope global dynamic \\       valid_lft 3600sec preferred_lft 3600sec
 5: taillight0    inet 100.64.0.9/32 scope global taillight0\\       valid_lft forever preferred_lft forever
 6: tailscale0    inet 100.100.1.1/10 scope global tailscale0\\       valid_lft forever preferred_lft forever
 ";
@@ -192,10 +194,14 @@ mod tests {
     #[test]
     fn lans_are_the_interfaces_subnets() {
         let nets = parse_subnets(IP_ADDR, "taillight0");
+        // The host's single addresses too, as its loopback `::1`; not the tunnel's.
         let expected: Vec<IpNet> = [
             "127.0.0.0/8",
+            "198.51.100.7/32",
             "203.0.113.0/24",
+            "::1/128",
             "2001:db8:1::/64",
+            "2001:db8:2::7/128",
             "fe80::/64",
         ]
         .map(|net| net.parse().unwrap())

@@ -70,13 +70,24 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
   into the tailnet with `PacketSender::send`, which routes them to the client by its address.
 - One nftables table, `inet taillightd`, replaced as a whole in one transaction:
   - **guest Wi-Fi** (Go's `shrinkDefaultRoute` and `removeFromDefaultRoute`): through the
-    default route, clients cannot reach the host's LAN subnets, private and link-local ranges,
-    multicast or the tailnet's own ranges, except subnets the node offers explicitly. Same set as
-    Go; tested in the bench (the directly attached "internet" subnet was unreachable until moved
-    one hop away);
+    default route, clients cannot reach the host's LAN subnets and its own single addresses (a
+    cloud VM's `/32`, a `/128` from DHCPv6), private and link-local ranges, multicast or the
+    tailnet's own ranges, except subnets the node offers explicitly. Same set as Go; tested in the
+    bench (the directly attached "internet" subnet was unreachable until moved one hop away);
+  - **anti-spoofing**, as Go's `ts-input` and `ts-forward`: the tailnet's source addresses
+    (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and the node's own tailnet addresses come only through
+    the tunnel (or `lo`); nothing else starts a connection into the tunnel. Like Go, this drops
+    traffic from a CGNAT `100.64.0.0/10` network on the host's other interfaces;
+  - **connection tracking** for what clients forward: invalid packets, and new TCP connections
+    that don't start with a SYN, are dropped, so that the fork's packet filter is not the only
+    check on packets that pass it as replies by their shape;
   - **MSS clamping** of forwarded SYNs to the route's MTU, both ways (Go's `ClampMSSToPMTU`,
     which Go uses in its Kubernetes egress; cheap insurance against PMTU black holes);
   - **masquerade** of everything that leaves through another interface.
+- The table is checked whenever the ruleset changes (`nft monitor`) and every `uplink.interval_secs`,
+  and put back when something took it away or changed it, as a reload of `nftables.service` does
+  with `flush ruleset`. If it can't be put back, the node stops (and systemd starts it again, offering
+  nothing until it can forward): without the table, clients would reach the host's networks.
 - Forwarding sysctls are turned on if they are off (Go only warns; this machine has no other job).
 - **Offer only what works** (fail-over): Taillight drops a candidate exit node that does not
   offer both default routes, and Go clients can't choose one. So:

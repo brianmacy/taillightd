@@ -8,7 +8,14 @@ use std::{
 
 use anyhow::{Context, bail};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use tokio::{io::AsyncWriteExt, process::Command};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, Command},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+use crate::host::{TAILNET_V4, TAILNET_V6};
 
 /// Our own table. Nothing else of the ruleset is touched.
 pub const TABLE: &str = "taillightd";
@@ -85,6 +92,13 @@ impl Rules {
              \tset blocked_v6 {{\n\t\ttype ipv6_addr; flags interval; auto-merge\n\t\telements = {{ {blocked_v6} }}\n\t}}\n\
              {offered}\
              {ssh}\
+             \tchain spoofing {{\n\
+             \t\ttype filter hook prerouting priority raw; policy accept;\n\
+             \t\tiifname != {{ \"lo\", \"{tun}\" }} ip saddr {TAILNET_V4} drop\n\
+             \t\tiifname != {{ \"lo\", \"{tun}\" }} ip6 saddr {TAILNET_V6} drop\n\
+             \t\tiifname != {{ \"lo\", \"{tun}\" }} ip daddr {self_v4} drop\n\
+             \t\tiifname != {{ \"lo\", \"{tun}\" }} ip6 daddr {self_v6} drop\n\
+             \t}}\n\
              \tchain input {{\n\
              \t\ttype filter hook input priority filter; policy accept;\n\
              \t\tiifname \"{tun}\" ip daddr {self_v4} accept\n\
@@ -97,6 +111,9 @@ impl Rules {
              \tchain forward {{\n\
              \t\ttype filter hook forward priority filter; policy accept;\n\
              {clamp}\
+             \t\tiifname \"{tun}\" ct state invalid drop\n\
+             \t\tiifname \"{tun}\" tcp flags & (fin | syn | rst | ack) != syn ct state new drop\n\
+             \t\tiifname != \"{tun}\" oifname \"{tun}\" ct state != {{ established, related }} drop\n\
              \t\tiifname \"{tun}\" ip daddr @offered_v4 accept\n\
              \t\tiifname \"{tun}\" ip6 daddr @offered_v6 accept\n\
              \t\tiifname \"{tun}\" ip daddr @blocked_v4 drop\n\
@@ -110,10 +127,86 @@ impl Rules {
         )
     }
 
-    pub async fn apply(&self) -> anyhow::Result<()> {
+    /// Installs the table. Returns how nft lists it then, to see later whether it is still so.
+    pub async fn apply(&self) -> anyhow::Result<String> {
         nft(&self.ruleset())
             .await
-            .context("installing the nftables table")
+            .context("installing the nftables table")?;
+        listing()
+            .await?
+            .context("the nftables table is not there after installing it")
+    }
+
+    /// Puts the table back if something else took it away or changed it, as a reload of the
+    /// nftables service does with `flush ruleset`. `installed` is what `apply` returned; it is
+    /// updated. Returns whether the table had to be put back.
+    pub async fn ensure(&self, installed: &mut String) -> anyhow::Result<bool> {
+        if listing().await?.as_ref() == Some(&*installed) {
+            return Ok(false);
+        }
+        *installed = self.apply().await?;
+        Ok(true)
+    }
+}
+
+/// How `nft list table` prints our table, or `None` when it is not there.
+pub async fn listing() -> anyhow::Result<Option<String>> {
+    let out = Command::new("nft")
+        .args(["list", "table", "inet", TABLE])
+        .output()
+        .await
+        .context("running nft")?;
+    if out.status.success() {
+        return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));
+    }
+    let error = String::from_utf8_lossy(&out.stderr);
+    if error.contains("No such file or directory") {
+        return Ok(None);
+    }
+    bail!("nft list table: {}", error.trim());
+}
+
+/// Tells at once when anything changes the ruleset, so that a firewall that is loaded again does
+/// not leave clients without our rules until the next round. `nft monitor` says what changed;
+/// each burst of changes is one message.
+pub struct Changes {
+    // Ends `nft monitor` when dropped.
+    _monitor: Child,
+    changed: mpsc::Receiver<()>,
+}
+
+impl Changes {
+    pub fn watch() -> anyhow::Result<Self> {
+        let mut monitor = Command::new("nft")
+            .args(["monitor", "ruleset"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("running nft monitor")?;
+        let mut lines = BufReader::new(monitor.stdout.take().expect("piped")).lines();
+        let (tell, changed) = mpsc::channel(1);
+        tokio::spawn(async move {
+            while let Ok(Some(_)) = lines.next_line().await {
+                match tell.try_send(()) {
+                    // A full channel already says it.
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(())) => {}
+                    Err(mpsc::error::TrySendError::Closed(())) => return,
+                }
+            }
+        });
+        Ok(Self {
+            _monitor: monitor,
+            changed,
+        })
+    }
+
+    /// Waits for a change, then for the rest of its burst. `None` once `nft monitor` has ended.
+    pub async fn next(&mut self) -> Option<()> {
+        self.changed.recv().await?;
+        let quiet = Instant::now() + Duration::from_millis(200);
+        while let Ok(Some(())) = tokio::time::timeout_at(quiet, self.changed.recv()).await {}
+        Some(())
     }
 }
 
@@ -184,8 +277,10 @@ mod tests {
             self_v4: "100.64.0.9".parse().unwrap(),
             self_v6: "fd7a:115c:a1e0::9".parse().unwrap(),
             lan: vec![
+                "198.51.100.7/32".parse().unwrap(),
                 "203.0.113.0/24".parse().unwrap(),
                 "2001:db8::/64".parse().unwrap(),
+                "2001:db8:2::7/128".parse().unwrap(),
             ],
             offered: vec!["192.168.7.0/24".parse().unwrap()],
             clamp_mss: true,
@@ -197,8 +292,8 @@ mod tests {
     fn the_ruleset_has_go_s_exit_node_rules() {
         let ruleset = rules().ruleset();
         for expected in [
-            "elements = { 192.168.0.0/16, 172.16.0.0/12, 10.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 100.64.0.0/10, 203.0.113.0/24 }",
-            "elements = { fe80::/10, ff00::/8, fd7a:115c:a1e0::/48, 2001:db8::/64 }",
+            "elements = { 192.168.0.0/16, 172.16.0.0/12, 10.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 100.64.0.0/10, 198.51.100.7/32, 203.0.113.0/24 }",
+            "elements = { fe80::/10, ff00::/8, fd7a:115c:a1e0::/48, 2001:db8::/64, 2001:db8:2::7/128 }",
             "iifname \"taillight0\" ip daddr 100.64.0.9 accept",
             "set offered_v4 {\n\t\ttype ipv4_addr; flags interval; auto-merge\n\t\telements = { 192.168.7.0/24 }",
             "set offered_v6 {\n\t\ttype ipv6_addr; flags interval; auto-merge\n\t}",
@@ -207,6 +302,16 @@ mod tests {
             "iifname \"taillight0\" oifname != \"taillight0\" masquerade",
             "iifname \"taillight0\" ip daddr 100.64.0.9 tcp dport 22 redirect to :5253",
             "oifname \"taillight0\" tcp flags syn tcp option maxseg size set rt mtu",
+            // Only the tunnel brings the tailnet's addresses, and only the tunnel reaches ours.
+            "type filter hook prerouting priority raw;",
+            "iifname != { \"lo\", \"taillight0\" } ip saddr 100.64.0.0/10 drop",
+            "iifname != { \"lo\", \"taillight0\" } ip6 saddr fd7a:115c:a1e0::/48 drop",
+            "iifname != { \"lo\", \"taillight0\" } ip daddr 100.64.0.9 drop",
+            "iifname != { \"lo\", \"taillight0\" } ip6 daddr fd7a:115c:a1e0::9 drop",
+            // Clients forward only what conntrack knows or what starts a connection.
+            "iifname \"taillight0\" ct state invalid drop",
+            "iifname \"taillight0\" tcp flags & (fin | syn | rst | ack) != syn ct state new drop",
+            "iifname != \"taillight0\" oifname \"taillight0\" ct state != { established, related } drop",
         ] {
             assert!(ruleset.contains(expected), "{expected}\n{ruleset}");
         }
@@ -233,5 +338,190 @@ mod tests {
         rules().apply().await.unwrap();
         remove().await.unwrap();
         remove().await.unwrap();
+        assert_eq!(listing().await.unwrap(), None);
+    }
+
+    /// Another firewall that takes our table away, or changes it, is noticed and undone.
+    #[tokio::test]
+    #[ignore = "needs root and nftables, and changes the rules: only in a throwaway Linux"]
+    async fn a_table_that_is_taken_away_is_put_back() {
+        let rules = rules();
+        let mut installed = rules.apply().await.unwrap();
+        assert!(!rules.ensure(&mut installed).await.unwrap());
+
+        let mut changes = Changes::watch().unwrap();
+        // `nft monitor` may need a moment before it listens.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        nft(&format!("delete table inet {TABLE}\n")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), changes.next())
+            .await
+            .expect("told of the change")
+            .expect("nft monitor still runs");
+        assert_eq!(listing().await.unwrap(), None);
+        assert!(rules.ensure(&mut installed).await.unwrap());
+        assert_eq!(listing().await.unwrap().as_ref(), Some(&installed));
+
+        nft(&format!("flush chain inet {TABLE} forward\n"))
+            .await
+            .unwrap();
+        assert!(rules.ensure(&mut installed).await.unwrap());
+        assert!(
+            listing()
+                .await
+                .unwrap()
+                .unwrap()
+                .contains("@blocked_v4 drop")
+        );
+        assert!(!rules.ensure(&mut installed).await.unwrap());
+
+        // A table that can't be put back is an error, which stops the node.
+        nft(&format!("delete table inet {TABLE}\n")).await.unwrap();
+        let broken = Rules {
+            tun: "no\"such".into(),
+            ..rules
+        };
+        assert!(broken.ensure(&mut installed).await.is_err());
+        remove().await.unwrap();
+    }
+
+    /// Runs `args` as a command, and says whether it worked.
+    fn sh(args: &str) -> bool {
+        let mut words = args.split_whitespace();
+        let program = words.next().unwrap();
+        std::process::Command::new(program)
+            .args(words)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    fn must(args: &str) {
+        assert!(sh(args), "{args}");
+    }
+
+    /// Whether one ping from namespace `ns`, from address `from`, is answered.
+    fn answered(ns: &str, from: &str, to: &str) -> bool {
+        sh(&format!("ip netns exec {ns} ping -c 1 -W 1 -I {from} {to}"))
+    }
+
+    /// Two network namespaces at this host: a client behind a stand-in for the tunnel (a veth named as
+    /// the tunnel is), and a neighbour on the LAN. The host also has an address of its own as a
+    /// cloud VM has, a `/32`. Taken away again when dropped.
+    struct Bench;
+
+    impl Bench {
+        fn new() -> Self {
+            Self::clean();
+            let bench = Self;
+            must("ip netns add tlclient");
+            must("ip netns add tllan");
+            must("ip link add tltun type veth peer name c0 netns tlclient");
+            must("ip link add tllan0 type veth peer name l0 netns tllan");
+            must("ip addr add 100.64.0.9/32 dev tltun");
+            must("ip addr add 192.0.2.1/24 dev tllan0");
+            must("ip addr add 198.51.100.7/32 dev tllan0");
+            for dev in ["tltun", "tllan0"] {
+                must(&format!("ip link set {dev} up"));
+            }
+            must("ip route add 100.64.0.2/32 dev tltun");
+            for (ns, dev, addr) in [
+                ("tlclient", "c0", "100.64.0.2/32"),
+                ("tllan", "l0", "192.0.2.2/24"),
+            ] {
+                must(&format!("ip -n {ns} link set lo up"));
+                must(&format!("ip -n {ns} link set {dev} up"));
+                must(&format!("ip -n {ns} addr add {addr} dev {dev}"));
+            }
+            must("ip -n tlclient route add 100.64.0.9/32 dev c0");
+            must("ip -n tlclient route add default via 100.64.0.9 dev c0 onlink");
+            // A neighbour that claims a tailnet address, and routes the tailnet to this host.
+            must("ip -n tllan addr add 100.64.0.5/32 dev l0");
+            must("ip -n tllan route add 100.64.0.0/10 via 192.0.2.1");
+            must("ip -n tllan route add 198.51.100.7/32 via 192.0.2.1");
+            bench
+        }
+
+        fn clean() {
+            sh("ip netns del tlclient");
+            sh("ip netns del tllan");
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            Self::clean();
+        }
+    }
+
+    const OWN_PROCESS: &str = "TAILLIGHTD_TEST_OWN_PROCESS";
+
+    /// With real packets: the client can't reach the host's own `/32` (#4); a neighbour can't reach the
+    /// node's tailnet address, the clients, or anything with a tailnet source address (#3). In a network
+    /// namespace of its own, where no other firewall of the machine is in the way.
+    #[test]
+    #[ignore = "needs root, nftables, iproute2 and ping, and adds namespaces: only in a throwaway Linux"]
+    fn spoofed_and_stray_packets_are_dropped() {
+        sh("ip netns del tlhost");
+        must("ip netns add tlhost");
+        must("ip -n tlhost link set lo up");
+        let test = "firewall::tests::packets_in_this_namespace";
+        let out = std::process::Command::new("ip")
+            .args(["netns", "exec", "tlhost"])
+            .arg(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--ignored", "--nocapture"])
+            .env(OWN_PROCESS, "1")
+            .output()
+            .unwrap();
+        sh("ip netns del tlhost");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains("1 passed"), "{text}");
+    }
+
+    #[tokio::test]
+    #[ignore = "run by spoofed_and_stray_packets_are_dropped, in a namespace of its own"]
+    async fn packets_in_this_namespace() {
+        if std::env::var_os(OWN_PROCESS).is_none() {
+            return;
+        }
+        crate::host::enable_forwarding().unwrap();
+        let bench = Bench::new();
+        let lan = crate::host::lan_subnets("tltun").await.unwrap();
+        assert!(lan.contains(&"198.51.100.7/32".parse().unwrap()), "{lan:?}");
+
+        // Without the table, everything gets through.
+        remove().await.unwrap();
+        assert!(answered("tlclient", "100.64.0.2", "100.64.0.9"));
+        assert!(answered("tlclient", "100.64.0.2", "198.51.100.7"));
+        assert!(answered("tllan", "192.0.2.2", "100.64.0.9"));
+        assert!(answered("tllan", "192.0.2.2", "100.64.0.2"));
+
+        let rules = Rules {
+            tun: "tltun".into(),
+            self_v4: "100.64.0.9".parse().unwrap(),
+            self_v6: "fd7a:115c:a1e0::9".parse().unwrap(),
+            lan,
+            offered: vec![],
+            clamp_mss: true,
+            ssh_port: None,
+        };
+        rules.apply().await.unwrap();
+        // The client still reaches this node, and the neighbour the LAN's address.
+        assert!(answered("tlclient", "100.64.0.2", "100.64.0.9"));
+        assert!(answered("tllan", "192.0.2.2", "192.0.2.1"));
+        // The host's own single address is blocked like its LAN.
+        assert!(!answered("tlclient", "100.64.0.2", "198.51.100.7"));
+        // The tailnet's addresses belong to the tunnel.
+        assert!(!answered("tllan", "192.0.2.2", "100.64.0.9"));
+        assert!(!answered("tllan", "192.0.2.2", "100.64.0.2"));
+        assert!(!answered("tllan", "100.64.0.5", "192.0.2.1"));
+        remove().await.unwrap();
+        drop(bench);
     }
 }

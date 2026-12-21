@@ -298,7 +298,7 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
 
     // A machine that cannot forward (no TUN, no netfilter to NAT with) must not be offered:
     // clients would lose the internet through it. It stays in the tailnet and tries again.
-    let (tun, rules, peer_api) = loop {
+    let (tun, (rules, installed), peer_api) = loop {
         match set_up_forwarding(config, v4, v6).await {
             Ok((tun, rules)) => match start_peer_api(config, device, v4, v6).await {
                 Ok(peer_api) => break (tun, rules, peer_api),
@@ -347,7 +347,7 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
         result = down => result.context("tailnet to tun"),
         result = watch_uplink(config, device, daemon) => result.context("watching the uplink"),
         result = peer_api => result.context("the peer api"),
-        () = keep_rules(config, rules, daemon) => unreachable!(),
+        result = keep_rules(config, rules, installed, daemon) => result.context("keeping the firewall rules"),
         () = report => unreachable!(),
     }
 }
@@ -357,7 +357,7 @@ async fn set_up_forwarding(
     config: &Config,
     v4: std::net::Ipv4Addr,
     v6: std::net::Ipv6Addr,
-) -> anyhow::Result<(Arc<tun::Tun>, firewall::Rules)> {
+) -> anyhow::Result<(Arc<tun::Tun>, (firewall::Rules, String))> {
     let tun = Arc::new(tun::Tun::open(&config.tun.name)?);
     host::configure(&config.tun.name, config.tun.mtu, v4, v6).await?;
     host::enable_forwarding()?;
@@ -371,9 +371,9 @@ async fn set_up_forwarding(
         ssh_port: config.ssh.as_ref().map(|ssh| ssh.port),
     };
     tracing::info!(lan = ?rules.lan, "clients cannot reach these through the default route");
-    rules.apply().await?;
+    let installed = rules.apply().await?;
     passes(config).apply().await?;
-    Ok((tun, rules))
+    Ok((tun, (rules, installed)))
 }
 
 /// What another firewall on this machine has to let through.
@@ -388,14 +388,46 @@ fn passes(config: &Config) -> pass::Passes {
 }
 
 /// Keeps the rules right while the machine changes: its networks (another address from DHCP, a new
-/// Docker network), and another firewall that is loaded again without ours.
-async fn keep_rules(config: &Config, mut rules: firewall::Rules, daemon: &Daemon) {
+/// Docker network), and another firewall that is loaded again without ours or changes our table.
+/// Ends if our table is gone or changed and can't be put back: without it clients would reach the
+/// host's networks, so the node stops forwarding, and systemd starts it again.
+async fn keep_rules(
+    config: &Config,
+    mut rules: firewall::Rules,
+    mut installed: String,
+    daemon: &Daemon,
+) -> anyhow::Result<()> {
     let passes = passes(config);
     let mut every = tokio::time::interval(config.uplink.interval());
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Without `nft monitor`, the rounds still find it, only later.
+    let mut changes = match firewall::Changes::watch() {
+        Ok(changes) => Some(changes),
+        Err(e) => {
+            tracing::warn!(
+                error = format!("{e:#}"),
+                "not told of changes to the ruleset"
+            );
+            None
+        }
+    };
     let mut failing = false;
     loop {
-        every.tick().await;
+        let changed = async {
+            match &mut changes {
+                Some(watching) => watching.next().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = every.tick() => {}
+            seen = changed => {
+                if seen.is_none() {
+                    tracing::warn!("nft monitor ended: checking the rules in rounds only");
+                    changes = None;
+                }
+            }
+        }
         let result = async {
             let lan = host::lan_subnets(&config.tun.name).await?;
             if lan != rules.lan {
@@ -404,12 +436,27 @@ async fn keep_rules(config: &Config, mut rules: firewall::Rules, daemon: &Daemon
                     lan,
                     ..rules.clone()
                 };
-                new.apply().await?;
+                installed = new.apply().await?;
                 rules = new;
+            } else {
+                // Our table is checked first: failing that ends the loop.
+                let put_back = rules.ensure(&mut installed).await.map_err(Lost)?;
+                if put_back {
+                    tracing::warn!(
+                        "something took our nftables table away or changed it: put back"
+                    );
+                }
             }
             passes.apply().await
         }
         .await;
+        if let Err(e) = &result
+            && let Some(Lost(lost)) = e.downcast_ref::<Lost>()
+        {
+            let problem = format!("our nftables table is gone and can't be put back: {lost:#}");
+            daemon.problem(Some(problem.clone()));
+            anyhow::bail!(problem);
+        }
         match result {
             Ok(()) if failing => {
                 failing = false;
@@ -427,6 +474,18 @@ async fn keep_rules(config: &Config, mut rules: firewall::Rules, daemon: &Daemon
         }
     }
 }
+
+/// Our table could not be checked or put back.
+#[derive(Debug)]
+struct Lost(anyhow::Error);
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for Lost {}
 
 /// Listens for the peer API's DNS queries on both tailnet addresses. Clients are told the port
 /// whether it answers or not, and a Go client that cannot reach it loses DNS, so a node that
@@ -533,3 +592,4 @@ async fn offer(device: &Device, routes: Vec<IpNet>, daemon: &Daemon) -> anyhow::
         .await
         .context("telling control which routes this node offers")
 }
+

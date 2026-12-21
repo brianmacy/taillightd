@@ -16,7 +16,10 @@ tailnet. What it does:
 - Forwards IPv4 and IPv6 for its clients.
 - Offers the exit routes only while it can forward and reach the internet, and withdraws them when
   its uplink fails, so that clients choose another exit node.
-- Keeps clients out of the machine's own networks, unless you offer them.
+- Keeps clients out of the machine's own networks and addresses, unless you offer them. Its nftables table
+  is put back at once when another firewall throws it out, as `systemctl reload nftables` does.
+- Drops packets from other interfaces that claim a tailnet address or are sent to the node's own, as Go
+  does. So a host whose own network is in `100.64.0.0/10` (some carriers' CGNAT) can't run it.
 - Answers Go clients' DNS through the peer API, as Go's exit nodes do.
 - Gets along with Docker, ufw and other firewalls made with iptables. With firewalld, put its tunnel
   into the trusted zone: `firewall-cmd --permanent --zone=trusted --add-interface=taillight0`
@@ -151,7 +154,8 @@ cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings &&
 ```
 
 As root on a throwaway Linux, `cargo test -- --ignored` also tries the rules with the real nftables and
-iptables, and real SSH sessions with OpenSSH's client. GitHub does that for every change, on a host with Docker, and installs the package there.
+iptables, with real packets between network namespaces, and real SSH sessions with OpenSSH's client. In a
+container, `/proc/sys` has to be writable for the namespaces' forwarding. GitHub does that for every change, on a host with Docker, and installs the package there.
 
 To release: raise `version` in `Cargo.toml`, and push a tag such as `v0.1.0`. GitHub builds the packages
 into a draft release; publish it by hand.
