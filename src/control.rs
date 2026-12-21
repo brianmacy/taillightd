@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, bail};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tailscale::{AuthState, Device, NodeStatus, PeerPath, SshAction};
+use tailscale::{AuthState, Device, NodeStatus, PeerPath, SshAction, TailnetLockState};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     net::{UnixListener, UnixStream, unix::OwnedReadHalf, unix::OwnedWriteHalf},
@@ -109,7 +109,60 @@ pub struct Status {
     pub to_tailnet_packets: u64,
     pub from_tailnet_packets: u64,
     pub ssh: bool,
+    /// What Tailnet Lock does; nothing while it is off.
+    pub tailnet_lock: Option<TailnetLock>,
     pub peers: Vec<Peer>,
+}
+
+/// Tailnet Lock, as far as this node is concerned. The fork checks the signatures and leaves out
+/// the peers without a good one.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TailnetLock {
+    /// This node's key has no signature, so clients that check leave it out: nobody can use it.
+    pub locked_out: bool,
+    /// Why it has no chain to check peers against, so that it leaves out every peer that needs a
+    /// signature.
+    pub problem: Option<String>,
+    /// Peers that control sent but that are left out.
+    pub left_out: Vec<String>,
+}
+
+impl TailnetLock {
+    fn from_state(state: &TailnetLockState) -> Option<Self> {
+        (state.enabled || state.problem.is_some()).then(|| Self {
+            locked_out: state.locked_out,
+            problem: state.problem.clone(),
+            left_out: state
+                .filtered_peers
+                .iter()
+                .map(|peer| peer.hostname.clone())
+                .collect(),
+        })
+    }
+
+    fn text(&self) -> String {
+        let mut text = vec!["on".to_owned()];
+        if self.locked_out {
+            text.push(
+                "this node is not signed, so no client can use it: sign it with \
+                 `tailscale lock sign` on a signing device"
+                    .into(),
+            );
+        }
+        if let Some(problem) = &self.problem {
+            text.push(format!(
+                "cannot check signatures ({problem}), so every peer is left out"
+            ));
+        }
+        if !self.left_out.is_empty() {
+            text.push(format!(
+                "left out for lack of a good signature: {}",
+                self.left_out.join(", ")
+            ));
+        }
+        text.join("; ")
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +290,9 @@ impl Daemon {
             status.approved = offered
                 .filter(|route| node.accepted_routes.contains(route))
                 .collect();
+        }
+        if let Ok(Ok(lock)) = timeout(ANSWER, device.tailnet_lock_status()).await {
+            status.tailnet_lock = TailnetLock::from_state(&lock);
         }
         if let Ok(Ok(peers)) = timeout(ANSWER, device.peers()).await {
             let paths = timeout(ANSWER, device.peer_paths()).await;
@@ -593,6 +649,9 @@ impl Status {
             ),
         );
         line("SSH", if self.ssh { "on" } else { "off" }.into());
+        if let Some(lock) = &self.tailnet_lock {
+            line("Lock", lock.text());
+        }
         if let Some(at) = &self.key_expires {
             line(
                 "Key",
@@ -744,6 +803,52 @@ mod tests {
         assert!(status.text().contains("offered and approved"));
         status.offered.remove(0);
         assert!(status.text().contains("not offered now"));
+    }
+
+    #[test]
+    fn status_says_what_tailnet_lock_does() {
+        assert_eq!(TailnetLock::from_state(&TailnetLockState::default()), None);
+        let left_out = tailscale::FilteredPeer {
+            id: 7,
+            stable_id: tailscale::StableNodeId("n7".into()),
+            hostname: "stranger".into(),
+            node_key: tailscale::keys::NodePublicKey::random(),
+            reason: "no signature".into(),
+        };
+        let on = TailnetLockState {
+            enabled: true,
+            filtered_peers: vec![left_out],
+            ..Default::default()
+        };
+        let lock = TailnetLock::from_state(&on).unwrap();
+        assert_eq!(lock.left_out, ["stranger"]);
+        let status = Status {
+            tailnet_lock: Some(lock),
+            ..Default::default()
+        };
+        let text = status.text();
+        assert!(
+            text.contains("Lock       on; left out for lack of a good signature: stranger"),
+            "{text}"
+        );
+        assert!(!text.contains("not signed"), "{text}");
+
+        let locked_out = TailnetLockState {
+            locked_out: true,
+            ..on
+        };
+        let text = TailnetLock::from_state(&locked_out).unwrap().text();
+        assert!(text.contains("no client can use it"), "{text}");
+        // A chain that can't be used is said even when the lock no longer counts as on.
+        let broken = TailnetLockState {
+            problem: Some("the stored chain can't be read".into()),
+            ..Default::default()
+        };
+        let text = TailnetLock::from_state(&broken).unwrap().text();
+        assert!(text.contains("the stored chain can't be read"), "{text}");
+        // An older daemon's status, without the field, still reads.
+        let old: Status = serde_json::from_str(r#"{"version":"0.1.0","state":"running"}"#).unwrap();
+        assert_eq!(old.tailnet_lock, None);
     }
 
     #[test]

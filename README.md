@@ -26,7 +26,10 @@ tailnet. What it does:
 - Lets the tailnet log in with SSH, as its policy allows, if you turn that on.
 - Uses post-quantum handshakes only, checked at compile time. Tailscale clients older than 1.106, or
   with hybrid handshakes turned off by the tailnet's policy, can't connect.
-- Serves nobody on a tailnet with Tailnet Lock, because it cannot check the signatures. `status` says so.
+- Checks Tailnet Lock's signatures and leaves out peers without a good one. It keeps the lock's chain in
+  `tailnet-lock/` beside its key file. `status` says when the lock is on, which peers it leaves out, and when
+  this node itself isn't signed yet, so that no client can use it: sign it with `tailscale lock sign` on a signing
+  device.
 
 About a third as fast as Go's `tailscaled`: 1.5 to 2.4 Gbit/s in the bench.
 
@@ -92,7 +95,7 @@ cargo build --release
 ```
 
 `package/build.sh` makes the static program, the package and the archive, on Linux with `musl-tools`.
-taillightd depends on the tailscale-rs fork by its release tag, `0.8.0+brianmacy.23`. The feature `insecure-bench-control` is only for the bench's
+taillightd depends on the tailscale-rs fork by its release tag, `0.8.0+brianmacy.27`. The feature `insecure-bench-control` is only for the bench's
 plain-HTTP headscale.
 
 ## Bench

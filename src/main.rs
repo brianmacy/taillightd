@@ -6,7 +6,7 @@
 
 use std::{path::PathBuf, sync::Arc, sync::atomic::Ordering::Relaxed, time::Duration};
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, bail};
 use tailscale::{AuthState, Device};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
@@ -189,6 +189,9 @@ async fn start_device(
     ts.client_name = Some("taillightd".into());
     ts.requested_hostname = Some(name);
     ts.requested_tags = config.tags.clone();
+    // The chain of Tailnet Lock's updates, kept beside the keys: with it, the node checks peers'
+    // signatures and leaves out those without a good one.
+    ts.tailnet_lock_dir = Some(tailnet_lock_dir(config));
     ts.advertise_routes = if restarting {
         config.routes()
     } else {
@@ -240,6 +243,17 @@ async fn start_device(
     Ok(device)
 }
 
+/// Where Tailnet Lock's chain is kept: the folder `tailnet-lock` beside the key file.
+fn tailnet_lock_dir(config: &Config) -> std::path::PathBuf {
+    let dir = config
+        .key_file
+        .parent()
+        .unwrap_or(std::path::Path::new("."));
+    dir.join(TAILNET_LOCK_FOLDER)
+}
+
+const TAILNET_LOCK_FOLDER: &str = "tailnet-lock";
+
 async fn new_device(
     ts: &tailscale::Config,
     auth_key: Option<String>,
@@ -281,13 +295,6 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
         }
     };
     tracing::info!(%v4, %v6, routes = ?config.routes(), "in the tailnet");
-
-    while is_locked(device).await? {
-        tracing::error!(problem = TAILNET_LOCK, "offering nothing");
-        daemon.problem(Some(TAILNET_LOCK.into()));
-        offer(device, Vec::new(), daemon).await?;
-        tokio::time::sleep(config.uplink.interval()).await;
-    }
 
     // A machine that cannot forward (no TUN, no netfilter to NAT with) must not be offered:
     // clients would lose the internet through it. It stays in the tailnet and tries again.
@@ -343,16 +350,6 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
         () = keep_rules(config, rules, daemon) => unreachable!(),
         () = report => unreachable!(),
     }
-}
-
-/// Shown as the problem while the tailnet is locked.
-const TAILNET_LOCK: &str =
-    "this tailnet uses Tailnet Lock, whose signatures taillightd cannot check";
-
-/// Whether only devices with a signature belong to the tailnet. They cannot be told apart here, so nobody is served then.
-async fn is_locked(device: &Device) -> anyhow::Result<bool> {
-    let locked = device.tailnet_lock().await;
-    Ok(locked.context("asking whether the tailnet is locked")? == Some(true))
 }
 
 /// Opens the TUN device, routes the tailnet's addresses to it and installs the NAT rules.
@@ -506,8 +503,6 @@ async fn watch_uplink(config: &Config, device: &Device, daemon: &Daemon) -> anyh
     every.tick().await;
     loop {
         every.tick().await;
-        // The next start waits until it is off again.
-        ensure!(!is_locked(device).await?, TAILNET_LOCK);
         let ok = uplink::reachable(&uplink.targets, uplink.timeout()).await;
         if let Some(up) = health.observe(ok) {
             daemon.uplink(up);
