@@ -69,6 +69,29 @@ Before the first start, put one of these into the file that `auth_key_file` name
   and only when the node isn't in the tailnet yet. `oauth` in the settings says whether the node is ephemeral
   and approved beforehand.
 
+### In a container or VM
+
+taillightd needs a kernel with TUN and nftables, `/dev/net/tun`, the capability `NET_ADMIN`, and forwarding
+turned on. A container's `/proc/sys` is read-only, so its runtime has to turn forwarding on; `status` says so
+otherwise. With Docker:
+
+```bash
+docker run -d --name taillightd --cap-add NET_ADMIN --device /dev/net/tun \
+  --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
+  -v /usr/bin/taillightd:/usr/bin/taillightd:ro -v /etc/taillightd:/etc/taillightd:ro \
+  -v taillightd-state:/var/lib/taillightd \
+  debian:bookworm-slim sh -c 'apt-get update && apt-get install -y nftables iproute2 && exec taillightd run'
+```
+
+Not tested with Docker yet. No port has to be published:
+it only connects out, to the control server, DERP and its peers. Keep `/var/lib/taillightd` across restarts: it
+holds the node's keys and the chain of Tailnet Lock.
+
+On a Mac, Apple's `container` runs each container in a small Linux VM, but its own kernel has no TUN: give it
+the kernel of Kata Containers with `-k` (as `bench/container.sh` does), and `--cap-add NET_ADMIN`. Nothing is
+published to the Mac, so its firewall can keep blocking all incoming connections. Tested so far only in the bench
+below, not on a real tailnet.
+
 ## SSH
 
 Like Tailscale SSH: no passwords or keys, as the tailnet knows who connects, and the `ssh` section of its policy
@@ -105,6 +128,21 @@ server, Go's `tailscaled` as the client, and either taillightd or Go's `tailscal
 exit node: `topo.sh`, `client-up.sh`, `go-exit-up.sh`, `measure.sh`, `restart-gap.sh`,
 `uplink-failover.sh` (withdrawal and re-offer times) and `dns-check.sh` (Go clients' DNS
 through the peer API, with `dnsserver.py` as the "internet's" name server).
+
+On a Mac, `bench/container.sh` runs all of it in one Apple `container` VM with Kata's kernel, and publishes no
+ports. Build taillightd for Linux with `--features insecure-bench-control` and Go's tools for Linux, then:
+
+```bash
+KERNEL=path/to/vmlinux-6.18.35-197 BIN=path/to/go-tools TL=path/to/taillightd bench/container.sh
+```
+
+```bash
+container exec tl-bench sh /bench/scripts/rs-up.sh
+```
+
+`control-up.sh` sets up the VM's packages, networks, headscale and DERP server, and turns forwarding on for the
+exit node's namespace as a container runtime does. Then `client-up.sh`, approve the routes with
+`headscale nodes approve-routes`, and `tailscale set --exit-node=100.64.0.1` in the client namespace.
 
 ## Checks
 

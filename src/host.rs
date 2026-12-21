@@ -77,10 +77,23 @@ pub fn enable_forwarding() -> anyhow::Result<()> {
     ] {
         let on = std::fs::read_to_string(path).is_ok_and(|value| value.trim() == "1");
         if !on {
-            std::fs::write(path, "1").with_context(|| format!("turning on {path}"))?;
+            std::fs::write(path, "1").map_err(|e| forwarding_error(path, e))?;
         }
     }
     Ok(())
+}
+
+fn forwarding_error(path: &str, e: std::io::Error) -> anyhow::Error {
+    let mut what = format!("turning on {path}");
+    // A container's /proc/sys is read-only: its runtime sets the network's sysctls.
+    if e.kind() == std::io::ErrorKind::ReadOnlyFilesystem {
+        what.push_str(
+            ", which is read-only here, as in a container: turn forwarding on when starting it, \
+             such as `docker run --sysctl net.ipv4.ip_forward=1 \
+             --sysctl net.ipv6.conf.all.forwarding=1`",
+        );
+    }
+    anyhow::Error::new(e).context(what)
 }
 
 /// The subnets of the host's interfaces, other than the tunnel's and single addresses: Go's
@@ -140,6 +153,17 @@ async fn ip(args: &[&str]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_only_proc_sys_says_what_to_do() {
+        use std::io::{Error, ErrorKind};
+        let path = "/proc/sys/net/ipv4/ip_forward";
+        let read_only = forwarding_error(path, Error::from(ErrorKind::ReadOnlyFilesystem));
+        let text = format!("{read_only:#}");
+        assert!(text.contains("--sysctl net.ipv4.ip_forward=1"), "{text}");
+        let denied = forwarding_error(path, Error::from(ErrorKind::PermissionDenied));
+        assert_eq!(denied.to_string(), format!("turning on {path}"));
+    }
 
     /// Output of `ip -o addr show` on a Debian 12 VM, with documentation addresses.
     const IP_ADDR: &str = "\
