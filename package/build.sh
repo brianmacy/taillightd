@@ -10,6 +10,7 @@ OUT=$TARGET/package
 STAGE=$OUT/stage
 MUSL=$(uname -m)-unknown-linux-musl
 PROGRAM=$TARGET/$MUSL/release/taillightd
+rustc -vV | package/stable-rust.sh
 cargo build --release --locked --target "$MUSL"
 if readelf --program-headers --dynamic "$PROGRAM" | grep -E "INTERP|NEEDED"; then
     echo "$PROGRAM is not static" >&2

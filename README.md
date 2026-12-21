@@ -159,7 +159,8 @@ iptables, with real packets between network namespaces, and real SSH sessions wi
 container, `/proc/sys` has to be writable for the namespaces' forwarding. GitHub does that for every change, on a host with Docker, and installs the package there.
 
 To release: raise `version` in `Cargo.toml`, and push a tag such as `v0.1.0`. GitHub builds the packages
-into a draft release; publish it by hand.
+into a draft release; publish it by hand. Releases are built with a stable Rust: `package/build.sh` refuses a
+nightly one, with which a dependency would pick faulty AVX-512 code (RUSTSEC-2026-0620, waived in `deny.toml`).
 
 ## Licence
 

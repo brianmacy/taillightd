@@ -1,7 +1,9 @@
 [advisories]
 # It comes in through tailscale-rs. Everything else fails the check.
 ignore = [
-    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek: only its AVX-512 code is wrong, and Apple silicon has none" },
+    # curve25519-dalek 4.1.3 (through crypto_box) uses its wrong AVX-512 code only when built with a nightly
+    # compiler; package/build.sh refuses one. 5.1.0, the other copy, is fixed. Gone when crypto_box moves to 5.
+    { id = "RUSTSEC-2026-0620", reason = "x86-64 releases: curve25519-dalek 4.1.3 picks its AVX-512 code only when built with nightly Rust, which package/stable-rust.sh refuses" },
 ]
 
 [licenses]

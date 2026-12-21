@@ -40,6 +40,8 @@ jobs:
         run: |
           cargo fmt --check
           shellcheck package/*.sh package/debian/*
+          rustc -vV | package/stable-rust.sh
+          ! printf 'release: 1.99.0-nightly\n' | package/stable-rust.sh
           cargo deny check advisories licenses bans sources
       - name: clippy
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
