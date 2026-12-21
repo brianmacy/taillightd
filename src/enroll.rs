@@ -33,13 +33,24 @@ pub enum Credential {
 }
 
 impl Credential {
-    /// Reads it; `None` if there is no such file, as after the node has joined.
+    /// Reads it; `None` if there is no such file, as after the node has joined. The file has to
+    /// be this user's (root's) alone, as an SSH key has to: what it holds lets anybody into the
+    /// tailnet, and a secret does so for ever.
     pub fn read(path: &Path) -> anyhow::Result<Option<Self>> {
-        if !path.exists() {
-            return Ok(None);
-        }
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        // The file that is read, not what the path names a moment later.
+        let meta = file
+            .metadata()
+            .with_context(|| format!("reading {}", path.display()))?;
+        private(&meta, rustix::process::geteuid().as_raw())
+            .with_context(|| format!("{} is not private", path.display()))?;
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut file, &mut text)
+            .with_context(|| format!("reading {}", path.display()))?;
         Self::parse(&text).with_context(|| format!("in {}", path.display()))
     }
 
@@ -56,6 +67,22 @@ impl Credential {
         }
         Ok(Some(Self::OAuthSecret(text.to_owned())))
     }
+}
+
+/// Whether a file is `owner`'s, and nobody else may read or change it.
+fn private(meta: &std::fs::Metadata, owner: u32) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if meta.uid() != owner {
+        bail!(
+            "it belongs to user {}, not {owner}: chown {owner}",
+            meta.uid()
+        );
+    }
+    let mode = meta.mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        bail!("others may read or change it (mode {mode:04o}): chmod 600");
+    }
+    Ok(())
 }
 
 /// Gets an auth key for one node with these tags.
@@ -252,6 +279,30 @@ mod tests {
         let error = format!("{:#}", key.unwrap_err());
         assert!(error.contains("API token invalid"), "{error}");
         assert!(!error.contains("tskey"), "{error}");
+    }
+
+    #[test]
+    fn the_file_has_to_be_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth-key");
+        assert!(matches!(Credential::read(&path), Ok(None)));
+        std::fs::write(&path, format!("{MADE_UP}\n")).unwrap();
+        for mode in [0o644, 0o640, 0o604, 0o620, 0o602] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let error = format!("{:#}", Credential::read(&path).err().unwrap());
+            assert!(error.contains("chmod 600"), "{mode:o}: {error}");
+        }
+        for mode in [0o600, 0o400] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let read = Credential::read(&path).unwrap();
+            assert!(matches!(read, Some(Credential::OAuthSecret(s)) if s == MADE_UP));
+        }
+        // Somebody else's file, as root sees one.
+        let meta = std::fs::metadata(&path).unwrap();
+        let me = rustix::process::geteuid().as_raw();
+        let error = private(&meta, me + 1).unwrap_err().to_string();
+        assert!(error.contains("chown"), "{error}");
     }
 
     #[test]

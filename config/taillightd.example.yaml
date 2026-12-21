@@ -7,7 +7,8 @@ key_file: /var/lib/taillightd/keys.json
 
 # A file holding an auth key or the secret of an OAuth client (`tskey-client-...`), used only to
 # join the tailnet. Optional: without the file, `taillightd status` shows a sign-in link instead.
-# Readable only by root. It can be deleted once the node is in the tailnet.
+# It has to be root's and readable only by root (mode 0600), or taillightd does not start. It can be
+# deleted once the node is in the tailnet.
 auth_key_file: /etc/taillightd/auth-key
 
 # With an OAuth client's secret, which needs the scope `auth_keys` and the `tags` below:

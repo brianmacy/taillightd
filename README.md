@@ -63,7 +63,8 @@ Other Linux systems: unpack the tar archive over `/`, and install nftables and i
 
 ### Joining without a browser
 
-Before the first start, put one of these into the file that `auth_key_file` names, readable only by root:
+Before the first start, put one of these into the file that `auth_key_file` names. It has to be root's, readable
+only by root (`chmod 600`); taillightd refuses to start otherwise:
 
 - An **auth key**. It is used once, and expires after at most 90 days.
 - The secret of an **OAuth client** (`tskey-client-...`) with the scope `auth_keys`. It does not expire, so it
