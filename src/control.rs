@@ -537,15 +537,26 @@ async fn answer(conn: UnixStream, daemon: &Daemon) -> anyhow::Result<()> {
                 user,
                 local_user,
             } => {
-                let reason = daemon.revoked(peer, &user, &local_user).await?;
-                tracing::info!(%peer, ?user, reason, "SSH login revoked");
-                send(&mut out, &Verdict::No { reason }).await
+                let verdict = revocation(daemon.revoked(peer, &user, &local_user).await);
+                tracing::info!(%peer, ?user, ?verdict, "SSH login revoked");
+                send(&mut out, &verdict).await
             }
         }
     };
     tokio::select! {
         result = work => result,
         _ = gone => Ok(()),
+    }
+}
+
+/// A login that can't be checked any more ends, as one that is no longer allowed.
+fn revocation(revoked: anyhow::Result<String>) -> Verdict {
+    match revoked {
+        Ok(reason) => Verdict::No { reason },
+        Err(e) => {
+            tracing::error!(error = format!("{e:#}"), "checking an SSH login");
+            Verdict::no("taillightd could not check the login; its log says why")
+        }
     }
 }
 
@@ -758,6 +769,14 @@ mod tests {
         let mut client = Client::ask(&socket, &request).await.unwrap();
         let verdict = client.next::<Verdict>().await.unwrap().unwrap();
         assert!(matches!(verdict, Verdict::No { .. }), "{verdict:?}");
+    }
+
+    #[test]
+    fn a_login_that_can_t_be_checked_is_revoked() {
+        let verdict = revocation(Err(anyhow::anyhow!("getent failed")));
+        assert!(matches!(verdict, Verdict::No { reason } if reason.contains("could not check")));
+        let verdict = revocation(Ok("gone".into()));
+        assert_eq!(verdict, Verdict::no("gone"));
     }
 
     #[tokio::test]

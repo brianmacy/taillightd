@@ -27,7 +27,7 @@ use tokio::{
     process::{Child, Command},
     sync::{Semaphore, watch},
     task::JoinSet,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 
 use crate::{
@@ -46,6 +46,8 @@ const LOGIN: Duration = Duration::from_secs(60);
 /// How long sessions live on without the daemon, such as while it restarts for an update that somebody
 /// installs in one.
 const WITHOUT_DAEMON: Duration = Duration::from_secs(60);
+/// A watch that the daemon held this long was working: the daemon checks every few seconds.
+const HELD: Duration = Duration::from_secs(2);
 /// How long the rest of a terminal's output may take once its program has ended.
 const LAST_OUTPUT: Duration = Duration::from_secs(10);
 /// SSH's number for what goes to standard error.
@@ -87,6 +89,7 @@ pub async fn run(config: &Config) -> anyhow::Result<()> {
     let settings = Arc::new(Settings {
         socket: config.socket.clone(),
         sftp_server: ssh.sftp_server.clone(),
+        without_daemon: WITHOUT_DAEMON,
     });
     let addresses = tailnet_addresses(&settings.socket).await;
     let server = Arc::new(server_config(host_key(config, ssh)?));
@@ -107,6 +110,8 @@ pub async fn run(config: &Config) -> anyhow::Result<()> {
 struct Settings {
     socket: PathBuf,
     sftp_server: PathBuf,
+    /// How long sessions go on while the daemon can't check them.
+    without_daemon: Duration,
 }
 
 fn server_config(key: PrivateKey) -> russh::server::Config {
@@ -274,9 +279,9 @@ impl Handler for Connection {
             return Ok(Auth::reject());
         }
         self.login.send_replace(Some(first));
-        let (login, socket) = (self.login.clone(), self.settings.socket.clone());
+        let (login, settings) = (self.login.clone(), self.settings.clone());
         self.channels.spawn(async move {
-            let reason = match follow(client, &login, &socket, peer, user).await {
+            let reason = match follow(client, &login, &settings, peer, user).await {
                 Ok(reason) => reason,
                 Err(e) => format!("{e:#}"),
             };
@@ -320,10 +325,11 @@ impl Handler for Connection {
 async fn follow(
     mut client: Client,
     login: &watch::Sender<Option<Login>>,
-    socket: &Path,
+    settings: &Settings,
     peer: IpAddr,
     user: String,
 ) -> anyhow::Result<String> {
+    let (socket, without_daemon) = (&settings.socket, settings.without_daemon);
     let grant = loop {
         let now = login.borrow().clone();
         match now {
@@ -341,17 +347,35 @@ async fn follow(
         user,
         local_user: grant.local_user,
     };
-    let mut last_seen = tokio::time::Instant::now();
+    Ok(watch(socket, &request, without_daemon).await)
+}
+
+/// Asks the daemon to watch a login until it is no longer allowed, and returns why. A daemon that
+/// does not answer, or ends the watch without saying why, gets `without_daemon` to come back, as
+/// through a restart; then the login ends too.
+async fn watch(socket: &Path, request: &Request, without_daemon: Duration) -> String {
+    let mut broken_since: Option<Instant> = None;
     loop {
-        if let Ok(mut client) = Client::ask(socket, &request).await {
-            if let Ok(Some(Verdict::No { reason })) = client.next().await {
-                return Ok(reason);
+        let asked = Instant::now();
+        let answer = match Client::ask(socket, request).await {
+            Ok(mut client) => client.next::<Verdict>().await,
+            Err(e) => Err(e),
+        };
+        match answer {
+            Ok(Some(Verdict::No { reason })) => return reason,
+            Ok(Some(other)) => return format!("taillightd answered {other:?} to a watch"),
+            Ok(None) | Err(_) => {
+                // A watch that was held for a while worked until now.
+                if asked.elapsed() >= HELD {
+                    broken_since = None;
+                }
+                let since = *broken_since.get_or_insert_with(Instant::now);
+                if since.elapsed() > without_daemon {
+                    return "taillightd can't check the login any more".into();
+                }
             }
-            last_seen = tokio::time::Instant::now();
-        } else if last_seen.elapsed() > WITHOUT_DAEMON {
-            return Ok("taillightd does not run any more".into());
         }
-        sleep(Duration::from_secs(1)).await;
+        sleep(Duration::from_secs(1).min(without_daemon)).await;
     }
 }
 
@@ -847,6 +871,53 @@ mod tests {
         assert_eq!(quoted("/a b/it's"), r"'/a b/it'\''s'");
     }
 
+    /// A daemon that ends each watch at once without saying why, as one whose check fails.
+    async fn breaking(listener: tokio::net::UnixListener) {
+        loop {
+            let (conn, _) = listener.accept().await.unwrap();
+            drop(conn);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_login_that_can_t_be_checked_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let request = Request::SshWatch {
+            peer: "100.64.0.7".parse().unwrap(),
+            user: "alice".into(),
+            local_user: "root".into(),
+        };
+        // Nobody there at all.
+        let short = Duration::from_millis(300);
+        let reason = timeout(Duration::from_secs(5), watch(&socket, &request, short));
+        assert!(reason.await.expect("ends").contains("can't check"));
+        // A daemon that answers but never checks.
+        tokio::spawn(breaking(control::listen(&socket).unwrap()));
+        let reason = timeout(Duration::from_secs(5), watch(&socket, &request, short));
+        assert!(reason.await.expect("ends").contains("can't check"));
+    }
+
+    #[tokio::test]
+    async fn a_watch_ends_with_the_daemon_s_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let (allow, allowed) = watch::channel(true);
+        tokio::spawn(daemon(control::listen(&socket).unwrap(), allowed));
+        let request = Request::SshWatch {
+            peer: "100.64.0.7".parse().unwrap(),
+            user: "alice".into(),
+            local_user: "root".into(),
+        };
+        let watching =
+            tokio::spawn(async move { watch(&socket, &request, Duration::from_millis(300)).await });
+        // Held, so not ended by the short grace.
+        sleep(Duration::from_secs(1)).await;
+        assert!(!watching.is_finished());
+        allow.send_replace(false);
+        assert_eq!(watching.await.unwrap(), "revoked");
+    }
+
     /// A daemon that lets everybody in as root, and `late` only after a sign-in, until it is told to stop.
     async fn daemon(listener: tokio::net::UnixListener, mut allowed: watch::Receiver<bool>) {
         use tokio::io::{AsyncBufReadExt, BufReader};
@@ -942,6 +1013,7 @@ mod tests {
         let settings = Settings {
             socket,
             sftp_server: "/usr/lib/openssh/sftp-server".into(),
+            without_daemon: WITHOUT_DAEMON,
         };
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let server = Arc::new(server_config(key));
