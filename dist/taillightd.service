@@ -29,8 +29,9 @@ NoNewPrivileges=yes
 LockPersonality=yes
 RestrictNamespaces=yes
 SystemCallArchitectures=native
-# /run for the lock of iptables-legacy.
-ReadWritePaths=/run /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv6/conf/all/forwarding
+# Of /run only the lock of iptables-legacy, which tmpfiles.d/taillightd.conf makes at boot and the package when
+# installed: the service could not make it.
+ReadWritePaths=-/run/xtables.lock /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv6/conf/all/forwarding
 
 [Install]
 WantedBy=multi-user.target

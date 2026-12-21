@@ -1,0 +1,3 @@
+# The lock of iptables-legacy, made before taillightd starts: its sandbox lets it write that file in /run, and no
+# other, so it can't make it.
+f /run/xtables.lock 0600 root root -

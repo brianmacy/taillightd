@@ -32,7 +32,7 @@ jobs:
           persist-credentials: false
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-deny
+          tool: cargo-deny@0.19.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Rust
         run: rustup update stable --no-self-update && rustup component add clippy rustfmt && rustc --version
@@ -60,7 +60,7 @@ jobs:
           package/build.sh
       - name: Install it and start it
         run: package/test-install.sh target/package/*.deb
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: taillightd-${{ matrix.arch }}
           path: target/package/*

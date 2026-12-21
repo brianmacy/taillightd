@@ -13,6 +13,13 @@ sudo journalctl -u taillightd --no-pager | sed -E 's|https://login[^ ]*|<link>|g
 asked
 sudo taillightd status
 sudo taillightd status --json | grep -q '"state": "needs_sign_in"'
+# The sandbox lets it take iptables-legacy's lock, and write nothing else in /run.
+pid=$(systemctl show -p MainPID --value taillightd)
+sudo nsenter -t "$pid" -m sh -c 'flock -n /run/xtables.lock true'
+if sudo nsenter -t "$pid" -m sh -c 'touch /run/taillightd-probe' 2>/dev/null; then
+    echo "the service may write anywhere in /run" >&2
+    exit 1
+fi
 # Without `ssh` in the settings, its service has nothing to do.
 sudo systemctl start taillightd-ssh
 # Nothing is forwarded or let through before somebody has signed in.

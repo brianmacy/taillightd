@@ -59,7 +59,8 @@ expiry there too, or give it a tag, so that it does not stop after some months.
 
 Settings are in `/etc/taillightd/taillightd.yaml`.
 
-Other Linux systems: unpack the tar archive over `/`, and install nftables and iproute2.
+Other Linux systems: unpack the tar archive over `/`, install nftables and iproute2, and run
+`systemd-tmpfiles --create taillightd.conf` once.
 
 ### Joining without a browser
 
