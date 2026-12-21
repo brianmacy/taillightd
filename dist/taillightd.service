@@ -18,6 +18,8 @@ RuntimeDirectoryMode=0700
 StateDirectoryMode=0700
 ConfigurationDirectory=taillightd
 # It needs root for the TUN device, nftables and the forwarding sysctls, and nothing else.
+# Room for the peer API's and SSH's connections, which have caps of their own, and the node's sockets.
+LimitNOFILE=65536
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
 DeviceAllow=/dev/net/tun rw
 ProtectSystem=strict

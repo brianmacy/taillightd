@@ -4,10 +4,11 @@
 //! (`handleDNSQuery`, `dohQuery`) and `exitNodeCanProxyDNS` on the client's side.
 
 use std::{
+    collections::HashMap,
     convert::Infallible,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -19,7 +20,8 @@ use hyper::{Method, Request, Response, StatusCode, body::Incoming, header};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    time::{Instant, timeout, timeout_at},
+    sync::Semaphore,
+    time::{Instant, sleep, timeout, timeout_at},
 };
 
 /// Go's `maxQueryLen`.
@@ -31,6 +33,67 @@ const RESOLVER_TIMEOUT: Duration = Duration::from_secs(2);
 /// A DNS message's header.
 const HEADER: usize = 12;
 const DNS_MESSAGE: &str = "application/dns-message";
+
+/// How much one peer, and all of them, can hold of the server: a peer that opens connections and
+/// sends nothing, or sends slowly, must not keep the others from their DNS.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Connections open at once; more wait to be accepted.
+    pub connections: usize,
+    /// Connections open at once from one address; more are closed at once.
+    pub per_peer: usize,
+    /// For a request's head, and again for its body.
+    pub read_timeout: Duration,
+    /// After this a connection is closed, once its request is answered: clients open another.
+    pub lifetime: Duration,
+}
+
+impl Limits {
+    pub const DEFAULT: Self = Self {
+        connections: 256,
+        per_peer: 16,
+        read_timeout: Duration::from_secs(10),
+        lifetime: Duration::from_secs(120),
+    };
+}
+
+/// The connections that each address has open.
+#[derive(Default)]
+struct Peers(Mutex<HashMap<IpAddr, usize>>);
+
+impl Peers {
+    /// A place for one more connection from `peer`, if it has fewer than `most`.
+    fn enter(self: &Arc<Self>, peer: IpAddr, most: usize) -> Option<PeerPlace> {
+        let mut open = self.0.lock().expect("not poisoned");
+        let count = open.entry(peer).or_default();
+        if *count >= most {
+            return None;
+        }
+        *count += 1;
+        Some(PeerPlace {
+            peers: self.clone(),
+            peer,
+        })
+    }
+}
+
+/// Given back when the connection ends.
+struct PeerPlace {
+    peers: Arc<Peers>,
+    peer: IpAddr,
+}
+
+impl Drop for PeerPlace {
+    fn drop(&mut self) {
+        let mut open = self.peers.0.lock().expect("not poisoned");
+        if let Some(count) = open.get_mut(&self.peer) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.peer);
+            }
+        }
+    }
+}
 
 /// Who may ask: a peer the tailnet's rules let reach the internet.
 pub trait Access: Send + Sync + 'static {
@@ -67,27 +130,65 @@ pub fn resolvers_in(path: &Path) -> anyhow::Result<Vec<SocketAddr>> {
     Ok(resolvers)
 }
 
-/// Answers DNS queries on `listener` until it fails.
+/// Answers DNS queries on `listener`. Ends only if it can no longer wait for connections.
 pub async fn serve<A: Access>(
     listener: TcpListener,
     resolvers: Arc<[SocketAddr]>,
     access: Arc<A>,
+    limits: Limits,
 ) -> anyhow::Result<()> {
+    let places = Arc::new(Semaphore::new(limits.connections));
+    let peers = Arc::new(Peers::default());
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let place = places.clone().acquire_owned().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            // As when the client has already gone, or there are too many open files: the next
+            // one may well work.
+            Err(e) => {
+                tracing::warn!(error = %e, "accepting a peer api connection");
+                sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Some(peer_place) = peers.enter(peer.ip(), limits.per_peer) else {
+            tracing::debug!(%peer, "too many peer api connections from it");
+            continue;
+        };
         let (resolvers, access) = (resolvers.clone(), access.clone());
         tokio::spawn(async move {
             let service = hyper::service::service_fn(move |request| {
                 let (resolvers, access) = (resolvers.clone(), access.clone());
                 async move {
-                    Ok::<_, Infallible>(answer(request, peer.ip(), &resolvers, &*access).await)
+                    let answer = answer(request, peer.ip(), &resolvers, &*access, limits);
+                    Ok::<_, Infallible>(answer.await)
                 }
             });
-            let connection = hyper::server::conn::http1::Builder::new()
-                .serve_connection(hyper_util::rt::TokioIo::new(stream), service);
-            if let Err(e) = connection.await {
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(limits.read_timeout);
+            let connection =
+                builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
+            let mut connection = std::pin::pin!(connection);
+            let result = tokio::select! {
+                result = connection.as_mut() => result,
+                () = sleep(limits.lifetime) => {
+                    connection.as_mut().graceful_shutdown();
+                    // A request still being answered has its own timeouts.
+                    match timeout(QUERY_TIMEOUT + limits.read_timeout, connection).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            tracing::debug!(%peer, "closed a peer api connection that did not end");
+                            Ok(())
+                        }
+                    }
+                }
+            };
+            if let Err(e) = result {
                 tracing::debug!(%peer, error = %e, "peer api connection");
             }
+            drop((place, peer_place));
         });
     }
 }
@@ -97,6 +198,7 @@ async fn answer<A: Access>(
     peer: IpAddr,
     resolvers: &[SocketAddr],
     access: &A,
+    limits: Limits,
 ) -> Response<Full<Bytes>> {
     if !request.uri().path().starts_with("/dns-query") {
         return reply(StatusCode::NOT_FOUND, "not found");
@@ -104,9 +206,10 @@ async fn answer<A: Access>(
     if !access.allows(peer).await {
         return reply(StatusCode::FORBIDDEN, "DNS access denied");
     }
-    let query = match query_of(request).await {
-        Ok(query) => query,
-        Err(public) => return reply(StatusCode::BAD_REQUEST, public),
+    let query = match timeout(limits.read_timeout, query_of(request)).await {
+        Ok(Ok(query)) => query,
+        Ok(Err(public)) => return reply(StatusCode::BAD_REQUEST, public),
+        Err(_) => return reply(StatusCode::REQUEST_TIMEOUT, "the query came too slowly"),
     };
     let Some(name) = question_name(&query) else {
         return reply(StatusCode::BAD_REQUEST, "bad query");
@@ -416,12 +519,172 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let resolvers: Arc<[SocketAddr]> = [resolver(false).await].into();
-        tokio::spawn(serve(listener, resolvers, Arc::new(Allow(access))));
+        tokio::spawn(serve(
+            listener,
+            resolvers,
+            Arc::new(Allow(access)),
+            Limits::DEFAULT,
+        ));
         let mut stream = TcpStream::connect(addr).await.unwrap();
         stream.write_all(&request).await.unwrap();
         let mut response = Vec::new();
         stream.read_to_end(&mut response).await.unwrap();
         response
+    }
+
+    /// A server for anybody, with `limits`.
+    async fn server(limits: Limits) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let resolvers: Arc<[SocketAddr]> = [resolver(false).await].into();
+        tokio::spawn(serve(listener, resolvers, Arc::new(Allow(true)), limits));
+        addr
+    }
+
+    /// Whether the server closes `stream` within `within`.
+    async fn closed(stream: &mut TcpStream, within: Duration) -> bool {
+        let mut rest = Vec::new();
+        timeout(within, stream.read_to_end(&mut rest)).await.is_ok()
+    }
+
+    const SHORT: Limits = Limits {
+        connections: 8,
+        per_peer: 2,
+        read_timeout: Duration::from_millis(300),
+        lifetime: Duration::from_secs(60),
+    };
+
+    #[tokio::test]
+    async fn one_peer_can_hold_only_a_few_connections() {
+        let addr = server(Limits {
+            read_timeout: Duration::from_secs(60),
+            ..SHORT
+        })
+        .await;
+        let mut first = TcpStream::connect(addr).await.unwrap();
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        let mut third = TcpStream::connect(addr).await.unwrap();
+        assert!(closed(&mut third, Duration::from_secs(2)).await);
+        assert!(!closed(&mut second, Duration::from_millis(300)).await);
+        // Once one has gone, there is room again.
+        drop(second);
+        sleep(Duration::from_millis(100)).await;
+        let mut fourth = TcpStream::connect(addr).await.unwrap();
+        fourth.write_all(&get("/v0/other")).await.unwrap();
+        let mut response = Vec::new();
+        fourth.read_to_end(&mut response).await.unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 404"));
+        assert!(!closed(&mut first, Duration::from_millis(100)).await);
+    }
+
+    #[tokio::test]
+    async fn slow_requests_are_cut_off() {
+        let addr = server(SHORT).await;
+        // A head that never ends.
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /dns-query HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        assert!(closed(&mut stream, Duration::from_secs(3)).await);
+        // A body that never comes.
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let post = "POST /dns-query HTTP/1.1\r\nHost: peer\r\nConnection: close\r\n\
+                    Content-Type: application/dns-message\r\nContent-Length: 40\r\n\r\n";
+        stream.write_all(post.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        let read = timeout(Duration::from_secs(3), stream.read_to_end(&mut response));
+        read.await.expect("answered in time").unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 408"), "{response:?}");
+    }
+
+    #[tokio::test]
+    async fn connections_do_not_last_for_ever() {
+        let addr = server(Limits {
+            lifetime: Duration::from_millis(300),
+            read_timeout: Duration::from_secs(60),
+            ..SHORT
+        })
+        .await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /v0/other HTTP/1.1\r\nHost: peer\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(closed(&mut stream, Duration::from_secs(3)).await);
+    }
+
+    /// Lets this process open only a few files more, fills them, and sees the server live through
+    /// the accept that fails. Run by `the_server_outlives_failed_accepts`, in a process of its own.
+    #[tokio::test]
+    #[ignore = "lowers the process's limit of open files: run by the_server_outlives_failed_accepts"]
+    async fn accept_errors_in_this_process() {
+        if std::env::var_os(OWN_PROCESS).is_none() {
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let task_addr = listener.local_addr().unwrap();
+        let resolvers: Arc<[SocketAddr]> = [resolver(false).await].into();
+        let limits = Limits {
+            read_timeout: Duration::from_secs(60),
+            ..SHORT
+        };
+        let task = tokio::spawn(serve(listener, resolvers, Arc::new(Allow(true)), limits));
+        sleep(Duration::from_millis(100)).await;
+
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both read or write one `rlimit`, which lives through the calls.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        let mut lower = limit;
+        lower.rlim_cur = 256.min(limit.rlim_cur);
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lower) }, 0);
+        // Fill the table, then make room for the client's end alone.
+        let mut fillers = Vec::new();
+        while let Ok(file) = std::fs::File::open("/dev/null") {
+            fillers.push(file);
+        }
+        fillers.pop();
+        let refused = TcpStream::connect(task_addr).await.unwrap();
+        // The server can't take it: accept fails for a while.
+        sleep(Duration::from_millis(500)).await;
+        assert!(!task.is_finished(), "{:?}", task.await);
+        drop(fillers);
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        // macOS resets the connection that it could not hand over; Linux hands it over later.
+        drop(refused);
+        let mut stream = TcpStream::connect(task_addr).await.unwrap();
+        stream.write_all(&get("/v0/other")).await.unwrap();
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(3), stream.read_to_end(&mut response))
+            .await
+            .expect("answered once there is room")
+            .unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 404"), "{response:?}");
+    }
+
+    const OWN_PROCESS: &str = "TAILLIGHTD_TEST_OWN_PROCESS";
+
+    #[test]
+    fn the_server_outlives_failed_accepts() {
+        let test = "doh::tests::accept_errors_in_this_process";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--ignored", "--nocapture"])
+            .env(OWN_PROCESS, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains("1 passed"), "{text}");
     }
 
     fn get(path: &str) -> Vec<u8> {

@@ -452,7 +452,12 @@ async fn start_peer_api(
         let listener = tokio::net::TcpListener::bind((ip, api.port))
             .await
             .with_context(|| format!("listening on {ip} port {}", api.port))?;
-        servers.spawn(doh::serve(listener, resolvers.clone(), access.clone()));
+        servers.spawn(doh::serve(
+            listener,
+            resolvers.clone(),
+            access.clone(),
+            doh::Limits::DEFAULT,
+        ));
     }
     // Only now that it listens: clients that are told of it send it all their DNS.
     device.set_peerapi_port(Some(api.port)).await?;
