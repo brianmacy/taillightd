@@ -29,7 +29,12 @@ tailnet. What it does:
 - Or leaves the firewall to the host: with `firewall: external` it installs no rules and changes no
   sysctl, and [docs/firewall.md](docs/firewall.md) says what the host's firewall must then do.
 - Joins with a sign-in link, an auth key, or an OAuth client's secret.
-- Says how it is: `sudo taillightd status`, or `--json` for programs. A second `taillightd run` refuses to start
+- Says how it is: `sudo taillightd status`, or `--json` for programs ([docs/status.md](docs/status.md)).
+  `taillightd ip [-4|-6]` prints its tailnet addresses, and `taillightd ping <peer>` pings a peer by name or
+  address through the tailnet. `taillightd down` offers no routes, so that clients move to another exit node
+  at once, as before shutting the machine down; `taillightd up` offers them again. A restart offers them
+  too: `down` lasts only while the daemon runs. All of these need root, as `status` does.
+- A second `taillightd run` refuses to start
   beside a running one, whatever its state folder: they would share the firewall rules.
 - Lets the tailnet log in with SSH, as its policy allows, if you turn that on.
 - Uses post-quantum handshakes only, checked at compile time. Tailscale clients older than 1.106, or

@@ -18,6 +18,7 @@ use tailscale::{AuthState, Device, NodeStatus, PeerPath, SshAction, TailnetLockS
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     net::{UnixListener, UnixStream, unix::OwnedReadHalf, unix::OwnedWriteHalf},
+    sync::watch,
     time::timeout,
 };
 
@@ -43,6 +44,10 @@ const LONGEST: u64 = 16 << 10;
 #[serde(rename_all = "snake_case")]
 pub enum Request {
     Status,
+    /// Offers no routes until `Up`, as before the machine shuts down. Answered with the [`Status`].
+    Down,
+    /// Offers the routes again. Answered with the [`Status`].
+    Up,
     /// May this device log in as this user? The answer is [`Verdict`]s up to a final one.
     Ssh {
         peer: IpAddr,
@@ -115,6 +120,8 @@ pub struct Status {
     pub to_tailnet_packets: u64,
     pub from_tailnet_packets: u64,
     pub ssh: bool,
+    /// Whether `taillightd down` holds back its routes.
+    pub held_down: bool,
     /// What Tailnet Lock does; nothing while it is off.
     pub tailnet_lock: Option<TailnetLock>,
     pub peers: Vec<Peer>,
@@ -200,6 +207,8 @@ pub struct Daemon {
     ssh: bool,
     pub counters: Arc<Counters>,
     now: Mutex<Now>,
+    /// Whether `taillightd down` holds back the routes.
+    held: watch::Sender<bool>,
 }
 
 #[derive(Default)]
@@ -219,6 +228,7 @@ impl Daemon {
             ssh: config.ssh.is_some(),
             counters: Arc::default(),
             now: Mutex::default(),
+            held: watch::Sender::new(false),
         }
     }
 
@@ -245,6 +255,11 @@ impl Daemon {
         self.change(|now| now.offered = routes.to_vec());
     }
 
+    /// Whether `taillightd down` holds back the routes, and when that changes.
+    pub fn held_down(&self) -> watch::Receiver<bool> {
+        self.held.subscribe()
+    }
+
     pub fn uplink(&self, up: bool) {
         self.change(|now| now.uplink = Some(up));
     }
@@ -261,6 +276,7 @@ impl Daemon {
             up_secs: self.started.elapsed().as_secs(),
             exit_node: self.exit_node,
             ssh: self.ssh,
+            held_down: *self.held.borrow(),
             to_tailnet_packets: self.counters.to_tailnet.load(Relaxed),
             from_tailnet_packets: self.counters.from_tailnet.load(Relaxed),
             ..Default::default()
@@ -570,6 +586,12 @@ async fn answer(conn: UnixStream, daemon: &Daemon) -> anyhow::Result<()> {
     let work = async {
         match request {
             Request::Status => send(&mut out, &daemon.status().await).await,
+            Request::Down | Request::Up => {
+                let down = matches!(request, Request::Down);
+                tracing::info!(down, "asked to hold back the routes, or no longer");
+                daemon.held.send_replace(down);
+                send(&mut out, &daemon.status().await).await
+            }
             Request::Ssh { peer, user } => {
                 let verdict = daemon.decide(peer, &user, &mut out).await;
                 let verdict = verdict.unwrap_or_else(|e| {
@@ -654,7 +676,12 @@ impl Client {
 }
 
 pub async fn status(socket: &Path) -> anyhow::Result<Status> {
-    let mut client = Client::ask(socket, &Request::Status).await?;
+    ask_status(socket, &Request::Status).await
+}
+
+/// Asks the daemon something that it answers with its status.
+pub async fn ask_status(socket: &Path, request: &Request) -> anyhow::Result<Status> {
+    let mut client = Client::ask(socket, request).await?;
     let status = timeout(ANSWER * 5, client.next()).await;
     status
         .context("taillightd does not answer")??
@@ -685,6 +712,9 @@ impl Status {
             line("Addresses", join(&self.addresses));
         }
         line("Exit node", self.exit_node_text());
+        if self.held_down {
+            line("Down", "offers nothing until `taillightd up`".into());
+        }
         let is_subnet = |route: &&IpNet| route.prefix_len() != 0;
         let subnets: Vec<String> = self
             .offered
@@ -815,6 +845,54 @@ mod tests {
     #[test]
     fn the_socket_outlives_failed_accepts() {
         crate::testing::in_own_process("control::tests::socket_accept_errors_in_this_process");
+    }
+
+    /// docs/status.md lists every field of the status, and its example is one.
+    #[test]
+    fn the_status_is_as_documented() {
+        let doc = include_str!("../docs/status.md");
+        let documented: std::collections::BTreeSet<&str> = doc
+            .lines()
+            .filter_map(|line| line.strip_prefix("| `")?.split('`').next())
+            .collect();
+        let value = serde_json::to_value(Status::default()).unwrap();
+        let fields: std::collections::BTreeSet<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(documented, fields);
+        let example = doc
+            .split("```json\n")
+            .nth(1)
+            .unwrap()
+            .split("```")
+            .next()
+            .unwrap();
+        let status: Status = serde_json::from_str(example).unwrap();
+        assert_eq!(status.state, State::Running);
+        assert_eq!(status.peers[0].path.as_deref(), Some("relay nyc"));
+    }
+
+    #[tokio::test]
+    async fn down_holds_back_the_routes_until_up() {
+        let daemon = daemon();
+        let mut held = daemon.held_down();
+        let (_dir, socket) = started(daemon.clone());
+        assert!(!status(&socket).await.unwrap().held_down);
+        let status = ask_status(&socket, &Request::Down).await.unwrap();
+        assert!(status.held_down);
+        assert!(
+            status
+                .text()
+                .contains("Down       offers nothing until `taillightd up`")
+        );
+        held.changed().await.unwrap();
+        assert!(*held.borrow_and_update());
+        assert!(!ask_status(&socket, &Request::Up).await.unwrap().held_down);
+        held.changed().await.unwrap();
+        assert!(!*held.borrow());
     }
 
     #[tokio::test]

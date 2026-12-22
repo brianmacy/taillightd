@@ -11,6 +11,7 @@ use tailscale::{AuthState, Device};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 
+mod cli;
 mod config;
 mod control;
 mod doh;
@@ -48,7 +49,11 @@ const DEFAULT_CONFIG: &str = "/etc/taillightd/taillightd.yaml";
 const USAGE: &str = "\
 usage: taillightd <command> [config.yaml]
 
-  status   show how the node is; with --json for programs
+  status   show how the node is; with --json for programs (docs/status.md)
+  ip       print the node's tailnet addresses; -4 or -6 for one
+  ping     ping a peer by name or address through the tailnet: ping <peer> [config.yaml]
+  down     offer no routes, so that clients choose another node, until `up`
+  up       offer the routes again
   check    check the settings
   run      run the node (the service taillightd does)
   ssh      let the tailnet log in (the service taillightd-ssh does)
@@ -58,15 +63,26 @@ The settings are in /etc/taillightd/taillightd.yaml unless another file is given
 
 fn main() -> anyhow::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let before = args.len();
-    args.retain(|arg| arg != "--json");
-    let json = args.len() != before;
+    let mut flag = |name: &str| {
+        let before = args.len();
+        args.retain(|arg| arg != name);
+        args.len() != before
+    };
+    let (json, v4, v6) = (flag("--json"), flag("-4"), flag("-6"));
+    // `ping` takes a peer before the settings.
+    let target = match args.first().map(String::as_str) {
+        Some("ping") if args.len() >= 2 => Some(args.remove(1)),
+        _ => None,
+    };
     let (command, path) = match args.as_slice() {
         [command] => (command.as_str(), PathBuf::from(DEFAULT_CONFIG)),
         [command, path] => (command.as_str(), PathBuf::from(path)),
         _ => bail!(USAGE),
     };
-    if json && command != "status" {
+    if (json && command != "status") || ((v4 || v6) && command != "ip") || (v4 && v6) {
+        bail!(USAGE);
+    }
+    if command == "ping" && target.is_none() {
         bail!(USAGE);
     }
     match command {
@@ -90,6 +106,42 @@ fn main() -> anyhow::Result<()> {
                 true => println!("{}", serde_json::to_string_pretty(&status)?),
                 false => print!("{}", status.text()),
             }
+            Ok(())
+        }
+        "ip" => {
+            let config = Config::load(&path)?;
+            let status = block_on(control::status(&config.socket))?;
+            let family = match (v4, v6) {
+                (true, _) => cli::Family::V4,
+                (_, true) => cli::Family::V6,
+                _ => cli::Family::Both,
+            };
+            for address in cli::ip(&status, family)? {
+                println!("{address}");
+            }
+            Ok(())
+        }
+        "ping" => {
+            let config = Config::load(&path)?;
+            let status = block_on(control::status(&config.socket))?;
+            let target = target.unwrap_or_default();
+            let (name, address, path) = cli::resolve(&status, &target)?;
+            let path = path.unwrap_or_else(|| "no path yet".into());
+            println!("pinging {name} ({address}), {path}");
+            let ran = cli::ping(address, 3)?;
+            if !ran.success() {
+                bail!("{name} did not answer");
+            }
+            Ok(())
+        }
+        "down" | "up" => {
+            let config = Config::load(&path)?;
+            let request = match command {
+                "down" => control::Request::Down,
+                _ => control::Request::Up,
+            };
+            let status = block_on(control::ask_status(&config.socket, &request))?;
+            print!("{}", status.text());
             Ok(())
         }
         "run" => {
@@ -607,26 +659,46 @@ impl doh::Access for Rules {
 /// clients choose another exit node (Taillight drops nodes without both default routes).
 async fn watch_uplink(config: &Config, device: &Device, daemon: &Daemon) -> anyhow::Result<()> {
     let uplink = &config.uplink;
-    let up = uplink::reachable(&uplink.targets, uplink.timeout()).await;
+    let mut up = uplink::reachable(&uplink.targets, uplink.timeout()).await;
     let mut health = uplink::Health::new(up, uplink.down_after, uplink.up_after);
+    let mut held = daemon.held_down();
     daemon.uplink(up);
-    offer(device, routes(config, up), daemon).await?;
+    offer(
+        device,
+        routes(config, up, *held.borrow_and_update()),
+        daemon,
+    )
+    .await?;
 
     let mut every = tokio::time::interval(uplink.interval());
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     every.tick().await;
     loop {
-        every.tick().await;
-        let ok = uplink::reachable(&uplink.targets, uplink.timeout()).await;
-        if let Some(up) = health.observe(ok) {
-            daemon.uplink(up);
-            offer(device, routes(config, up), daemon).await?;
+        tokio::select! {
+            _ = every.tick() => {
+                let ok = uplink::reachable(&uplink.targets, uplink.timeout()).await;
+                let Some(now) = health.observe(ok) else { continue };
+                up = now;
+                daemon.uplink(up);
+            }
+            changed = held.changed() => changed?,
         }
+        offer(
+            device,
+            routes(config, up, *held.borrow_and_update()),
+            daemon,
+        )
+        .await?;
     }
 }
 
-fn routes(config: &Config, uplink_up: bool) -> Vec<IpNet> {
-    if uplink_up {
+/// What the node offers: what the settings say while its uplink works, less while it doesn't, and
+/// nothing while `taillightd down` holds them back.
+fn routes(config: &Config, uplink_up: bool, held_down: bool) -> Vec<IpNet> {
+    if held_down {
+        tracing::info!("held down: offering nothing until `taillightd up`");
+        Vec::new()
+    } else if uplink_up {
         config.routes()
     } else {
         tracing::warn!(targets = ?config.uplink.targets, "the uplink is down");
@@ -646,6 +718,19 @@ async fn offer(device: &Device, routes: Vec<IpNet>, daemon: &Daemon) -> anyhow::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn down_offers_nothing() {
+        let config = Config::parse(
+            &include_str!("../config/taillightd.example.yaml")
+                .replace("advertise_routes: []", "advertise_routes: [192.168.7.0/24]"),
+        )
+        .unwrap();
+        assert_eq!(routes(&config, true, false).len(), 3);
+        assert_eq!(routes(&config, false, false).len(), 1);
+        assert!(routes(&config, true, true).is_empty());
+        assert!(routes(&config, false, true).is_empty());
+    }
 
     #[test]
     fn only_one_instance_runs_on_a_machine() {
