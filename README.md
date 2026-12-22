@@ -163,7 +163,7 @@ exit node's namespace as a container runtime does. Then `client-up.sh`, approve 
 cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test
 ```
 
-`package/fork-tag.sh` fails while `Cargo.toml` pins an older tag of the tailscale-rs fork than its newest; GitHub runs
+`package/check-fork-tag.sh` fails while `Cargo.toml` pins an older tag of the tailscale-rs fork than its newest; GitHub runs
 it for every change, so a new fork tag has to be taken up before anything else lands.
 
 As root on a throwaway Linux, `cargo test -- --ignored` also tries the rules with the real nftables and
