@@ -91,7 +91,9 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
 - The table is checked whenever the ruleset changes (`nft monitor`) and every `uplink.interval_secs`,
   and put back when something took it away or changed it, as a reload of `nftables.service` does
   with `flush ruleset`. If it can't be put back, the node stops (and systemd starts it again, offering
-  nothing until it can forward): without the table, clients would reach the host's networks.
+  nothing until it can forward): without the table, clients would reach the host's networks. The
+  table comes first in each round, also when the host's networks can't be listed; when they change
+  and the new table can't be installed, the node goes on only if the old one is still there as it was.
 - Forwarding sysctls are turned on if they are off (Go only warns; this machine has no other job).
 - **Offer only what works** (fail-over): Taillight drops a candidate exit node that does not
   offer both default routes, and Go clients can't choose one. So:

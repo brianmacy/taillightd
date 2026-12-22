@@ -150,6 +150,40 @@ impl Rules {
             .context("the nftables table is not there after installing it")
     }
 
+    /// One round of keeping the table: follows the host's networks, `lan`, as `host::lan_subnets`
+    /// found them. Returns whether the table had to be put back. A [`Lost`] error means that the
+    /// table is not as it should be and can't be made so.
+    pub async fn keep(
+        &mut self,
+        installed: &mut String,
+        lan: anyhow::Result<Vec<IpNet>>,
+    ) -> anyhow::Result<bool> {
+        // The table as it is first, whatever else fails.
+        let put_back = self.ensure(installed).await.map_err(Lost)?;
+        let lan = lan.context("listing this machine's networks")?;
+        if lan == self.lan {
+            return Ok(put_back);
+        }
+        tracing::info!(?lan, "this machine's networks changed");
+        let new = Self {
+            lan,
+            ..self.clone()
+        };
+        match new.apply().await {
+            Ok(listing) => {
+                *installed = listing;
+                *self = new;
+                Ok(put_back)
+            }
+            // `nft -f` is one transaction, so the table should be as it was. Only then may the
+            // node go on: with the old networks blocked, if not the new ones.
+            Err(e) => match listing().await {
+                Ok(Some(now)) if now == *installed => Err(e),
+                _ => Err(Lost(e).into()),
+            },
+        }
+    }
+
     /// Puts the table back if something else took it away or changed it, as a reload of the
     /// nftables service does with `flush ruleset`. `installed` is what `apply` returned; it is
     /// updated. Returns whether the table had to be put back.
@@ -161,6 +195,18 @@ impl Rules {
         Ok(true)
     }
 }
+
+/// Our table could not be checked or put back: the node must stop forwarding.
+#[derive(Debug)]
+pub struct Lost(pub anyhow::Error);
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for Lost {}
 
 /// How `nft list table` prints our table, or `None` when it is not there.
 pub async fn listing() -> anyhow::Result<Option<String>> {
@@ -394,9 +440,26 @@ mod tests {
         nft(&format!("delete table inet {TABLE}\n")).await.unwrap();
         let broken = Rules {
             tun: "no\"such".into(),
-            ..rules
+            ..rules.clone()
         };
         assert!(broken.ensure(&mut installed).await.is_err());
+
+        // Keeping it: the table comes first, also when the host's networks can't be listed.
+        let mut kept = rules.clone();
+        let mut installed = kept.apply().await.unwrap();
+        nft(&format!("delete table inet {TABLE}\n")).await.unwrap();
+        let unknown = kept.keep(&mut installed, Err(anyhow::anyhow!("no networks")));
+        assert!(unknown.await.unwrap_err().downcast_ref::<Lost>().is_none());
+        assert_eq!(listing().await.unwrap().as_ref(), Some(&installed));
+        // A table that is gone while the networks change, and can't be installed, stops the node.
+        nft(&format!("delete table inet {TABLE}\n")).await.unwrap();
+        let mut broken = Rules {
+            tun: "no\"such".into(),
+            ..rules
+        };
+        let lan = vec!["192.0.2.0/24".parse().unwrap()];
+        let error = broken.keep(&mut installed, Ok(lan)).await.unwrap_err();
+        assert!(error.downcast_ref::<Lost>().is_some(), "{error:#}");
         remove().await.unwrap();
     }
 

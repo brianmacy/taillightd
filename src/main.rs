@@ -461,29 +461,15 @@ async fn keep_rules(
             }
         }
         let result = async {
-            let lan = host::lan_subnets(&config.tun.name).await?;
-            if lan != rules.lan {
-                tracing::info!(?lan, "this machine's networks changed");
-                let new = firewall::Rules {
-                    lan,
-                    ..rules.clone()
-                };
-                installed = new.apply().await?;
-                rules = new;
-            } else {
-                // Our table is checked first: failing that ends the loop.
-                let put_back = rules.ensure(&mut installed).await.map_err(Lost)?;
-                if put_back {
-                    tracing::warn!(
-                        "something took our nftables table away or changed it: put back"
-                    );
-                }
+            let lan = host::lan_subnets(&config.tun.name).await;
+            if rules.keep(&mut installed, lan).await? {
+                tracing::warn!("something took our nftables table away or changed it: put back");
             }
             passes.apply().await
         }
         .await;
         if let Err(e) = &result
-            && let Some(Lost(lost)) = e.downcast_ref::<Lost>()
+            && let Some(firewall::Lost(lost)) = e.downcast_ref::<firewall::Lost>()
         {
             let problem = format!("our nftables table is gone and can't be put back: {lost:#}");
             daemon.problem(Some(problem.clone()));
@@ -506,18 +492,6 @@ async fn keep_rules(
         }
     }
 }
-
-/// Our table could not be checked or put back.
-#[derive(Debug)]
-struct Lost(anyhow::Error);
-
-impl std::fmt::Display for Lost {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:#}", self.0)
-    }
-}
-
-impl std::error::Error for Lost {}
 
 /// Listens for the peer API's DNS queries on both tailnet addresses. Clients are told the port
 /// whether it answers or not, and a Go client that cannot reach it loses DNS, so a node that
