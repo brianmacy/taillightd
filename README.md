@@ -46,6 +46,13 @@ package for your processor:
 sudo apt install ./taillightd_*.deb
 ```
 
+Each package and archive of a release carries GitHub's build provenance. Before installing, check that this
+repository's release workflow built it:
+
+```bash
+gh attestation verify taillightd_*.deb -R brianmacy/taillightd
+```
+
 ```bash
 sudo systemctl enable --now taillightd
 ```
