@@ -36,6 +36,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Rust
         run: rustup update stable --no-self-update && rustup component add clippy rustfmt && rustc --version
+      # Falling behind our own fork means missing its fixes.
+      - name: On the fork's newest tag
+        run: package/fork-tag.sh
       - name: Format, scripts and licenses
         run: |
           cargo fmt --check
