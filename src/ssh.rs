@@ -1093,11 +1093,22 @@ mod tests {
         let pid = std::fs::read_to_string(&mark).unwrap();
         let process = PathBuf::from(format!("/proc/{}", pid.trim()));
         for _ in 0..40 {
-            if !process.exists() {
+            if !runs(&process) {
                 return;
             }
             sleep(Duration::from_millis(50)).await;
         }
         panic!("the session's program still runs");
+    }
+
+    /// Whether the process of a `/proc` folder runs. One that has ended but is not reaped yet is a
+    /// zombie: where no init reaps orphans, as with `sleep` as a container's first process, it stays one.
+    fn runs(process: &Path) -> bool {
+        let Ok(stat) = std::fs::read_to_string(process.join("stat")) else {
+            return false;
+        };
+        // The state follows the name, which is in parentheses and may hold anything.
+        let state = stat.rsplit_once(") ").map(|(_, rest)| rest.chars().next());
+        state.flatten().is_some_and(|state| state != 'Z')
     }
 }
