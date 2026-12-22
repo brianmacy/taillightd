@@ -74,6 +74,10 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
     cloud VM's `/32`, a `/128` from DHCPv6), private and link-local ranges, multicast or the
     tailnet's own ranges, except subnets the node offers explicitly. Same set as Go; tested in the
     bench (the directly attached "internet" subnet was unreachable until moved one hop away);
+  - **host-scoped addresses**: loopback, link-local (`169.254.169.254`, a cloud's metadata service,
+    with the VM's credentials), multicast and broadcast are dropped from the tunnel before any offered
+    route is accepted, so that `advertise_routes` such as `169.254.0.0/16` or `128.0.0.0/1` can't
+    open them. Go's TS-2026-011 was this for 4via6, which taillightd doesn't offer;
   - **anti-spoofing**, as Go's `ts-input` and `ts-forward`: the tailnet's source addresses
     (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and the node's own tailnet addresses come only through
     the tunnel (or `lo`); nothing else starts a connection into the tunnel. Like Go, this drops

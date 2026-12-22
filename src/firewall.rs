@@ -32,6 +32,12 @@ pub const NEVER_V4: [&str; 6] = [
 ];
 pub const NEVER_V6: [&str; 3] = ["fe80::/10", "ff00::/8", "fd7a:115c:a1e0::/48"];
 
+/// Addresses that mean something only on a host or its own link (loopback, link-local with a cloud's
+/// metadata service, multicast, broadcast). No client reaches them, not even through a route that
+/// takes them in (as Go after TS-2026-011).
+const HOST_SCOPED_V4: &str = "127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255";
+const HOST_SCOPED_V6: &str = "::1, fe80::/10, ff00::/8";
+
 /// What the table is built from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rules {
@@ -72,6 +78,11 @@ impl Rules {
             String::new()
         };
 
+        let host_scoped = format!(
+            "\t\tiifname \"{tun}\" ip daddr {{ {HOST_SCOPED_V4} }} drop\n\
+             \t\tiifname \"{tun}\" ip6 daddr {{ {HOST_SCOPED_V6} }} drop\n"
+        );
+
         let ssh = match self.ssh_port {
             Some(port) => format!(
                 "\tchain prerouting {{\n\
@@ -101,6 +112,7 @@ impl Rules {
              \t}}\n\
              \tchain input {{\n\
              \t\ttype filter hook input priority filter; policy accept;\n\
+             {host_scoped}\
              \t\tiifname \"{tun}\" ip daddr {self_v4} accept\n\
              \t\tiifname \"{tun}\" ip6 daddr {self_v6} accept\n\
              \t\tiifname \"{tun}\" ip daddr @offered_v4 accept\n\
@@ -111,6 +123,7 @@ impl Rules {
              \tchain forward {{\n\
              \t\ttype filter hook forward priority filter; policy accept;\n\
              {clamp}\
+             {host_scoped}\
              \t\tiifname \"{tun}\" ct state invalid drop\n\
              \t\tiifname \"{tun}\" tcp flags & (fin | syn | rst | ack) != syn ct state new drop\n\
              \t\tiifname != \"{tun}\" oifname \"{tun}\" ct state != {{ established, related }} drop\n\
@@ -310,6 +323,9 @@ mod tests {
             "iifname != { \"lo\", \"taillight0\" } ip6 daddr fd7a:115c:a1e0::9 drop",
             // Clients forward only what conntrack knows or what starts a connection.
             "iifname \"taillight0\" ct state invalid drop",
+            // Not even through an offered route.
+            "policy accept;\n\t\tiifname \"taillight0\" ip daddr { 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } drop\n\t\tiifname \"taillight0\" ip6 daddr { ::1, fe80::/10, ff00::/8 } drop\n\t\tiifname \"taillight0\" ip daddr 100.64.0.9 accept",
+            "rt mtu\n\t\tiifname \"taillight0\" ip daddr { 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } drop\n\t\tiifname \"taillight0\" ip6 daddr { ::1, fe80::/10, ff00::/8 } drop\n\t\tiifname \"taillight0\" ct state invalid drop",
             "iifname \"taillight0\" tcp flags & (fin | syn | rst | ack) != syn ct state new drop",
             "iifname != \"taillight0\" oifname \"taillight0\" ct state != { established, related } drop",
         ] {
@@ -440,6 +456,10 @@ mod tests {
             must("ip -n tllan addr add 100.64.0.5/32 dev l0");
             must("ip -n tllan route add 100.64.0.0/10 via 192.0.2.1");
             must("ip -n tllan route add 198.51.100.7/32 via 192.0.2.1");
+            // A cloud's metadata service on the LAN, and a link-local address of the host's own.
+            must("ip -n tllan addr add 169.254.169.254/32 dev l0");
+            must("ip route add 169.254.169.254/32 dev tllan0 src 192.0.2.1");
+            must("ip addr add 169.254.1.1/32 dev tllan0");
             bench
         }
 
@@ -501,8 +521,10 @@ mod tests {
         assert!(answered("tlclient", "100.64.0.2", "198.51.100.7"));
         assert!(answered("tllan", "192.0.2.2", "100.64.0.9"));
         assert!(answered("tllan", "192.0.2.2", "100.64.0.2"));
+        assert!(answered("tlclient", "100.64.0.2", "169.254.169.254"));
+        assert!(answered("tlclient", "100.64.0.2", "169.254.1.1"));
 
-        let rules = Rules {
+        let mut rules = Rules {
             tun: "tltun".into(),
             self_v4: "100.64.0.9".parse().unwrap(),
             self_v6: "fd7a:115c:a1e0::9".parse().unwrap(),
@@ -521,6 +543,14 @@ mod tests {
         assert!(!answered("tllan", "192.0.2.2", "100.64.0.9"));
         assert!(!answered("tllan", "192.0.2.2", "100.64.0.2"));
         assert!(!answered("tllan", "100.64.0.5", "192.0.2.1"));
+
+        // A route that takes in link-local addresses opens neither the metadata service nor the
+        // host's own (as Go's TS-2026-011 for 4via6).
+        rules.offered = vec!["169.254.0.0/16".parse().unwrap()];
+        rules.apply().await.unwrap();
+        assert!(answered("tlclient", "100.64.0.2", "100.64.0.9"));
+        assert!(!answered("tlclient", "100.64.0.2", "169.254.169.254"));
+        assert!(!answered("tlclient", "100.64.0.2", "169.254.1.1"));
         remove().await.unwrap();
         drop(bench);
     }

@@ -18,6 +18,8 @@ tailnet. What it does:
   its uplink fails, so that clients choose another exit node.
 - Keeps clients out of the machine's own networks and addresses, unless you offer them. Its nftables table
   is put back at once when another firewall throws it out, as `systemctl reload nftables` does.
+  Loopback, link-local (a cloud's metadata service), multicast and broadcast addresses stay out of
+  reach even when an offered route takes them in.
 - Drops packets from other interfaces that claim a tailnet address or are sent to the node's own, as Go
   does. So a host whose own network is in `100.64.0.0/10` (some carriers' CGNAT) can't run it.
 - Answers Go clients' DNS through the peer API, as Go's exit nodes do.
