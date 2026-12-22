@@ -1,0 +1,34 @@
+#!/sbin/openrc-run
+# shellcheck shell=sh disable=SC2034 # openrc-run reads the variables.
+# SSH logins from the tailnet, for taillightd, as dist/taillightd-ssh.service on systemd. Install it as
+# /etc/init.d/taillightd-ssh, then `rc-update add taillightd-ssh default`. It doesn't start when
+# there is no `ssh` in the settings.
+
+name="taillightd-ssh"
+description="SSH logins from the tailnet, for taillightd"
+: "${taillightd_config:=/etc/taillightd/taillightd.yaml}"
+
+command="/usr/bin/taillightd"
+command_args="ssh ${taillightd_config}"
+supervisor="supervise-daemon"
+respawn_delay=1
+respawn_max=0
+output_logger="logger -t taillightd-ssh -p daemon.info"
+error_logger="logger -t taillightd-ssh -p daemon.err"
+# Not locked down as taillightd is: the sessions run under this service, and people do everything in
+# them. Each runs in a process group of its own, so a restart of the service leaves them running.
+
+depend() {
+	need net
+	after taillightd
+	use logger
+}
+
+start_pre() {
+	# supervise-daemon starts it again whenever it ends, even when it ends because SSH is off.
+	if ! grep -q '^ssh:' "${taillightd_config}"; then
+		eerror "SSH is off: there is no \`ssh\` in ${taillightd_config}"
+		return 1
+	fi
+	checkpath --directory --mode 0700 --owner root:root /var/lib/taillightd
+}

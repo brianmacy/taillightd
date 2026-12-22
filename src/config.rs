@@ -100,18 +100,35 @@ pub struct Ssh {
     /// that know it don't see another, or else one is made beside `key_file`.
     #[serde(default)]
     pub host_key_file: Option<PathBuf>,
-    /// For `scp` and `sftp`.
-    #[serde(default = "Ssh::default_sftp_server")]
-    pub sftp_server: PathBuf,
+    /// For `scp` and `sftp`. Without one, the first of [`SFTP_SERVERS`] that is there.
+    #[serde(default)]
+    pub sftp_server: Option<PathBuf>,
 }
+
+/// Where Linux systems keep OpenSSH's sftp server.
+pub const SFTP_SERVERS: [&str; 5] = [
+    // Debian and Ubuntu.
+    "/usr/lib/openssh/sftp-server",
+    // Alpine and Arch.
+    "/usr/lib/ssh/sftp-server",
+    // Fedora, RHEL and openSUSE.
+    "/usr/libexec/openssh/sftp-server",
+    "/usr/libexec/ssh/sftp-server",
+    // Gentoo.
+    "/usr/lib/misc/sftp-server",
+];
 
 impl Ssh {
     fn default_port() -> u16 {
         5253
     }
 
-    fn default_sftp_server() -> PathBuf {
-        "/usr/lib/openssh/sftp-server".into()
+    /// The sftp server to run: the one given, or the first known one that is there.
+    pub fn sftp_server(&self, known: &[&str]) -> Option<PathBuf> {
+        match &self.sftp_server {
+            Some(path) => Some(path.clone()),
+            None => known.iter().map(PathBuf::from).find(|path| path.exists()),
+        }
     }
 }
 
@@ -367,6 +384,24 @@ mod tests {
         let routes = Config::parse(&text).unwrap().routes();
         assert_eq!(routes.len(), 3);
         assert_eq!(routes[2], "192.168.7.0/24".parse::<IpNet>().unwrap());
+    }
+
+    #[test]
+    fn the_sftp_server_is_found_where_the_system_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (debian, alpine) = (dir.path().join("debian"), dir.path().join("alpine"));
+        let known = [debian.to_str().unwrap(), alpine.to_str().unwrap()];
+        let text = EXAMPLE.replace("# ssh: {}", "ssh: {}");
+        let ssh = Config::parse(&text).unwrap().ssh.unwrap();
+        assert_eq!(ssh.sftp_server(&known), None);
+        std::fs::write(&alpine, "").unwrap();
+        assert_eq!(ssh.sftp_server(&known), Some(alpine.clone()));
+        std::fs::write(&debian, "").unwrap();
+        assert_eq!(ssh.sftp_server(&known), Some(debian.clone()));
+        // One that is given is taken as it is.
+        let text = EXAMPLE.replace("# ssh: {}", "ssh: { sftp_server: /opt/sftp }");
+        let ssh = Config::parse(&text).unwrap().ssh.unwrap();
+        assert_eq!(ssh.sftp_server(&known), Some("/opt/sftp".into()));
     }
 
     #[test]

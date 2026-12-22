@@ -76,5 +76,6 @@ peer_api:
   resolv_conf: /etc/resolv.conf
 
 # Logging in from the tailnet with SSH, as `tailscale set --ssh`: without passwords or keys, as
-# the `ssh` section of the tailnet's policy allows. Off unless this is here.
+# the `ssh` section of the tailnet's policy allows. Off unless this is here. `sftp_server` is found by
+# itself where Debian, Alpine, Fedora, Arch and Gentoo keep it; give it if yours is elsewhere.
 # ssh: {}

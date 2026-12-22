@@ -76,8 +76,23 @@ expiry there too, or give it a tag, so that it does not stop after some months.
 
 Settings are in `/etc/taillightd/taillightd.yaml`.
 
-Other Linux systems: unpack the tar archive over `/`, install nftables and iproute2, and run
+Other Linux systems with systemd: unpack the tar archive over `/`, install nftables and iproute2, and run
 `systemd-tmpfiles --create taillightd.conf` once.
+
+On Alpine, or another system with OpenRC, unpack the tar archive over `/`, and use the services in
+`/usr/share/taillightd/openrc`:
+
+```bash
+sudo apk add nftables iproute2 iptables ip6tables
+sudo tar -xzf taillightd-*-linux-*.tar.gz -C /
+sudo install -m 755 /usr/share/taillightd/openrc/* /etc/init.d/
+sudo rc-update add taillightd default && sudo rc-service taillightd start
+```
+
+`supervise-daemon` starts it again when it ends, and its output goes to the system log (`/var/log/messages`).
+For SSH, also `apk add util-linux-login musl-utils openssh-sftp-server` and add `taillightd-ssh` in the same way;
+it doesn't start while there is no `ssh` in the settings. The systemd services are locked down further than
+these. `package/test-openrc.sh` is how CI tests this.
 
 ### Joining without a browser
 
@@ -130,10 +145,12 @@ sudo systemctl restart taillightd && sudo systemctl enable --now taillightd-ssh
   can't check them any more, as when it keeps restarting without the tailnet's rules.
 - One device may hold 8 of the 64 connections at once, and a connection that hasn't logged in and started a
   session within a minute is closed, so nobody can keep the others out.
-- It offers shells, commands, `scp` and `sftp` (which needs `openssh-sftp-server`). It refuses port, agent and X11
+- It offers shells, commands, `scp` and `sftp` (which needs `openssh-sftp-server`; it finds the server where Debian,
+  Alpine, Fedora, Arch and Gentoo keep it, or where `sftp_server` says). It refuses port, agent and X11
   forwarding, does not pass on the client's environment variables, and refuses rules that want sessions recorded,
   as it can't do that.
-- It needs util-linux's `su`, which starts the sessions through PAM, and `getent`. Alpine's BusyBox `su` will not do.
+- It needs util-linux's `su`, which starts the sessions through PAM, and `getent`. Alpine's BusyBox `su` will not do:
+  there, install `util-linux-login` and `musl-utils`.
 - It runs in a service of its own, without taillightd's sandbox, as people do everything in a shell.
 
 ## Build

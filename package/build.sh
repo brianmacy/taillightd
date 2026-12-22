@@ -21,6 +21,8 @@ install -D -m 755 "$PROGRAM" "$STAGE/usr/bin/taillightd"
 install -D -m 644 config/taillightd.example.yaml "$STAGE/etc/taillightd/taillightd.yaml"
 install -D -m 644 dist/99-taillightd.conf "$STAGE/usr/lib/sysctl.d/99-taillightd.conf"
 install -D -m 644 -t "$STAGE/usr/lib/systemd/system" dist/*.service
+# For OpenRC, to copy to /etc/init.d: there, systemd would take them for old init scripts.
+install -D -m 755 -t "$STAGE/usr/share/taillightd/openrc" dist/openrc/*
 install -D -m 644 dist/taillightd.tmpfiles "$STAGE/usr/lib/tmpfiles.d/taillightd.conf"
 install -D -m 644 -t "$STAGE/usr/share/doc/taillightd" README.md LICENSE docs/firewall.md docs/status.md
 tar -C "$STAGE" --owner=0 --group=0 -czf "$OUT/taillightd-$VERSION-linux-$ARCH.tar.gz" usr etc

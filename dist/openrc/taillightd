@@ -1,0 +1,31 @@
+#!/sbin/openrc-run
+# shellcheck shell=sh disable=SC2034 # openrc-run reads the variables.
+# taillightd on OpenRC (Alpine and others), as dist/taillightd.service on systemd. Install it as
+# /etc/init.d/taillightd, then `rc-update add taillightd default`.
+
+name="taillightd"
+description="Tailscale exit node built on tailscale-rs"
+: "${taillightd_config:=/etc/taillightd/taillightd.yaml}"
+
+command="/usr/bin/taillightd"
+command_args="run ${taillightd_config}"
+# It stops when it can't keep its firewall table, and expects to be started again.
+supervisor="supervise-daemon"
+respawn_delay=1
+respawn_max=0
+# Room for the peer API's and SSH's connections, which have caps of their own, and the node's sockets.
+rc_ulimit="-n 65536"
+output_logger="logger -t taillightd -p daemon.info"
+error_logger="logger -t taillightd -p daemon.err"
+
+depend() {
+	need net
+	after firewall nftables iptables ip6tables
+	use logger dns
+}
+
+start_pre() {
+	# The control socket and the instance lock; the keys and Tailnet Lock's chain.
+	checkpath --directory --mode 0700 --owner root:root /run/taillightd /var/lib/taillightd || return 1
+	"${command}" check "${taillightd_config}"
+}

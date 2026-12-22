@@ -31,7 +31,7 @@ use tokio::{
 };
 
 use crate::{
-    config::{Config, Ssh},
+    config::{Config, SFTP_SERVERS, Ssh},
     control::{self, Client, Request, Verdict},
     peers::Peers,
 };
@@ -87,9 +87,14 @@ pub async fn run(config: &Config) -> anyhow::Result<()> {
         tracing::info!("SSH is off: there is no `ssh` in the settings");
         return Ok(());
     };
+    let sftp_server = ssh.sftp_server(&SFTP_SERVERS);
+    match &sftp_server {
+        Some(path) => tracing::info!(?path, "sftp and scp run this"),
+        None => tracing::warn!("no sftp server here, so no sftp or scp: install OpenSSH's"),
+    }
     let settings = Arc::new(Settings {
         socket: config.socket.clone(),
-        sftp_server: ssh.sftp_server.clone(),
+        sftp_server,
         without_daemon: WITHOUT_DAEMON,
         login: LOGIN,
     });
@@ -111,7 +116,7 @@ pub async fn run(config: &Config) -> anyhow::Result<()> {
 
 struct Settings {
     socket: PathBuf,
-    sftp_server: PathBuf,
+    sftp_server: Option<PathBuf>,
     /// How long sessions go on while the daemon can't check them.
     without_daemon: Duration,
     /// How long a client may take to log in and start its first session.
@@ -494,11 +499,12 @@ impl SessionTask {
                     }
                 },
                 ChannelMsg::RequestSubsystem { want_reply, name } => {
-                    let server = &self.settings.sftp_server;
-                    if name != "sftp" || !server.exists() {
+                    let server = self.settings.sftp_server.as_ref();
+                    let Some(server) = server.filter(|server| name == "sftp" && server.exists())
+                    else {
                         self.reply(want_reply, false).await?;
                         continue;
-                    }
+                    };
                     let server = quoted(&server.to_string_lossy());
                     (Program::Command(format!("exec {server}")), want_reply)
                 }
@@ -856,7 +862,7 @@ mod tests {
         let ssh = Ssh {
             port: 5253,
             host_key_file: Some(path.clone()),
-            sftp_server: "/none".into(),
+            sftp_server: None,
         };
         let first = public_key(&host_key(&config, &ssh).unwrap()).unwrap();
         assert!(first.starts_with("ssh-ed25519 AAAA"), "{first}");
@@ -899,7 +905,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let settings = Settings {
             socket: dir.join("control.sock"),
-            sftp_server: "/none".into(),
+            sftp_server: None,
             without_daemon: WITHOUT_DAEMON,
             login,
         };
@@ -1158,7 +1164,10 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let settings = Settings {
             socket,
-            sftp_server: "/usr/lib/openssh/sftp-server".into(),
+            sftp_server: SFTP_SERVERS
+                .iter()
+                .map(PathBuf::from)
+                .find(|path| path.exists()),
             without_daemon: WITHOUT_DAEMON,
             login: LOGIN,
         };

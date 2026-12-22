@@ -47,7 +47,7 @@ jobs:
       - name: Format, scripts and licenses
         run: |
           cargo fmt --check
-          shellcheck package/*.sh package/debian/*
+          shellcheck package/*.sh package/debian/* dist/openrc/*
           rustc -vV | package/stable-rust.sh
           ! printf 'release: 1.99.0-nightly\n' | package/stable-rust.sh
           cargo deny check advisories licenses bans sources
@@ -74,6 +74,12 @@ jobs:
           package/build.sh
       - name: Install it and start it
         run: package/test-install.sh target/package/*.deb
+      # The tar archive on Alpine, with OpenRC, BusyBox and musl. No port is published.
+      - name: Install it on Alpine and start it with OpenRC
+        run: |
+          archive=$(basename target/package/*.tar.gz)
+          docker run --rm --init --privileged -v "$PWD:/w:ro" alpine:3.22 \
+            /w/package/test-openrc.sh "/w/target/package/$archive"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: taillightd-${{ matrix.arch }}
