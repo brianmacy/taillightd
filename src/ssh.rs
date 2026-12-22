@@ -1222,9 +1222,17 @@ mod tests {
         assert!(status.await.unwrap().success());
         assert_eq!(std::fs::read(&to).unwrap(), vec![7; 3_000_000]);
 
-        // Forwarding is refused.
+        // Forwarding is refused: TCP and Unix sockets, either way (Go's TS-2026-004 and -014).
         let ran = client.run(&["-W", "127.0.0.1:9"], "root", "", "").await;
         assert_eq!(ran.code, 255, "{ran:?}");
+        let sock = dir.path().join("forwarded.sock");
+        let remote = format!("{}:127.0.0.1:9", sock.display());
+        for forward in ["0:127.0.0.1:9", &remote] {
+            let options = ["-N", "-o", "ExitOnForwardFailure=yes", "-R", forward];
+            let ran = client.run(&options, "root", "", "").await;
+            assert_eq!(ran.code, 255, "{forward}: {ran:?}");
+        }
+        assert!(!sock.exists());
 
         // When the login is revoked, the session ends with all it has started.
         let mark = dir.path().join("pid");
@@ -1246,6 +1254,44 @@ mod tests {
             sleep(Duration::from_millis(50)).await;
         }
         panic!("the session's program still runs");
+    }
+
+    /// Many window changes leave one size, the last (as Go's TS-2026-015, where they piled up).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs root and util-linux's su: only in a throwaway Linux"]
+    async fn window_changes_replace_the_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr = serving(dir.path(), LOGIN).await;
+        let config = Arc::new(russh::client::Config::default());
+        let mut client = russh::client::connect(config, addr, Trusting)
+            .await
+            .unwrap();
+        assert!(client.authenticate_none("root").await.unwrap().success());
+        let mut channel = client.channel_open_session().await.unwrap();
+        channel
+            .request_pty(false, "xterm", 80, 24, 0, 0, &[])
+            .await
+            .unwrap();
+        // Before the program starts, and while it runs.
+        for size in 1..=500 {
+            channel.window_change(size, size, 0, 0).await.unwrap();
+        }
+        channel.exec(false, "sleep 2; stty size").await.unwrap();
+        for size in 501..=5000 {
+            channel.window_change(size, 7, 0, 0).await.unwrap();
+        }
+        let mut out = Vec::new();
+        let read = async {
+            while let Some(message) = channel.wait().await {
+                match message {
+                    ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                    ChannelMsg::ExitStatus { .. } => break,
+                    _ => {}
+                }
+            }
+        };
+        timeout(Duration::from_secs(20), read).await.expect("ends");
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "7 5000");
     }
 
     /// Whether the process of a `/proc` folder runs. One that has ended but is not reaped yet is a
