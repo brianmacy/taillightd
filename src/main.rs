@@ -22,6 +22,8 @@ mod pass;
 mod peers;
 mod policy;
 mod ssh;
+#[cfg(test)]
+mod testing;
 mod tun;
 mod uplink;
 

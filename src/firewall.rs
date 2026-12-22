@@ -538,7 +538,7 @@ mod tests {
         }
     }
 
-    const OWN_PROCESS: &str = "TAILLIGHTD_TEST_OWN_PROCESS";
+    use crate::testing::OWN_PROCESS;
 
     /// With real packets: the client can't reach the host's own `/32` (#4); a neighbour can't reach the
     /// node's tailnet address, the clients, or anything with a tailnet source address (#3). In a network

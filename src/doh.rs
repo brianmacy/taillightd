@@ -582,7 +582,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "lowers the process's limit of open files: run by the_server_outlives_failed_accepts"]
     async fn accept_errors_in_this_process() {
-        if std::env::var_os(OWN_PROCESS).is_none() {
+        if !crate::testing::own_process() {
             return;
         }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -595,30 +595,12 @@ mod tests {
         let task = tokio::spawn(serve(listener, resolvers, Arc::new(Allow(true)), limits));
         sleep(Duration::from_millis(100)).await;
 
-        let mut limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: both read or write one `rlimit`, which lives through the calls.
-        assert_eq!(
-            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
-            0
-        );
-        let mut lower = limit;
-        lower.rlim_cur = 256.min(limit.rlim_cur);
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lower) }, 0);
-        // Fill the table, then make room for the client's end alone.
-        let mut fillers = Vec::new();
-        while let Ok(file) = std::fs::File::open("/dev/null") {
-            fillers.push(file);
-        }
-        fillers.pop();
+        let full = crate::testing::FilesFull::new();
         let refused = TcpStream::connect(task_addr).await.unwrap();
         // The server can't take it: accept fails for a while.
         sleep(Duration::from_millis(500)).await;
         assert!(!task.is_finished(), "{:?}", task.await);
-        drop(fillers);
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        drop(full);
         // macOS resets the connection that it could not hand over; Linux hands it over later.
         drop(refused);
         let mut stream = TcpStream::connect(task_addr).await.unwrap();
@@ -631,23 +613,9 @@ mod tests {
         assert!(response.starts_with(b"HTTP/1.1 404"), "{response:?}");
     }
 
-    const OWN_PROCESS: &str = "TAILLIGHTD_TEST_OWN_PROCESS";
-
     #[test]
     fn the_server_outlives_failed_accepts() {
-        let test = "doh::tests::accept_errors_in_this_process";
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([test, "--exact", "--ignored", "--nocapture"])
-            .env(OWN_PROCESS, "1")
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success(),
-            "{text}{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(text.contains("1 passed"), "{text}");
+        crate::testing::in_own_process("doh::tests::accept_errors_in_this_process");
     }
 
     fn get(path: &str) -> Vec<u8> {

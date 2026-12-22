@@ -497,10 +497,23 @@ pub fn listen(path: &Path) -> anyhow::Result<UnixListener> {
 
 pub async fn serve(listener: UnixListener, daemon: Arc<Daemon>) -> anyhow::Result<()> {
     loop {
-        let (conn, _) = listener.accept().await.context("the local socket")?;
+        let conn = match listener.accept().await {
+            Ok((conn, _)) => conn,
+            // As when there are too many open files: the daemon goes on, and so do its sessions.
+            Err(e) => {
+                tracing::warn!(error = %e, "accepting on the local socket");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         // The folder may be open to others, and there is a moment before the socket's mode is set.
-        if conn.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
-            continue;
+        match conn.peer_cred() {
+            Ok(cred) if cred.uid() == rustix::process::geteuid().as_raw() => {}
+            Ok(_) => continue,
+            Err(e) => {
+                tracing::debug!(error = %e, "who is on the local socket");
+                continue;
+            }
         }
         let daemon = daemon.clone();
         tokio::spawn(async move {
@@ -740,6 +753,31 @@ mod tests {
         let socket = dir.path().join("run").join("control.sock");
         tokio::spawn(serve(listen(&socket).unwrap(), daemon));
         (dir, socket)
+    }
+
+    /// Fills this process's table of open files so that the socket's accept fails, and sees the
+    /// daemon's socket live through it. Run by `the_socket_outlives_failed_accepts`.
+    #[tokio::test]
+    #[ignore = "lowers the process's limit of open files: run by the_socket_outlives_failed_accepts"]
+    async fn socket_accept_errors_in_this_process() {
+        if !crate::testing::own_process() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let task = tokio::spawn(serve(listen(&socket).unwrap(), daemon()));
+        let full = crate::testing::FilesFull::new();
+        let refused = UnixStream::connect(&socket).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!task.is_finished(), "{:?}", task.await);
+        drop((full, refused));
+        let status = tokio::time::timeout(Duration::from_secs(3), status(&socket));
+        assert_eq!(status.await.expect("answered").unwrap().name, "egress-1");
+    }
+
+    #[test]
+    fn the_socket_outlives_failed_accepts() {
+        crate::testing::in_own_process("control::tests::socket_accept_errors_in_this_process");
     }
 
     #[tokio::test]
