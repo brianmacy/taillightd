@@ -4,6 +4,8 @@
 # make a TUN device and firewall rules. Usage: test-openrc.sh ARCHIVE
 set -eu
 ARCHIVE=$(realpath "$1")
+# Its own step, so that a mirror it can't reach says so.
+apk update
 apk add -q openrc busybox-openrc nftables iproute2 iptables ip6tables util-linux-login musl-utils openssh-sftp-server
 tar -xzf "$ARCHIVE" -C /
 install -m 755 /usr/share/taillightd/openrc/* /etc/init.d/
