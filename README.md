@@ -27,8 +27,8 @@ tailnet. What it does:
   into the trusted zone: `firewall-cmd --permanent --zone=trusted --add-interface=taillight0`
   (not tested).
 - Joins with a sign-in link, an auth key, or an OAuth client's secret.
-- Says how it is: `sudo taillightd status`, or `--json` for programs. A second `taillightd run` with the same
-  state folder refuses to start beside a running one.
+- Says how it is: `sudo taillightd status`, or `--json` for programs. A second `taillightd run` refuses to start
+  beside a running one, whatever its state folder: they would share the firewall rules.
 - Lets the tailnet log in with SSH, as its policy allows, if you turn that on.
 - Uses post-quantum handshakes only, checked at compile time. Tailscale clients older than 1.106, or
   with hybrid handshakes turned off by the tailnet's policy, can't connect.

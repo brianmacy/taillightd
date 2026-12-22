@@ -26,6 +26,13 @@ if sudo taillightd run 2>/tmp/second; then
     exit 1
 fi
 grep -q "already runs" /tmp/second
+# Nor with a state folder of its own: the table and rules are the machine's.
+sed 's|^key_file: .*|key_file: /tmp/taillightd-other/keys.json|' /etc/taillightd/taillightd.yaml >/tmp/other.yaml
+if sudo taillightd run /tmp/other.yaml 2>/tmp/second; then
+    echo "a second taillightd ran with another state folder" >&2
+    exit 1
+fi
+grep -q "already runs" /tmp/second
 systemd-analyze security taillightd --no-pager | tail -1
 # Without `ssh` in the settings, its service has nothing to do.
 sudo systemctl start taillightd-ssh

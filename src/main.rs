@@ -133,7 +133,7 @@ fn block_on<T>(work: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<
 
 async fn run(config: Config) -> anyhow::Result<()> {
     // Before anything that another one would lose: its socket, its table, its node.
-    let _only = only_instance(state_dir(&config))?;
+    let _only = only_instance(state_dir(&config), std::path::Path::new(RUN_DIR))?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
 
@@ -259,10 +259,17 @@ fn state_dir(config: &Config) -> &std::path::Path {
         .unwrap_or(std::path::Path::new("."))
 }
 
-/// Takes the lock of the state folder, which is held while the node runs: two nodes with the same
-/// keys would take each other's place in the tailnet, and the second would replace the first's
-/// socket, table and routes.
-fn only_instance(dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
+/// Takes the machine's lock and the state folder's, which are held while the node runs: two nodes
+/// with the same keys would take each other's place in the tailnet, and any second node would replace
+/// the first's socket, table and rules, and remove them when it stops.
+fn only_instance(
+    state: &std::path::Path,
+    run: &std::path::Path,
+) -> anyhow::Result<[std::fs::File; 2]> {
+    Ok([lock(run)?, lock(state)?])
+}
+
+fn lock(dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
     use rustix::fs::{FlockOperation, flock};
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(INSTANCE_LOCK);
@@ -275,7 +282,7 @@ fn only_instance(dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
     match flock(&file, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(file),
         Err(rustix::io::Errno::WOULDBLOCK) => bail!(
-            "taillightd already runs with {}: stop it first (systemctl stop taillightd)",
+            "taillightd already runs (it holds {}): stop it first (systemctl stop taillightd)",
             dir.display()
         ),
         Err(e) => Err(e).with_context(|| format!("locking {}", path.display())),
@@ -283,6 +290,9 @@ fn only_instance(dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
 }
 
 const INSTANCE_LOCK: &str = "taillightd.lock";
+/// The machine's: what a node changes there (the nftables table, iptables rules) is shared, whatever
+/// its state folder. The service's `RuntimeDirectory`.
+const RUN_DIR: &str = "/run/taillightd";
 
 const TAILNET_LOCK_FOLDER: &str = "tailnet-lock";
 
@@ -604,15 +614,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_one_instance_runs_with_a_state_folder() {
+    fn only_one_instance_runs_on_a_machine() {
         let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("state");
-        let first = only_instance(&state).unwrap();
-        let error = only_instance(&state).unwrap_err().to_string();
-        assert!(error.contains("already runs"), "{error}");
-        // Another folder is another node.
-        only_instance(dir.path()).unwrap();
+        let (state, other, run) = (
+            dir.path().join("a"),
+            dir.path().join("b"),
+            dir.path().join("run"),
+        );
+        let first = only_instance(&state, &run).unwrap();
+        for (state, run) in [(&state, &dir.path().join("run2")), (&other, &run)] {
+            let error = only_instance(state, run).unwrap_err().to_string();
+            assert!(error.contains("already runs"), "{error}");
+        }
         drop(first);
-        only_instance(&state).unwrap();
+        only_instance(&other, &run).unwrap();
     }
 }
