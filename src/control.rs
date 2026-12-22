@@ -48,11 +48,15 @@ pub enum Request {
         peer: IpAddr,
         user: String,
     },
-    /// Says when a login that was allowed no longer is: one [`Verdict::No`].
+    /// Says when a login that was allowed no longer is: one [`Verdict::No`]. With `keep_alive`, a
+    /// [`Verdict::Still`] each time a check finds that it still is.
     SshWatch {
         peer: IpAddr,
         user: String,
         local_user: String,
+        /// Older SSH services did not ask for it, and could not read it.
+        #[serde(default)]
+        keep_alive: bool,
     },
 }
 
@@ -72,6 +76,8 @@ pub enum Verdict {
     No {
         reason: String,
     },
+    /// The login was checked just now, and is still allowed.
+    Still,
 }
 
 impl Verdict {
@@ -429,22 +435,50 @@ impl Daemon {
         }
     }
 
-    /// Returns why the login is no longer allowed, once that is so.
-    async fn revoked(&self, peer: IpAddr, user: &str, local_user: &str) -> anyhow::Result<String> {
-        let mut unknown_since = None;
-        loop {
-            match self.rules(peer, user).await? {
-                None => {
-                    let since = *unknown_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() > NETMAP {
-                        return Ok("the tailnet's rules are out of reach".into());
-                    }
+    /// Returns why the login is no longer allowed, once that is so. With `still`, says there each
+    /// time a check finds that it still is.
+    async fn revoked(
+        &self,
+        peer: IpAddr,
+        user: &str,
+        local_user: &str,
+        still: Option<&mut OwnedWriteHalf>,
+    ) -> anyhow::Result<String> {
+        let rules = || self.rules(peer, user);
+        follow_rules(rules, local_user, RECHECK, NETMAP, still).await
+    }
+}
+
+/// Checks a login every `recheck` with `rules` (as [`Daemon::rules`]) until it is no longer allowed,
+/// and returns why; rules that stay unknown for `netmap` end it too.
+async fn follow_rules<F>(
+    mut rules: impl FnMut() -> F,
+    local_user: &str,
+    recheck: Duration,
+    netmap: Duration,
+    mut still: Option<&mut OwnedWriteHalf>,
+) -> anyhow::Result<String>
+where
+    F: Future<Output = anyhow::Result<Option<Option<Allowed>>>>,
+{
+    let mut unknown_since = None;
+    loop {
+        match rules().await? {
+            None => {
+                let since = *unknown_since.get_or_insert_with(Instant::now);
+                if since.elapsed() > netmap {
+                    return Ok("the tailnet's rules are out of reach".into());
                 }
-                Some(Some(now)) if now.still_allows(local_user) => unknown_since = None,
-                Some(_) => return Ok("the tailnet's policy no longer allows it".into()),
             }
-            tokio::time::sleep(RECHECK).await;
+            Some(Some(now)) if now.still_allows(local_user) => {
+                unknown_since = None;
+                if let Some(out) = still.as_deref_mut() {
+                    send(out, &Verdict::Still).await?;
+                }
+            }
+            Some(_) => return Ok("the tailnet's policy no longer allows it".into()),
         }
+        tokio::time::sleep(recheck).await;
     }
 }
 
@@ -549,8 +583,11 @@ async fn answer(conn: UnixStream, daemon: &Daemon) -> anyhow::Result<()> {
                 peer,
                 user,
                 local_user,
+                keep_alive,
             } => {
-                let verdict = revocation(daemon.revoked(peer, &user, &local_user).await);
+                let still = keep_alive.then_some(&mut out);
+                let revoked = daemon.revoked(peer, &user, &local_user, still).await;
+                let verdict = revocation(revoked);
                 tracing::info!(%peer, ?user, ?verdict, "SSH login revoked");
                 send(&mut out, &verdict).await
             }
@@ -932,5 +969,64 @@ mod tests {
         };
         assert!(!allowed(reject).still_allows("alice"));
         assert!(!allowed(SshAction::default()).still_allows("alice"));
+    }
+
+    #[test]
+    fn an_older_ssh_service_s_watch_is_understood() {
+        let line = r#"{"ssh_watch":{"peer":"100.64.0.7","user":"a","local_user":"b"}}"#;
+        let request: Request = serde_json::from_str(line).unwrap();
+        assert!(matches!(
+            request,
+            Request::SshWatch {
+                keep_alive: false,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_watch_hears_of_each_check_that_found_the_login_allowed() {
+        let allowed = || Allowed {
+            action: SshAction {
+                accept: true,
+                ..Default::default()
+            },
+            local_user: "alice".into(),
+            peer_id: "1".into(),
+        };
+        // No rules yet, allowed twice, then no longer.
+        let answers = std::sync::Mutex::new(vec![
+            Some(None),
+            Some(Some(allowed())),
+            Some(Some(allowed())),
+            None,
+        ]);
+        let rules = || {
+            let next = answers.lock().unwrap().pop().unwrap();
+            async move { anyhow::Ok(next) }
+        };
+        let (watcher, daemon) = UnixStream::pair().unwrap();
+        let (_, mut out) = daemon.into_split();
+        let short = Duration::from_millis(10);
+        let reason = follow_rules(
+            rules,
+            "alice",
+            short,
+            Duration::from_secs(60),
+            Some(&mut out),
+        );
+        assert_eq!(
+            reason.await.unwrap(),
+            "the tailnet's policy no longer allows it"
+        );
+        drop(out);
+        let mut heard = String::new();
+        watcher
+            .into_split()
+            .0
+            .read_to_string(&mut heard)
+            .await
+            .unwrap();
+        assert_eq!(heard, "\"still\"\n\"still\"\n");
     }
 }

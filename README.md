@@ -119,7 +119,8 @@ sudo systemctl restart taillightd && sudo systemctl enable --now taillightd-ssh
 - Only port 22 on the node's tailnet addresses goes there. The machine's own SSH server keeps port 22 for its
   other networks, but the tailnet no longer reaches it.
 - Rules with `"action": "check"` work: the user gets a link to sign in again.
-- Sessions end within a few seconds when the policy no longer allows them.
+- Sessions end within a few seconds when the policy no longer allows them, and within a minute when taillightd
+  can't check them any more, as when it keeps restarting without the tailnet's rules.
 - One device may hold 8 of the 64 connections at once, and a connection that hasn't logged in and started a
   session within a minute is closed, so nobody can keep the others out.
 - It offers shells, commands, `scp` and `sftp` (which needs `openssh-sftp-server`). It refuses port, agent and X11

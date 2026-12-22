@@ -49,8 +49,6 @@ const LOGIN: Duration = Duration::from_secs(60);
 /// How long sessions live on without the daemon, such as while it restarts for an update that somebody
 /// installs in one.
 const WITHOUT_DAEMON: Duration = Duration::from_secs(60);
-/// A watch that the daemon held this long was working: the daemon checks every few seconds.
-const HELD: Duration = Duration::from_secs(2);
 /// How long the rest of a terminal's output may take once its program has ended.
 const LAST_OUTPUT: Duration = Duration::from_secs(10);
 /// SSH's number for what goes to standard error.
@@ -260,6 +258,8 @@ impl From<Verdict> for Login {
                 limit: (session_secs > 0).then(|| Duration::from_secs(session_secs)),
             }),
             Verdict::No { reason } => Self::Refused(reason),
+            // Only for watches.
+            Verdict::Still => Self::Refused("taillightd answered a login as a watch".into()),
         }
     }
 }
@@ -365,34 +365,30 @@ async fn follow(
         peer,
         user,
         local_user: grant.local_user,
+        keep_alive: true,
     };
     Ok(watch(socket, &request, without_daemon).await)
 }
 
 /// Asks the daemon to watch a login until it is no longer allowed, and returns why. A daemon that
-/// does not answer, or ends the watch without saying why, gets `without_daemon` to come back, as
-/// through a restart; then the login ends too.
+/// does not answer, or ends the watch without saying why, gets `without_daemon` to check it again, as
+/// through a restart; then the login ends too. Only a check that the daemon says it made counts: one
+/// that restarts without the tailnet's rules has not checked anything.
 async fn watch(socket: &Path, request: &Request, without_daemon: Duration) -> String {
-    let mut broken_since: Option<Instant> = None;
+    let mut unchecked_since = Instant::now();
     loop {
-        let asked = Instant::now();
-        let answer = match Client::ask(socket, request).await {
-            Ok(mut client) => client.next::<Verdict>().await,
-            Err(e) => Err(e),
-        };
-        match answer {
-            Ok(Some(Verdict::No { reason })) => return reason,
-            Ok(Some(other)) => return format!("taillightd answered {other:?} to a watch"),
-            Ok(None) | Err(_) => {
-                // A watch that was held for a while worked until now.
-                if asked.elapsed() >= HELD {
-                    broken_since = None;
-                }
-                let since = *broken_since.get_or_insert_with(Instant::now);
-                if since.elapsed() > without_daemon {
-                    return "taillightd can't check the login any more".into();
+        if let Ok(mut client) = Client::ask(socket, request).await {
+            loop {
+                match client.next::<Verdict>().await {
+                    Ok(Some(Verdict::Still)) => unchecked_since = Instant::now(),
+                    Ok(Some(Verdict::No { reason })) => return reason,
+                    Ok(Some(other)) => return format!("taillightd answered {other:?} to a watch"),
+                    Ok(None) | Err(_) => break,
                 }
             }
+        }
+        if unchecked_since.elapsed() > without_daemon {
+            return "taillightd can't check the login any more".into();
         }
         sleep(Duration::from_secs(1).min(without_daemon)).await;
     }
@@ -996,6 +992,7 @@ mod tests {
             peer: "100.64.0.7".parse().unwrap(),
             user: "alice".into(),
             local_user: "root".into(),
+            keep_alive: true,
         };
         // Nobody there at all.
         let short = Duration::from_millis(300);
@@ -1005,6 +1002,45 @@ mod tests {
         tokio::spawn(breaking(control::listen(&socket).unwrap()));
         let reason = timeout(Duration::from_secs(5), watch(&socket, &request, short));
         assert!(reason.await.expect("ends").contains("can't check"));
+    }
+
+    /// A daemon that holds each watch for a while and then drops it, as one that restarts over and
+    /// over; with `checked`, it says while it holds it that it checked the login.
+    async fn restarting(listener: tokio::net::UnixListener, checked: bool) {
+        loop {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                // As the daemon, which checks every few seconds.
+                for _ in 0..5 {
+                    if checked {
+                        let line = serde_json::to_string(&Verdict::Still).unwrap() + "\n";
+                        _ = conn.write_all(line.as_bytes()).await;
+                    }
+                    sleep(Duration::from_millis(500)).await;
+                }
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_never_checks_does_not_keep_a_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        tokio::spawn(restarting(control::listen(&socket).unwrap(), false));
+        let request = Request::SshWatch {
+            peer: "100.64.0.7".parse().unwrap(),
+            user: "alice".into(),
+            local_user: "root".into(),
+            keep_alive: true,
+        };
+        let short = Duration::from_secs(1);
+        let reason = timeout(Duration::from_secs(10), watch(&socket, &request, short));
+        assert!(reason.await.expect("ends").contains("can't check"));
+        // One that checks keeps it, through its restarts.
+        let socket = dir.path().join("checking.sock");
+        tokio::spawn(restarting(control::listen(&socket).unwrap(), true));
+        let watching = watch(&socket, &request, short);
+        assert!(timeout(Duration::from_secs(6), watching).await.is_err());
     }
 
     #[tokio::test]
@@ -1017,6 +1053,7 @@ mod tests {
             peer: "100.64.0.7".parse().unwrap(),
             user: "alice".into(),
             local_user: "root".into(),
+            keep_alive: true,
         };
         let watching =
             tokio::spawn(async move { watch(&socket, &request, Duration::from_millis(300)).await });
