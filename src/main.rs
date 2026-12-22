@@ -174,7 +174,9 @@ async fn run(config: Config) -> anyhow::Result<()> {
 }
 
 async fn stop(device: &Device) {
-    if !device.shutdown(Some(Duration::from_secs(3))).await {
+    if device.force_shutdown(Some(Duration::from_secs(3))).await
+        != tailscale::ShutdownStatus::Success
+    {
         tracing::warn!("the node did not stop within 3 s");
     }
 }
