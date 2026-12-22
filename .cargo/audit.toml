@@ -1,0 +1,5 @@
+# cargo audit, run by CI. Keep this list the same as deny.toml's [advisories] ignore.
+[advisories]
+# curve25519-dalek 4.1.3 (through crypto_box) uses its wrong AVX-512 code only when built with a nightly
+# compiler, which package/stable-rust.sh refuses. Gone when crypto_box moves to 5.
+ignore = ["RUSTSEC-2026-0620"]

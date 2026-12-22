@@ -1,3 +1,4 @@
 /target
 /vendor
-/.cargo
+/.cargo/*
+!/.cargo/audit.toml
