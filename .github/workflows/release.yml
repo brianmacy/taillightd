@@ -8,9 +8,14 @@ on:
 permissions:
   contents: read
 
+# One release run per tag; the check it calls has its own group, so the two never wait on each other.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   check:
-    uses: ./.github/workflows/check.yml
+    uses: $/.github/workflows/check.yml
   draft:
     name: Draft release
     needs: check
@@ -18,9 +23,9 @@ jobs:
     timeout-minutes: 10
     # The attestation is signed with a short-lived certificate from GitHub's OIDC token, and stored with GitHub.
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: write # to create the draft release and upload the packages
+      id-token: write # to get the OIDC token that signs the attestation
+      attestations: write # to store the attestation with GitHub
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

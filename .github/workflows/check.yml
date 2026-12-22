@@ -11,6 +11,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same pull request replaces its run. Runs on main and on tags all finish.
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
@@ -32,7 +37,7 @@ jobs:
           persist-credentials: false
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-deny@0.19.0
+          tool: cargo-deny@0.19.0,cargo-audit@0.22.1,cargo-vet@0.10.5
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Rust
         run: rustup update stable --no-self-update && rustup component add clippy rustfmt && rustc --version
@@ -46,6 +51,12 @@ jobs:
           rustc -vV | package/stable-rust.sh
           ! printf 'release: 1.99.0-nightly\n' | package/stable-rust.sh
           cargo deny check advisories licenses bans sources
+      # RustSec advisories (ignores in .cargo/audit.toml), and every crate audited by us or a trusted
+      # organisation, or listed in supply-chain/config.toml's exemptions.
+      - name: Advisories and audits
+        run: |
+          cargo audit
+          cargo vet --locked
       - name: clippy
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Tests
@@ -68,3 +79,20 @@ jobs:
           name: taillightd-${{ matrix.arch }}
           path: target/package/*
           if-no-files-found: error
+
+  # The workflows themselves: template injection, credentials, unpinned actions and the like.
+  zizmor:
+    name: Workflows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # to read the workflows
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: 1.33.1
+          persona: pedantic
+          advanced-security: false

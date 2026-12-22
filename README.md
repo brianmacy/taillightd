@@ -166,13 +166,19 @@ cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings &&
 `package/check-fork-tag.sh` fails while `Cargo.toml` pins an older tag of the tailscale-rs fork than its newest; GitHub runs
 it for every change, so a new fork tag has to be taken up before anything else lands.
 
+The dependencies go through `cargo deny check`, `cargo audit` and `cargo vet --locked`. `cargo vet` takes the
+audits of Mozilla, Google, the Bytecode Alliance, Zcash, ISRG and Embark (`supply-chain/`); the crates none of them
+audited are listed as exemptions. After a dependency update, `cargo vet` tells which crates are new; audit them with
+`cargo vet certify`, or list them with `cargo vet regenerate exemptions`. zizmor checks the workflows. To report a
+vulnerability, see [SECURITY.md](SECURITY.md).
+
 As root on a throwaway Linux, `cargo test -- --ignored` also tries the rules with the real nftables and
 iptables, with real packets between network namespaces, and real SSH sessions with OpenSSH's client. In a
 container, `/proc/sys` has to be writable for the namespaces' forwarding. GitHub does that for every change, on a host with Docker, and installs the package there.
 
 To release: raise `version` in `Cargo.toml`, and push a tag such as `v0.1.0`. GitHub builds the packages
 into a draft release; publish it by hand. Releases are built with a stable Rust: `package/build.sh` refuses a
-nightly one, with which a dependency would pick faulty AVX-512 code (RUSTSEC-2026-0620, waived in `deny.toml`).
+nightly one, with which a dependency would pick faulty AVX-512 code (RUSTSEC-2026-0620, waived in `deny.toml` and `.cargo/audit.toml`).
 
 ## Licence
 
