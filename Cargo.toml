@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 # The fork's release; its CHANGELOG lists what it adds to upstream.
-tailscale = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.31" }
+tailscale = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.32" }
 anyhow = "1"
 base64 = "0.22"
 bytes = "1"
@@ -29,9 +29,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = { version = "2", features = ["serde"] }
 # TLS with the roots the fork trusts, to ask Tailscale's API for an auth key.
-ts_tls_util = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.31" }
+ts_tls_util = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.32" }
 # Only for the bench's private headscale, which serves plain HTTP. Never in a release build.
-ts_control = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.31", optional = true }
+ts_control = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.32", optional = true }
 
 # musl's own allocator is slow, above all with several threads.
 [target.'cfg(target_env = "musl")'.dependencies]
