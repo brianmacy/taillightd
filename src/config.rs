@@ -36,6 +36,9 @@ pub struct Config {
     pub tun: Tun,
     #[serde(default = "yes")]
     pub clamp_mss: bool,
+    /// Who keeps the firewall rules and the forwarding sysctls.
+    #[serde(default)]
+    pub firewall: Firewall,
     #[serde(default)]
     pub uplink: Uplink,
     #[serde(default)]
@@ -50,6 +53,18 @@ pub struct Config {
     /// still send to it reach the node again as soon as it restarts. 0 means any.
     #[serde(default = "Config::default_udp_port")]
     pub udp_port: u16,
+}
+
+/// Who keeps the rules that an exit node needs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Firewall {
+    /// taillightd: its nftables table, rules in an iptables firewall, the forwarding sysctls.
+    #[default]
+    Own,
+    /// The host's own firewall, as docs/firewall.md says: taillightd changes none of it, and only
+    /// checks that forwarding is on.
+    External,
 }
 
 /// What the auth key is like that an OAuth client's secret in `auth_key_file` gets.
@@ -355,6 +370,15 @@ mod tests {
     }
 
     #[test]
+    fn the_firewall_is_ours_unless_said_otherwise() {
+        assert_eq!(Config::parse(EXAMPLE).unwrap().firewall, Firewall::Own);
+        let text = EXAMPLE.replace("firewall: own", "");
+        assert_eq!(Config::parse(&text).unwrap().firewall, Firewall::Own);
+        let text = EXAMPLE.replace("firewall: own", "firewall: external");
+        assert_eq!(Config::parse(&text).unwrap().firewall, Firewall::External);
+    }
+
+    #[test]
     fn mistakes_are_refused() {
         for (from, to) in [
             ("advertise_routes: []", "advertise_routes: [0.0.0.0/0]"),
@@ -363,6 +387,7 @@ mod tests {
             ("name: taillight0", "name: a-name-that-is-too-long"),
             ("exit_node: true", "exit_node: false"),
             ("clamp_mss: true", "clamp_mss: true\nunknown: 1"),
+            ("firewall: own", "firewall: none"),
             ("down_after: 2", "down_after: 0"),
             ("timeout_secs: 2", "timeout_secs: 9"),
             ("interval_secs: 5", "interval_secs: 0"),

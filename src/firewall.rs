@@ -538,39 +538,19 @@ mod tests {
         }
     }
 
-    use crate::testing::OWN_PROCESS;
-
     /// With real packets: the client can't reach the host's own `/32` (#4); a neighbour can't reach the
     /// node's tailnet address, the clients, or anything with a tailnet source address (#3). In a network
     /// namespace of its own, where no other firewall of the machine is in the way.
     #[test]
     #[ignore = "needs root, nftables, iproute2 and ping, and adds namespaces: only in a throwaway Linux"]
     fn spoofed_and_stray_packets_are_dropped() {
-        sh("ip netns del tlhost");
-        must("ip netns add tlhost");
-        must("ip -n tlhost link set lo up");
-        let test = "firewall::tests::packets_in_this_namespace";
-        let out = std::process::Command::new("ip")
-            .args(["netns", "exec", "tlhost"])
-            .arg(std::env::current_exe().unwrap())
-            .args([test, "--exact", "--ignored", "--nocapture"])
-            .env(OWN_PROCESS, "1")
-            .output()
-            .unwrap();
-        sh("ip netns del tlhost");
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success(),
-            "{text}{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(text.contains("1 passed"), "{text}");
+        crate::testing::in_own_namespace("firewall::tests::packets_in_this_namespace");
     }
 
     #[tokio::test]
     #[ignore = "run by spoofed_and_stray_packets_are_dropped, in a namespace of its own"]
     async fn packets_in_this_namespace() {
-        if std::env::var_os(OWN_PROCESS).is_none() {
+        if !crate::testing::own_process() {
             return;
         }
         crate::host::enable_forwarding().unwrap();

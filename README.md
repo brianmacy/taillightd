@@ -26,6 +26,8 @@ tailnet. What it does:
 - Gets along with Docker, ufw and other firewalls made with iptables. With firewalld, put its tunnel
   into the trusted zone: `firewall-cmd --permanent --zone=trusted --add-interface=taillight0`
   (not tested).
+- Or leaves the firewall to the host: with `firewall: external` it installs no rules and changes no
+  sysctl, and [docs/firewall.md](docs/firewall.md) says what the host's firewall must then do.
 - Joins with a sign-in link, an auth key, or an OAuth client's secret.
 - Says how it is: `sudo taillightd status`, or `--json` for programs. A second `taillightd run` refuses to start
   beside a running one, whatever its state folder: they would share the firewall rules.

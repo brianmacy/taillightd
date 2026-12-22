@@ -1,0 +1,56 @@
+# The host's firewall, with `firewall: external`
+
+With `firewall: own`, the default, taillightd installs one nftables table, `inet taillightd`, lets its
+own traffic through an iptables firewall (Docker's, ufw's), and turns on forwarding. With
+`firewall: external` it does none of that: it changes no nftables table, no iptables rule and no sysctl.
+It only checks at start-up that forwarding is on, and offers nothing until it is. At start-up, it
+logs the table that it would have installed, with this machine's addresses and networks filled in
+(`journalctl -u taillightd | grep ruleset`). That table is the reference for what follows.
+
+Below, *the tunnel* is `tun.name` (`taillight0` by default), *the node's addresses* are its two
+tailnet addresses (`taillightd status`), and *offered routes* are `advertise_routes`.
+
+## What the host must do
+
+Each of these is a rule of taillightd's own table. Leaving one out has the effect given.
+
+1. **Forwarding on**: `net.ipv4.ip_forward=1` and `net.ipv6.conf.all.forwarding=1`. Without them,
+   taillightd offers nothing.
+2. **Masquerade** what comes from the tunnel and leaves through another interface. Without it,
+   replies to clients never come back.
+3. **Forward from the tunnel** to the internet, and the replies back into it. Nothing else may
+   start a connection into the tunnel: drop forwarded packets to the tunnel that conntrack doesn't
+   know as `established` or `related`. Otherwise anyone on the host's networks reaches the clients.
+4. **Host-scoped addresses**, from the tunnel, dropped in both `input` and `forward`, before any
+   other accept, even inside an offered route: `127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4,
+   255.255.255.255` and `::1, fe80::/10, ff00::/8`. Otherwise a client can reach a cloud's metadata
+   service (`169.254.169.254`), and the machine's credentials with it.
+5. **The host's networks**, from the tunnel, dropped in `input` and `forward`, except where an
+   offered route covers them: every network the machine is on, its own single addresses (a cloud
+   VM's `/32`, a `/128` from DHCPv6), and `10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,
+   100.64.0.0/10`, `fd7a:115c:a1e0::/48`. Otherwise an exit-node client reaches the host's LAN, as
+   on a guest Wi-Fi that isn't one. Follow the machine's networks as they change (DHCP, a new Docker
+   network); taillightd checks its own table every `uplink.interval_secs`.
+6. **Into the machine from the tunnel**, accept only what is sent to the node's addresses (and to
+   offered routes that are the host's own).
+7. **Anti-spoofing**, before routing (nftables `prerouting` at `raw` priority): drop packets that
+   come from any interface but the tunnel and `lo` with a tailnet source (`100.64.0.0/10`,
+   `fd7a:115c:a1e0::/48`) or sent to the node's addresses. Otherwise the host's neighbours can pass
+   for tailnet devices. This is what keeps a CGNAT network on another interface from working, so a
+   host that needs one may narrow these to the node's own addresses, knowing the risk.
+8. **Connection tracking** for what clients forward: drop `ct state invalid` from the tunnel, and new
+   TCP connections from it that don't start with a SYN.
+9. **MSS clamping** of forwarded TCP SYNs to the route's MTU, both ways, if `clamp_mss: true`. Without
+   it, some sites stall for clients behind a smaller MTU.
+10. **SSH**, if `ssh` is set: redirect TCP port 22 sent to the node's addresses from the tunnel to
+    `ssh.port` (nftables `prerouting` at `dstnat`). Without it, `ssh` to the node reaches the
+    machine's own SSH server, or nothing.
+11. **Let in** WireGuard on `udp_port` from anywhere, and, from the tunnel, TCP to `peer_api.port` and
+    `ssh.port`. Without the first, peers reach the node only through DERP relays; without the
+    others, Go clients lose DNS through the exit node, and SSH doesn't work.
+
+## Checking it
+
+`taillightd status` shows whether the node offers its routes. From a client using the node as its
+exit node, the internet should work, and none of the host's networks, its own addresses or
+`169.254.169.254` should answer.

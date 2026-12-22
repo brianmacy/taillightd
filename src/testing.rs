@@ -20,6 +20,38 @@ pub fn in_own_process(test: &str) {
     assert!(text.contains("1 passed"), "{text}");
 }
 
+/// As `in_own_process`, in a network namespace of its own, where its rules, sysctls and interfaces
+/// change nothing else of the machine and nothing else of the machine is in the way. Needs root.
+pub fn in_own_namespace(test: &str) {
+    let ns = "tltest";
+    let sh = |args: &[&str]| {
+        let mut ip = std::process::Command::new("ip");
+        ip.args(args).stderr(std::process::Stdio::null()).status()
+    };
+    _ = sh(&["netns", "del", ns]);
+    assert!(sh(&["netns", "add", ns]).unwrap().success());
+    assert!(
+        sh(&["-n", ns, "link", "set", "lo", "up"])
+            .unwrap()
+            .success()
+    );
+    let out = std::process::Command::new("ip")
+        .args(["netns", "exec", ns])
+        .arg(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--ignored", "--nocapture"])
+        .env(OWN_PROCESS, "1")
+        .output()
+        .unwrap();
+    _ = sh(&["netns", "del", ns]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("1 passed"), "{text}");
+}
+
 /// Whether this is the process that `in_own_process` started.
 pub fn own_process() -> bool {
     std::env::var_os(OWN_PROCESS).is_some()

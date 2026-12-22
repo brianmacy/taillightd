@@ -22,7 +22,7 @@ install -D -m 644 config/taillightd.example.yaml "$STAGE/etc/taillightd/tailligh
 install -D -m 644 dist/99-taillightd.conf "$STAGE/usr/lib/sysctl.d/99-taillightd.conf"
 install -D -m 644 -t "$STAGE/usr/lib/systemd/system" dist/*.service
 install -D -m 644 dist/taillightd.tmpfiles "$STAGE/usr/lib/tmpfiles.d/taillightd.conf"
-install -D -m 644 -t "$STAGE/usr/share/doc/taillightd" README.md LICENSE
+install -D -m 644 -t "$STAGE/usr/share/doc/taillightd" README.md LICENSE docs/firewall.md
 tar -C "$STAGE" --owner=0 --group=0 -czf "$OUT/taillightd-$VERSION-linux-$ARCH.tar.gz" usr etc
 
 mkdir "$STAGE/DEBIAN"

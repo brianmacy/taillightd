@@ -68,17 +68,24 @@ fn parse_uid(line: &str, name: &str) -> Option<u32> {
     fields.nth(1)?.parse().ok()
 }
 
+/// The forwarding sysctls that are off. An exit node needs them on.
+pub fn forwarding_off() -> Vec<&'static str> {
+    FORWARDING
+        .into_iter()
+        .filter(|path| !std::fs::read_to_string(path).is_ok_and(|value| value.trim() == "1"))
+        .collect()
+}
+
+const FORWARDING: [&str; 2] = [
+    "/proc/sys/net/ipv4/ip_forward",
+    "/proc/sys/net/ipv6/conf/all/forwarding",
+];
+
 /// Turn on forwarding, which an exit node needs. Go only warns when it is off; this machine
 /// has no other job, so the daemon turns it on.
 pub fn enable_forwarding() -> anyhow::Result<()> {
-    for path in [
-        "/proc/sys/net/ipv4/ip_forward",
-        "/proc/sys/net/ipv6/conf/all/forwarding",
-    ] {
-        let on = std::fs::read_to_string(path).is_ok_and(|value| value.trim() == "1");
-        if !on {
-            std::fs::write(path, "1").map_err(|e| forwarding_error(path, e))?;
-        }
+    for path in forwarding_off() {
+        std::fs::write(path, "1").map_err(|e| forwarding_error(path, e))?;
     }
     Ok(())
 }

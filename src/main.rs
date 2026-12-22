@@ -157,11 +157,13 @@ async fn run(config: Config) -> anyhow::Result<()> {
     };
 
     tracing::info!("ending");
-    if let Err(e) = firewall::remove().await {
-        tracing::warn!(error = %e, "taking the nftables table away");
-    }
-    if let Err(e) = pass::remove().await {
-        tracing::warn!(error = %e, "taking our rules out of the other firewall");
+    if config.firewall == config::Firewall::Own {
+        if let Err(e) = firewall::remove().await {
+            tracing::warn!(error = %e, "taking the nftables table away");
+        }
+        if let Err(e) = pass::remove().await {
+            tracing::warn!(error = %e, "taking our rules out of the other firewall");
+        }
     }
     if let Some(device) = daemon.take_device() {
         stop(&device).await;
@@ -344,7 +346,7 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
 
     // A machine that cannot forward (no TUN, no netfilter to NAT with) must not be offered:
     // clients would lose the internet through it. It stays in the tailnet and tries again.
-    let (tun, (rules, installed), peer_api) = loop {
+    let (tun, kept, peer_api) = loop {
         match set_up_forwarding(config, v4, v6).await {
             Ok((tun, rules)) => match start_peer_api(config, device, v4, v6).await {
                 Ok(peer_api) => break (tun, rules, peer_api),
@@ -393,7 +395,7 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
         result = down => result.context("tailnet to tun"),
         result = watch_uplink(config, device, daemon) => result.context("watching the uplink"),
         result = peer_api => result.context("the peer api"),
-        result = keep_rules(config, rules, installed, daemon) => result.context("keeping the firewall rules"),
+        result = keep_rules(config, kept, daemon) => result.context("keeping the firewall rules"),
         () = report => unreachable!(),
     }
 }
@@ -403,10 +405,19 @@ async fn set_up_forwarding(
     config: &Config,
     v4: std::net::Ipv4Addr,
     v6: std::net::Ipv6Addr,
-) -> anyhow::Result<(Arc<tun::Tun>, (firewall::Rules, String))> {
+) -> anyhow::Result<(Arc<tun::Tun>, Option<(firewall::Rules, String)>)> {
     let tun = Arc::new(tun::Tun::open(&config.tun.name)?);
     host::configure(&config.tun.name, config.tun.mtu, v4, v6).await?;
-    host::enable_forwarding()?;
+    Ok((tun, set_up_firewall(config, v4, v6).await?))
+}
+
+/// Installs the rules, or with `firewall: external` only checks that the host forwards. Returns the
+/// rules to keep, and how nft listed them.
+async fn set_up_firewall(
+    config: &Config,
+    v4: std::net::Ipv4Addr,
+    v6: std::net::Ipv6Addr,
+) -> anyhow::Result<Option<(firewall::Rules, String)>> {
     let rules = firewall::Rules {
         tun: config.tun.name.clone(),
         self_v4: v4,
@@ -416,10 +427,26 @@ async fn set_up_forwarding(
         clamp_mss: config.clamp_mss,
         ssh_port: config.ssh.as_ref().map(|ssh| ssh.port),
     };
+    if config.firewall == config::Firewall::External {
+        let off = host::forwarding_off();
+        if !off.is_empty() {
+            bail!(
+                "with `firewall: external`, the host has to turn on forwarding: {} is off",
+                off.join(" and ")
+            );
+        }
+        tracing::warn!(
+            ruleset = rules.ruleset(),
+            "firewall: external: taillightd installs no rules. The host's firewall has to do what this \
+             table would (docs/firewall.md)"
+        );
+        return Ok(None);
+    }
+    host::enable_forwarding()?;
     tracing::info!(lan = ?rules.lan, "clients cannot reach these through the default route");
     let installed = rules.apply().await?;
     passes(config).apply().await?;
-    Ok((tun, (rules, installed)))
+    Ok(Some((rules, installed)))
 }
 
 /// What another firewall on this machine has to let through.
@@ -439,10 +466,13 @@ fn passes(config: &Config) -> pass::Passes {
 /// host's networks, so the node stops forwarding, and systemd starts it again.
 async fn keep_rules(
     config: &Config,
-    mut rules: firewall::Rules,
-    mut installed: String,
+    kept: Option<(firewall::Rules, String)>,
     daemon: &Daemon,
 ) -> anyhow::Result<()> {
+    // The host's own firewall keeps them.
+    let Some((mut rules, mut installed)) = kept else {
+        return std::future::pending().await;
+    };
     let passes = passes(config);
     let mut every = tokio::time::interval(config.uplink.interval());
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -632,5 +662,75 @@ mod tests {
         }
         drop(first);
         only_instance(&other, &run).unwrap();
+    }
+
+    /// What the firewalls and sysctls of this namespace are like.
+    fn host_state() -> String {
+        let mut state = String::new();
+        for (program, args) in [
+            ("nft", &["list", "ruleset"][..]),
+            ("iptables-save", &[][..]),
+            ("ip6tables-save", &[][..]),
+        ] {
+            let out = std::process::Command::new(program).args(args).output();
+            // Without iptables, there is nothing of it to change.
+            let out = out.map(|out| out.stdout).unwrap_or_default();
+            // iptables-save's comments say when it ran.
+            let text = String::from_utf8_lossy(&out);
+            state.extend(
+                text.lines()
+                    .filter(|l| !l.starts_with('#'))
+                    .map(|l| l.to_owned() + "\n"),
+            );
+        }
+        state + &host::forwarding_off().join(" ")
+    }
+
+    fn forwarding(on: bool) {
+        for path in [
+            "/proc/sys/net/ipv4/ip_forward",
+            "/proc/sys/net/ipv6/conf/all/forwarding",
+        ] {
+            std::fs::write(path, if on { "1" } else { "0" }).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "run by an_external_firewall_is_left_alone, in a namespace of its own"]
+    async fn external_firewall_in_this_namespace() {
+        if !crate::testing::own_process() {
+            return;
+        }
+        let example = include_str!("../config/taillightd.example.yaml");
+        let own = Config::parse(example).unwrap();
+        let external =
+            Config::parse(&example.replace("firewall: own", "firewall: external")).unwrap();
+        let (v4, v6) = (
+            "100.64.0.9".parse().unwrap(),
+            "fd7a:115c:a1e0::9".parse().unwrap(),
+        );
+
+        // Forwarding off: refused, and nothing changed.
+        forwarding(false);
+        let before = host_state();
+        let error = set_up_firewall(&external, v4, v6).await.unwrap_err();
+        assert!(format!("{error:#}").contains("ip_forward"), "{error:#}");
+        assert_eq!(host_state(), before);
+        // Forwarding on: started, and still nothing changed.
+        forwarding(true);
+        let before = host_state();
+        assert!(set_up_firewall(&external, v4, v6).await.unwrap().is_none());
+        assert_eq!(host_state(), before);
+        // Where it is ours, it changes them.
+        assert!(set_up_firewall(&own, v4, v6).await.unwrap().is_some());
+        assert_ne!(host_state(), before);
+        firewall::remove().await.unwrap();
+        pass::remove().await.unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs root, nftables and iproute2, and adds a namespace: only in a throwaway Linux"]
+    fn an_external_firewall_is_left_alone() {
+        crate::testing::in_own_namespace("tests::external_firewall_in_this_namespace");
     }
 }

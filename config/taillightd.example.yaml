@@ -48,6 +48,11 @@ udp_port: 41641
 # Clamp the MSS of forwarded TCP SYNs to the route's MTU, both ways (Go's ClampMSSToPMTU).
 clamp_mss: true
 
+# own: taillightd keeps its nftables table, lets its traffic through an iptables firewall such as
+# Docker's or ufw's, and turns on forwarding. external: it changes none of that, and leaves the rules
+# to the host's own firewall; docs/firewall.md says what those must do. Then clamp_mss is the host's too.
+firewall: own
+
 # While the node cannot reach the internet it withdraws its exit routes, so that clients choose
 # another exit node, and offers them again once it can. Subnet routes stay offered.
 uplink:
