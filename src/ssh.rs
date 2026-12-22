@@ -33,15 +33,18 @@ use tokio::{
 use crate::{
     config::{Config, Ssh},
     control::{self, Client, Request, Verdict},
+    peers::Peers,
 };
 
 const OPENSSH_HOST_KEY: &str = "/etc/ssh/ssh_host_ed25519_key";
 const HOST_KEY: &str = "ssh_host_ed25519_key";
 /// Connections at once, from the whole tailnet.
 const CONNECTIONS: usize = 64;
+/// Connections at once from one device, so that one can't keep the others out.
+const PER_PEER: usize = 8;
 /// Sessions at once in one connection, OpenSSH's `MaxSessions`.
 const SESSIONS: usize = 10;
-/// How long a client may take until it is let in.
+/// How long a client may take to log in and start its first session.
 const LOGIN: Duration = Duration::from_secs(60);
 /// How long sessions live on without the daemon, such as while it restarts for an update that somebody
 /// installs in one.
@@ -90,6 +93,7 @@ pub async fn run(config: &Config) -> anyhow::Result<()> {
         socket: config.socket.clone(),
         sftp_server: ssh.sftp_server.clone(),
         without_daemon: WITHOUT_DAEMON,
+        login: LOGIN,
     });
     let addresses = tailnet_addresses(&settings.socket).await;
     let server = Arc::new(server_config(host_key(config, ssh)?));
@@ -112,6 +116,8 @@ struct Settings {
     sftp_server: PathBuf,
     /// How long sessions go on while the daemon can't check them.
     without_daemon: Duration,
+    /// How long a client may take to log in and start its first session.
+    login: Duration,
 }
 
 fn server_config(key: PrivateKey) -> russh::server::Config {
@@ -166,6 +172,7 @@ async fn accept(
     server: Arc<russh::server::Config>,
     places: Arc<Semaphore>,
 ) -> anyhow::Result<()> {
+    let peers = Arc::new(Peers::default());
     loop {
         let place = places.clone().acquire_owned().await?;
         let (conn, peer) = match listener.accept().await {
@@ -177,12 +184,16 @@ async fn accept(
                 continue;
             }
         };
+        let Some(peer_place) = peers.enter(peer.ip(), PER_PEER) else {
+            tracing::debug!(%peer, "too many SSH connections from one device");
+            continue;
+        };
         let (settings, server) = (settings.clone(), server.clone());
         tokio::spawn(async move {
             if let Err(e) = connection(conn, peer, settings, server).await {
                 tracing::debug!(%peer, error = format!("{e:#}"), "an SSH connection ended");
             }
-            drop(place);
+            drop((place, peer_place));
         });
     }
 }
@@ -193,22 +204,27 @@ async fn connection(
     settings: Arc<Settings>,
     server: Arc<russh::server::Config>,
 ) -> anyhow::Result<()> {
-    let (login, mut logged_in) = watch::channel(None);
+    let (login, _) = watch::channel(None);
+    let (started, mut sessions) = watch::channel(false);
+    let wait = settings.login;
     let handler = Connection {
         peer,
         own: conn.local_addr()?,
         settings,
         login,
+        started,
         channels: JoinSet::new(),
     };
     let mut running = std::pin::pin!(async {
-        let session = russh::server::run_stream(server, conn, handler).await?;
+        // Not spawned: the connection ends with this.
+        let (_, session) = russh::server::start_stream(server, conn, handler).await?;
         session.await
     });
     tokio::select! {
         result = &mut running => return result,
-        result = timeout(LOGIN, logged_in.wait_for(Option::is_some)) => {
-            result.context("the client did not log in in time")?.ok();
+        // Until then it holds a place, with nothing to show for it.
+        result = timeout(wait, sessions.wait_for(|started| *started)) => {
+            result.context("the client did not log in and start a session in time")?.ok();
         }
     }
     running.await
@@ -254,6 +270,8 @@ struct Connection {
     settings: Arc<Settings>,
     /// `None` until the client has asked to log in.
     login: watch::Sender<Option<Login>>,
+    /// Whether the client has started a session.
+    started: watch::Sender<bool>,
     /// Ends with the connection: the sessions, and what watches the login.
     channels: JoinSet<()>,
 }
@@ -303,6 +321,7 @@ impl Handler for Connection {
             return Ok(());
         }
         reply.accept().await;
+        self.started.send_replace(true);
         let task = SessionTask {
             id: channel.id(),
             handle: session.handle(),
@@ -871,6 +890,96 @@ mod tests {
         assert_eq!(quoted("/a b/it's"), r"'/a b/it'\''s'");
     }
 
+    /// An SSH server on this host's loopback, with the test daemon, that clients must log in to within
+    /// `login`.
+    async fn serving(dir: &Path, login: Duration) -> SocketAddr {
+        let socket = dir.join("control.sock");
+        let (allow, allowed) = watch::channel(true);
+        tokio::spawn(async move {
+            daemon(control::listen(&socket).unwrap(), allowed).await;
+            drop(allow);
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let settings = Settings {
+            socket: dir.join("control.sock"),
+            sftp_server: "/none".into(),
+            without_daemon: WITHOUT_DAEMON,
+            login,
+        };
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let server = Arc::new(server_config(key));
+        let places = Arc::new(Semaphore::new(CONNECTIONS));
+        tokio::spawn(accept(listener, Arc::new(settings), server, places));
+        addr
+    }
+
+    /// Whether the server closes the connection within `wait`, after its greeting.
+    async fn closed(stream: &mut TcpStream, wait: Duration) -> bool {
+        let mut buf = [0; 256];
+        loop {
+            match timeout(wait, stream.read(&mut buf)).await {
+                Err(_) => return false,
+                Ok(Ok(0) | Err(_)) => return true,
+                Ok(Ok(_)) => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn one_peer_can_hold_only_a_few_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr = serving(dir.path(), LOGIN).await;
+        let mut held = Vec::new();
+        for _ in 0..PER_PEER {
+            held.push(TcpStream::connect(addr).await.unwrap());
+        }
+        let mut one_more = TcpStream::connect(addr).await.unwrap();
+        assert!(closed(&mut one_more, Duration::from_secs(2)).await);
+        assert!(!closed(&mut held[0], Duration::from_millis(300)).await);
+        // Once one has gone, there is room again.
+        held.pop();
+        sleep(Duration::from_millis(100)).await;
+        let mut again = TcpStream::connect(addr).await.unwrap();
+        assert!(!closed(&mut again, Duration::from_millis(300)).await);
+    }
+
+    struct Trusting;
+
+    impl russh::client::Handler for Trusting {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_starts_nothing_is_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr = serving(dir.path(), Duration::from_millis(500)).await;
+        // One that says nothing at all.
+        let mut silent = TcpStream::connect(addr).await.unwrap();
+        assert!(closed(&mut silent, Duration::from_secs(3)).await);
+        // One that logs in and stops there.
+        let config = Arc::new(russh::client::Config::default());
+        let mut client = russh::client::connect(config, addr, Trusting)
+            .await
+            .unwrap();
+        let auth = client.authenticate_none("alice").await.unwrap();
+        assert!(auth.success());
+        for _ in 0..50 {
+            if client.is_closed() {
+                return;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        panic!("a logged-in client without a session is still connected");
+    }
+
     /// A daemon that ends each watch at once without saying why, as one whose check fails.
     async fn breaking(listener: tokio::net::UnixListener) {
         loop {
@@ -1014,6 +1123,7 @@ mod tests {
             socket,
             sftp_server: "/usr/lib/openssh/sftp-server".into(),
             without_daemon: WITHOUT_DAEMON,
+            login: LOGIN,
         };
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let server = Arc::new(server_config(key));

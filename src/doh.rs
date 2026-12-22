@@ -4,11 +4,10 @@
 //! (`handleDNSQuery`, `dohQuery`) and `exitNodeCanProxyDNS` on the client's side.
 
 use std::{
-    collections::HashMap,
     convert::Infallible,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 
@@ -23,6 +22,8 @@ use tokio::{
     sync::Semaphore,
     time::{Instant, sleep, timeout, timeout_at},
 };
+
+use crate::peers::Peers;
 
 /// Go's `maxQueryLen`.
 const MAX_QUERY: usize = 256 << 10;
@@ -55,44 +56,6 @@ impl Limits {
         read_timeout: Duration::from_secs(10),
         lifetime: Duration::from_secs(120),
     };
-}
-
-/// The connections that each address has open.
-#[derive(Default)]
-struct Peers(Mutex<HashMap<IpAddr, usize>>);
-
-impl Peers {
-    /// A place for one more connection from `peer`, if it has fewer than `most`.
-    fn enter(self: &Arc<Self>, peer: IpAddr, most: usize) -> Option<PeerPlace> {
-        let mut open = self.0.lock().expect("not poisoned");
-        let count = open.entry(peer).or_default();
-        if *count >= most {
-            return None;
-        }
-        *count += 1;
-        Some(PeerPlace {
-            peers: self.clone(),
-            peer,
-        })
-    }
-}
-
-/// Given back when the connection ends.
-struct PeerPlace {
-    peers: Arc<Peers>,
-    peer: IpAddr,
-}
-
-impl Drop for PeerPlace {
-    fn drop(&mut self) {
-        let mut open = self.peers.0.lock().expect("not poisoned");
-        if let Some(count) = open.get_mut(&self.peer) {
-            *count -= 1;
-            if *count == 0 {
-                open.remove(&self.peer);
-            }
-        }
-    }
 }
 
 /// Who may ask: a peer the tailnet's rules let reach the internet.

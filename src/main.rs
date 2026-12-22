@@ -19,6 +19,7 @@ mod firewall;
 mod forward;
 mod host;
 mod pass;
+mod peers;
 mod policy;
 mod ssh;
 mod tun;
