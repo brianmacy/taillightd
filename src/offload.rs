@@ -238,6 +238,12 @@ impl Segment {
         if hdrs < l4 + 20 || hdrs >= packet.len() || packet[l4 + 13] & !PSH != ACK {
             return None;
         }
+        // The joined packet gets new checksums, so a segment that arrived damaged would leave
+        // with right ones: it is passed on as it is, for its receiver to drop.
+        let ip_ok = l4 == 40 || fold(sum(0, &packet[..l4])) == 0xffff;
+        if !ip_ok || fold(sum(pseudo_header(packet, l4), &packet[l4..])) != 0xffff {
+            return None;
+        }
         Some(Self {
             l4,
             hdrs,
@@ -350,11 +356,16 @@ fn ipv4_checksum(packet: &mut [u8]) {
     packet[10..12].copy_from_slice(&checksum.to_be_bytes());
 }
 
-/// RFC 1071's sum, of big-endian 16-bit words, not yet folded.
+/// RFC 1071's sum, of big-endian 16-bit words, not yet folded. It is taken four bytes at a
+/// time: folded, the sum of 32-bit words is the same.
 fn sum(mut acc: u64, data: &[u8]) -> u64 {
-    let (words, rest) = data.as_chunks::<2>();
+    let (words, rest) = data.as_chunks::<4>();
     for word in words {
-        acc += u64::from(u16::from_be_bytes(*word));
+        acc += u64::from(u32::from_be_bytes(*word));
+    }
+    let (pairs, rest) = rest.as_chunks::<2>();
+    for pair in pairs {
+        acc += u64::from(u16::from_be_bytes(*pair));
     }
     if let [last] = rest {
         acc += u64::from(*last) << 8;
@@ -438,6 +449,13 @@ mod tests {
         packet
     }
 
+    /// The TCP checksum of an IPv4 segment written again, after a change to its header.
+    fn checksum_again(packet: &mut [u8]) {
+        packet[36..38].fill(0);
+        let checksum = !fold(sum(pseudo_header(packet, 20), &packet[20..]));
+        packet[36..38].copy_from_slice(&checksum.to_be_bytes());
+    }
+
     fn data(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i * 7 + i / 251) as u8).collect()
     }
@@ -511,6 +529,7 @@ mod tests {
         let gap = segment(false, 500, &data(100), ACK);
         let mut other_window = segment(false, 101, &data(100), ACK);
         other_window[34..36].copy_from_slice(&9u16.to_be_bytes());
+        checksum_again(&mut other_window);
         let mut fin = segment(false, 101, &data(100), ACK | FIN);
         let longer = segment(false, 101, &data(200), ACK);
         let udp = {
@@ -540,6 +559,39 @@ mod tests {
             out.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>(),
             [a, fin, next]
         );
+    }
+
+    #[test]
+    fn damaged_segments_are_passed_on_unjoined() {
+        for v6 in [false, true] {
+            let l4 = if v6 { 40 } else { 20 };
+            let first = segment(v6, 1, &data(100), ACK);
+            let next = segment(v6, 201, &data(100), ACK);
+            let mut payload = segment(v6, 101, &data(100), ACK);
+            payload[l4 + 40] ^= 0x10;
+            let mut tcp_header = segment(v6, 101, &data(100), ACK);
+            tcp_header[l4 + 14] ^= 1; // the window
+            let mut damaged = vec![("payload", payload), ("TCP header", tcp_header)];
+            if !v6 {
+                let mut ip = segment(v6, 101, &data(100), ACK);
+                ip[8] ^= 1; // TTL, which the TCP checksum doesn't cover
+                damaged.push(("IPv4 header", ip));
+            }
+            for (what, bad) in damaged {
+                // As the first segment, and after a good one.
+                for packets in [
+                    vec![bad.clone(), next.clone()],
+                    vec![first.clone(), bad.clone(), next.clone()],
+                ] {
+                    let mut out = Vec::new();
+                    coalesce(packets.clone(), &mut out);
+                    assert_eq!(out.len(), packets.len(), "{what}, v6 {v6}");
+                    for ((hdr, packet), sent) in out.iter().zip(&packets) {
+                        assert_eq!((hdr, packet), (&VnetHdr::default(), sent), "{what}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
