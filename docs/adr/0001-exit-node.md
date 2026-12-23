@@ -299,6 +299,55 @@ Recovery, "both" against Go, call-like flow (50 packets/s):
   them; with none, it only costs time. The bench's settings (`interval_secs: 5`, `down_after: 2`,
   `up_after: 3`) are the defaults.
 
+### Seventh pass (2026-12-23): where the time goes, and the one-core stage
+
+Profiled with `perf` (cpu-clock sampling), `/proc` and a short `strace -c` window in the bench VM (4 vCPUs,
+arm64), against Go's exit node in the same turns. Go with its offloads off (`TS_DEBUG_DISABLE_UDP_GSO/GRO`,
+`TS_TUN_DISABLE_TCP_GRO/UDP_GRO`) is 3.3 Gbit/s up and 1.8 down, taillightd's speed on `.32`: Go's lead was
+offloads. With ours on, and on the fork's `main` (`3bd39aa`), taillightd's CPU per packet is Go's or less, yet
+it uses 1.2-1.5 cores while the VM is 55-60% idle (Go: 27%). One stage runs on one core:
+`DataPlane::step()` in the fork (`ts_dataplane/src/async_tokio.rs`), a single task that takes one batch at a
+time from either direction and encrypts or decrypts it inline. The tokio workers add up to about one core in
+every run. Go spreads the same work over about seven threads.
+
+Release builds as shipped (static musl, mimalloc), on the fork's `main`, medians of four interleaved rounds;
+the Mac's load was 14 when the turn began, so the numbers are indicative:
+
+| | Go `tailscaled` | offload (`2dee145`) | no spans, reused read buffer (`2c530ac`) |
+|---|---|---|---|
+| TCP upload, Gbit/s | 5.98 | 4.73 | 5.40 |
+| TCP download, Gbit/s | 5.95 | 4.05 | 4.12 |
+| ping idle, p50 / p99, ms | 1.4 / 3.3 | 1.7 / 12 | 1.6 / 5.3 |
+| ping during upload, p50 / p99, ms | 2.3 / 6.1 | 3.0 / 11.5 | 2.8 / 7.6 |
+| ping during download, p50 / p99, ms | 2.2 / 4.8 | 3.6 / 10 | 3.3 / 8.4 |
+| CPU per 1280-byte packet, up / down, µs | 3.1 / 3.0 | 3.2 / 3.0 | 2.5 / 2.9 |
+
+- The fork's spans: `step()` and the actors open a tracing span per batch, and the log's formatter writes
+  out its fields whether or not a line is logged. That was 9% of the data plane's time in upload; without them
+  upload is 14% faster with musl (30% with glibc). taillightd now opens spans only at debug.
+- The 64 KiB offload buffer was allocated and zeroed for every batch; reusing it saves 0.1-0.2 µs a packet.
+- Tried and dropped: LTO (no change), batches of 256 instead of 64 (no change), the fork's queues at 1 MiB
+  instead of 4 (better ping, but 30,000-100,000 retransmits: UDP receive drops when its queue is full).
+- Go still wins download (by 45%) and ping under load (by 1 ms). Both need the fork: crypto across cores
+  with the order kept per peer, and shorter queues that push back on the UDP socket instead of dropping.
+
+Download, per packet (read from code; "/b" is per batch of about 40):
+
+| Stage | Task | Copies | Allocations | Kernel calls | Other | Queue |
+|---|---|---|---|---|---|---|
+| TUN read, `tun.rs` `read_batch` | taillightd | 0 | 0 | 1/b | | |
+| `offload::split` | taillightd | 1 | 1 | | checksum | |
+| `PacketSender::batch` (fork `packet_tunnel.rs`) | taillightd | 1 | 1 | | | "from overlay", 4 MiB |
+| `DataPlane::step`, `process_outbound` | data plane, one | ? | ? | | lock 2/b, SipHash, encrypt | "to underlay", 4 MiB |
+| UDP send with GSO | sender task | | | 1/b | | socket |
+
+Upload: `recvmmsg` (1/b) into the "from underlay" queue (4 MiB, dropping when full), `DataPlane::step`
+(decrypt), "to overlay" (4 MiB), `PacketReceiver::recv` (a copy and an allocation per packet), joining
+(a copy per packet), `writev` (1/b). In all, at least two copies and two allocations per packet each way, three
+task hand-offs, 8 MiB of queues in series per direction, and one task that both directions pass through.
+Go copies none and keeps short queues. Removing the two copies at the fork's API needs both repositories:
+packets passed by ownership, with room for headers in front.
+
 ## Gaps in the fork, and the plan
 
 | # | Gap | Needed for | Plan |
@@ -308,7 +357,7 @@ Recovery, "both" against Go, call-like flow (50 packets/s):
 | 2b | Changing the offered routes while running | withdrawing the exit routes when the uplink fails | **built**: branch `runtime-routes` (5af80ca, on `advertise-routes`), `Device::set_advertised_routes`; the routes are shared with the control actor, so a withdrawal outlives reconnects; test in `ts_runtime` |
 | 3 | Peer API with DoH at `/dns-query`, `Hostinfo.Services` (`peerapi4`, `peerapi6`, `peerapi-dns-proxy`), the filter letting peer-API traffic through, and a filter query for Go's access check (`CheckTCP(peer, 0.0.0.0, 53)`) | **Go clients' DNS.** From reading Go: a client whose exit node reports capability ≥ 26 sends all DNS to that node's DoH URL (`exitNodeCanProxyDNS`). Without a peer API that URL is broken. Taillight sends plain DNS through the exit node, which works now | **built**: fork branch `peerapi-dns-19` (on `.19`, `runtime-routes-19` and ts-app's `peerapi-taildrop`, whose `Device::set_peerapi_port` sets the port): the `peerapi-dns-proxy` service, the exemption (new TCP connections to the node's own addresses at that port only) and `Device::allows_tcp`; tests in `ts_control`, `ts_dataplane` and an end-to-end `ts_runtime` test (a peer whose rules open only port 53 reaches the peer API and nothing else). The DoH server is in taillightd (`src/doh.rs`). Measured with Go's client (second pass) |
 | 4 | Recovery after the exit node restarts | the restart pause | **built**: fork branch `unknown-session-handshake` (11a85de, off `.19`), not in Go: when a known peer keeps sending for a session the node lost, the node starts a handshake with it after 250 ms, at most once per peer every 5 s. taillightd also keeps a fixed `udp_port`. Gap with both: 2.1–2.9 s in 12 of 13 runs, 7.3 s in one (third and fourth pass). For clients on the same LAN, the fork's `disco-introductions` (for `.21`) learns their addresses from disco pings (fifth pass). Left: the 2 s start, for which the TUN and table could come up before control answers |
-| 5 | Throughput (a third of Go's) | busy exit nodes | **built in part**: segmentation offload on the TUN device in taillightd (sixth pass, #17), and batched UDP with GSO/GRO on the fork's `main` (`feeb319`, not yet released); together 62-70% of Go's. Left: crypto across cores |
+| 5 | Throughput (a third of Go's) | busy exit nodes | **built in part**: segmentation offload on the TUN device in taillightd (sixth pass, #17), and batched UDP with GSO/GRO on the fork's `main` (`feeb319`, not yet released); with spans off, 90% of Go's upload and 69% of its download (seventh pass). Left, in the fork: the data plane is one task, so crypto runs on one core; 4 MiB queues add a millisecond of ping under load |
 | 6 | The node's runtime does not end on its own after `Device::shutdown` | clean restarts | worked around with `shutdown_timeout`; upstream PR 470 ("don't panic on runtime shutdown") is related; look at it in the fork |
 | 7 | The host's LANs were read once at start | guest Wi-Fi on hosts whose addresses change | **built**: read again every `uplink.interval_secs`, and the table is replaced when they changed |
 | 9 | The peer API's DNS answered every name; Go refuses names in the netmap's `DNS.ExitNodeFilteredSet` | Go parity | **built**: fork branch `exit-dns-filter` (aa1508e, on `peerapi-dns`): `StateUpdate::exit_node_filtered_set` and `Device::exit_node_dns_allows` (Go's matching: exact names, dot-prefixed suffixes, everything refused before the first netmap); taillightd answers a filtered name with `REFUSED` and the question, as Go. Tests in `ts_control`, `ts_runtime` (end to end through a node) and `src/doh.rs`. Not done: Go also lets the node's own untagged user in without the rule check; an exit node is normally tagged |

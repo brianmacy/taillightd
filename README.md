@@ -44,8 +44,9 @@ tailnet. What it does:
   this node itself isn't signed yet, so that no client can use it: sign it with `tailscale lock sign` on a signing
   device.
 
-Slower than Go's `tailscaled`: in the bench, 4.1 Gbit/s upload and 1.8 download, against Go's 6.0 and 5.9. The
-fork's batched UDP, not yet released, brings download to 3.8 (ADR 0001, sixth pass).
+Slower than Go's `tailscaled`: in the bench, 4.1 Gbit/s upload and 1.8 download, against Go's 6.0 and 5.9. With
+the fork's batched UDP, not yet released, 5.4 and 4.1 (ADR 0001, seventh pass), and about a millisecond more ping
+under load than Go.
 
 ## Install
 
