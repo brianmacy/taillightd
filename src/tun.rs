@@ -110,24 +110,23 @@ impl Tun {
     }
 
     /// Read as many packets as are waiting, up to about `max`, into `batch`, cut to fit the
-    /// tunnel. Waits for at least one.
+    /// tunnel. Waits for at least one. With offload, the kernel's packets land in `big` first.
     pub async fn read_batch(
         &self,
         batch: &mut Vec<Vec<u8>>,
         max: usize,
         mtu: usize,
         counters: &OffloadCounters,
+        big: &mut Vec<u8>,
     ) -> io::Result<()> {
-        let mut big = if self.offload {
-            vec![0u8; VNET_HDR_LEN + MAX_PACKET]
-        } else {
-            Vec::new()
-        };
+        if self.offload {
+            big.resize(VNET_HDR_LEN + MAX_PACKET, 0);
+        }
         loop {
             let mut guard = self.fd.readable().await?;
             while batch.len() < max {
                 if self.offload {
-                    match guard.get_inner().read(&mut big) {
+                    match guard.get_inner().read(big) {
                         Ok(n) => cut(&big[..n], batch, counters),
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             guard.clear_ready();
@@ -291,9 +290,9 @@ mod tests {
 
     /// Moves packets from one TUN device to the other, as the tunnel would, until dropped.
     async fn wire(from: Arc<Tun>, to: Arc<Tun>, counters: Arc<OffloadCounters>) {
-        let (mut batch, mut writes) = (Vec::new(), Vec::new());
+        let (mut batch, mut writes, mut big) = (Vec::new(), Vec::new(), Vec::new());
         loop {
-            from.read_batch(&mut batch, 64, 1280, &counters)
+            from.read_batch(&mut batch, 64, 1280, &counters, &mut big)
                 .await
                 .unwrap();
             to.prepare(std::mem::take(&mut batch), &mut writes, &counters);

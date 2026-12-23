@@ -29,8 +29,10 @@ pub async fn tun_to_tailnet(
     counters: Arc<Counters>,
 ) -> anyhow::Result<()> {
     let mut batch = Vec::with_capacity(BATCH);
+    // What an offloaded read lands in, kept between batches.
+    let mut big = Vec::new();
     loop {
-        tun.read_batch(&mut batch, BATCH, mtu, &counters.offload)
+        tun.read_batch(&mut batch, BATCH, mtu, &counters.offload, &mut big)
             .await?;
         counters.to_tailnet.fetch_add(batch.len() as u64, Relaxed);
         sender.send(batch.drain(..)).await?;
