@@ -26,6 +26,7 @@ mod firewall;
 mod forward;
 mod host;
 mod notify;
+mod offload;
 mod pass;
 mod peers;
 mod policy;
@@ -472,6 +473,7 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
     let counters = daemon.counters.clone();
     daemon.problem(None);
     let mtu = usize::from(config.tun.mtu);
+    let offload = tun.offload();
     // Both directions on this task: on a small machine, handing packets between threads
     // costs more than it gains (measured in the bench, ADR 0001).
     let up = forward::tun_to_tailnet(tun.clone(), tunnel.sender, mtu, counters.clone());
@@ -485,11 +487,14 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
                 to_tailnet = counters.to_tailnet.load(Relaxed),
                 from_tailnet = counters.from_tailnet.load(Relaxed),
                 refused = counters.write_errors.load(Relaxed),
+                cut = counters.offload.cut.load(Relaxed),
+                joined = counters.offload.joined.load(Relaxed),
+                dropped = counters.offload.dropped.load(Relaxed),
                 "packets"
             );
         }
     };
-    tracing::info!(tun = %config.tun.name, "forwarding");
+    tracing::info!(tun = %config.tun.name, offload, "forwarding");
     tokio::select! {
         result = up => result.context("tun to tailnet"),
         result = down => result.context("tailnet to tun"),
@@ -506,7 +511,7 @@ async fn set_up_forwarding(
     v4: std::net::Ipv4Addr,
     v6: std::net::Ipv6Addr,
 ) -> anyhow::Result<(Arc<tun::Tun>, Option<(firewall::Rules, String)>)> {
-    let tun = Arc::new(tun::Tun::open(&config.tun.name)?);
+    let tun = Arc::new(tun::Tun::open(&config.tun.name, config.tun.offload)?);
     host::configure(&config.tun.name, config.tun.mtu, v4, v6).await?;
     Ok((tun, set_up_firewall(config, v4, v6).await?))
 }

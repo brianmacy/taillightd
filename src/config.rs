@@ -239,6 +239,9 @@ pub struct Tun {
     pub name: String,
     #[serde(default = "Tun::default_mtu")]
     pub mtu: u16,
+    /// Segmentation offload: the kernel hands over and takes TCP in packets of up to 64 KiB.
+    #[serde(default = "yes")]
+    pub offload: bool,
 }
 
 impl Tun {
@@ -256,6 +259,7 @@ impl Default for Tun {
         Self {
             name: Self::default_name(),
             mtu: Self::default_mtu(),
+            offload: true,
         }
     }
 }

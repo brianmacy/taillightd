@@ -1,0 +1,654 @@
+//! Segmentation offload on the TUN device, written from the virtio-net header's specification.
+//!
+//! With offload, the kernel hands the TUN device TCP packets of up to 64 KiB, which are cut here
+//! into segments that fit the tunnel ([`split`]), and takes such packets back: consecutive
+//! segments of a flow in one batch from the tailnet are joined ([`coalesce`]) and written at once.
+//! Nothing waits for more packets to join: what one batch holds is all that is joined.
+
+/// `struct virtio_net_hdr`, which the kernel puts before each packet: its size.
+pub const VNET_HDR_LEN: usize = 10;
+/// The largest IP packet, and so the largest one that the kernel reads or that is joined here.
+pub const MAX_PACKET: usize = 65535;
+
+const NEEDS_CSUM: u8 = 1;
+const GSO_NONE: u8 = 0;
+const GSO_TCPV4: u8 = 1;
+const GSO_TCPV6: u8 = 4;
+const GSO_ECN: u8 = 0x80;
+
+const TCP: u8 = 6;
+const FIN: u8 = 0x01;
+const PSH: u8 = 0x08;
+const ACK: u8 = 0x10;
+const CWR: u8 = 0x80;
+
+/// `struct virtio_net_hdr`, in the machine's byte order, which TUN uses unless told otherwise.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct VnetHdr {
+    pub flags: u8,
+    pub gso_type: u8,
+    pub hdr_len: u16,
+    pub gso_size: u16,
+    pub csum_start: u16,
+    pub csum_offset: u16,
+}
+
+impl VnetHdr {
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        let b: &[u8; VNET_HDR_LEN] = b.get(..VNET_HDR_LEN)?.try_into().ok()?;
+        let u16_at = |i: usize| u16::from_ne_bytes([b[i], b[i + 1]]);
+        Some(Self {
+            flags: b[0],
+            gso_type: b[1],
+            hdr_len: u16_at(2),
+            gso_size: u16_at(4),
+            csum_start: u16_at(6),
+            csum_offset: u16_at(8),
+        })
+    }
+
+    pub fn to_bytes(self) -> [u8; VNET_HDR_LEN] {
+        let mut b = [0; VNET_HDR_LEN];
+        b[0] = self.flags;
+        b[1] = self.gso_type;
+        b[2..4].copy_from_slice(&self.hdr_len.to_ne_bytes());
+        b[4..6].copy_from_slice(&self.gso_size.to_ne_bytes());
+        b[6..8].copy_from_slice(&self.csum_start.to_ne_bytes());
+        b[8..10].copy_from_slice(&self.csum_offset.to_ne_bytes());
+        b
+    }
+}
+
+/// A packet from the kernel that can't be what its header says. It is dropped, and counted.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Malformed(pub &'static str);
+
+/// Turns what the kernel read out into packets for the tailnet: the segments of a TCP packet
+/// that it left to be cut, and checksums that it left to be done.
+pub fn split(hdr: VnetHdr, packet: &[u8], out: &mut Vec<Vec<u8>>) -> Result<(), Malformed> {
+    match hdr.gso_type & !GSO_ECN {
+        GSO_NONE => {
+            let mut packet = packet.to_vec();
+            if hdr.flags & NEEDS_CSUM != 0 {
+                let (start, offset) = (usize::from(hdr.csum_start), usize::from(hdr.csum_offset));
+                finish_checksum(&mut packet, start, offset)?;
+            }
+            out.push(packet);
+            Ok(())
+        }
+        GSO_TCPV4 | GSO_TCPV6 => split_tcp(hdr, packet, out),
+        _ => Err(Malformed("a kind of segmentation that was not offered")),
+    }
+}
+
+/// Finishes a checksum that the kernel started: the field holds the pseudo-header's sum.
+fn finish_checksum(packet: &mut [u8], start: usize, offset: usize) -> Result<(), Malformed> {
+    let at = start + offset;
+    if at + 2 > packet.len() {
+        return Err(Malformed("its checksum is outside it"));
+    }
+    let mut sum = !fold(sum(0, &packet[start..]));
+    // In UDP, 0 means "no checksum"; its one's complement twin says the same sum.
+    if sum == 0 && offset == 6 {
+        sum = 0xffff;
+    }
+    packet[at..at + 2].copy_from_slice(&sum.to_be_bytes());
+    Ok(())
+}
+
+fn split_tcp(hdr: VnetHdr, packet: &[u8], out: &mut Vec<Vec<u8>>) -> Result<(), Malformed> {
+    let l4 = usize::from(hdr.csum_start);
+    if l4 < 20 || packet.len() < l4 + 20 {
+        return Err(Malformed("too short for TCP"));
+    }
+    let v4 = hdr.gso_type & !GSO_ECN == GSO_TCPV4;
+    match (v4, packet[0] >> 4) {
+        (true, 4) if l4 == usize::from(packet[0] & 0x0f) * 4 && packet[9] == TCP => {}
+        (false, 6) if l4 >= 40 => {}
+        _ => return Err(Malformed("not the TCP packet that its header says")),
+    }
+    let hdrs = l4 + usize::from(packet[l4 + 12] >> 4) * 4;
+    let mss = usize::from(hdr.gso_size);
+    if hdrs < l4 + 20 || hdrs > packet.len() || mss == 0 {
+        return Err(Malformed("a bad TCP header or segment size"));
+    }
+    let seq = u32::from_be_bytes(packet[l4 + 4..l4 + 8].try_into().unwrap());
+    let flags = packet[l4 + 13];
+    let id = u16::from_be_bytes([packet[4], packet[5]]);
+    let payload = &packet[hdrs..];
+    let count = payload.len().div_ceil(mss).max(1);
+    for i in 0..count {
+        let chunk = payload
+            .get(i * mss..payload.len().min((i + 1) * mss))
+            .unwrap_or(&[]);
+        let mut segment = Vec::with_capacity(hdrs + chunk.len());
+        segment.extend_from_slice(&packet[..hdrs]);
+        segment.extend_from_slice(chunk);
+        let len = segment.len();
+        if v4 {
+            segment[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+            segment[4..6].copy_from_slice(&id.wrapping_add(i as u16).to_be_bytes());
+            ipv4_checksum(&mut segment);
+        } else {
+            segment[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
+        }
+        let seq = seq.wrapping_add((i * mss) as u32);
+        segment[l4 + 4..l4 + 8].copy_from_slice(&seq.to_be_bytes());
+        let mut flags = flags;
+        if i + 1 < count {
+            flags &= !(FIN | PSH);
+        }
+        if i > 0 {
+            flags &= !CWR;
+        }
+        segment[l4 + 13] = flags;
+        segment[l4 + 16..l4 + 18].fill(0);
+        let tcp = !fold(sum(pseudo_header(&segment, l4), &segment[l4..]));
+        segment[l4 + 16..l4 + 18].copy_from_slice(&tcp.to_be_bytes());
+        out.push(segment);
+    }
+    Ok(())
+}
+
+/// Packets for the kernel, each with the header that says what it is: consecutive segments of a
+/// TCP flow in `packets` are joined into one, as the kernel's own receive offload would; others go
+/// as they are. Packets of one flow keep their order.
+pub fn coalesce(packets: Vec<Vec<u8>>, out: &mut Vec<(VnetHdr, Vec<u8>)>) {
+    let start = out.len();
+    let mut open: Vec<Group> = Vec::new();
+    for packet in packets {
+        let Some(segment) = Segment::of(&packet) else {
+            // A packet of a flow that is being joined could overtake it; the flow's next segment
+            // starts a new packet instead.
+            if let Some(flow) = Segment::flow_of(&packet)
+                && let Some(index) = open
+                    .iter()
+                    .position(|group| same_flow(&out[group.at].1, group.l4, &packet, flow))
+            {
+                finish(out, open.swap_remove(index));
+            }
+            out.push((VnetHdr::default(), packet));
+            continue;
+        };
+        let joined = open
+            .iter()
+            .position(|group| same_flow(&out[group.at].1, group.l4, &packet, segment.l4));
+        if let Some(index) = joined {
+            let group = &mut open[index];
+            let (_, first) = &mut out[group.at];
+            if group.takes(first, &packet, &segment) {
+                if group.count == 1 {
+                    first.reserve(MAX_PACKET - first.len());
+                }
+                first.extend_from_slice(&packet[segment.hdrs..]);
+                group.count += 1;
+                group.next_seq = segment.seq.wrapping_add(segment.len as u32);
+                if packet[segment.l4 + 13] & PSH != 0 {
+                    first[group.l4 + 13] |= PSH;
+                }
+                if packet[segment.l4 + 13] & PSH != 0 || segment.len < group.segment_len {
+                    finish(out, open.swap_remove(index));
+                }
+                continue;
+            }
+            finish(out, open.swap_remove(index));
+        }
+        let group = Group {
+            at: out.len(),
+            l4: segment.l4,
+            hdrs: segment.hdrs,
+            segment_len: segment.len,
+            next_seq: segment.seq.wrapping_add(segment.len as u32),
+            count: 1,
+        };
+        let pushed = packet[segment.l4 + 13] & PSH != 0;
+        out.push((VnetHdr::default(), packet));
+        if !pushed {
+            open.push(group);
+        }
+    }
+    for group in open {
+        finish(out, group);
+    }
+    debug_assert!(out[start..].iter().all(|(_, p)| p.len() <= MAX_PACKET));
+}
+
+/// A data segment of TCP that may be joined to others: no IP options or fragments, only ACK and
+/// perhaps PSH set, and some payload.
+struct Segment {
+    l4: usize,
+    hdrs: usize,
+    seq: u32,
+    len: usize,
+}
+
+impl Segment {
+    fn of(packet: &[u8]) -> Option<Self> {
+        let l4 = Self::flow_of(packet)?;
+        if packet.first()? >> 4 == 4 {
+            let total = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+            // Fragments (MF set, or an offset) are left alone.
+            if total != packet.len() || u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0 {
+                return None;
+            }
+        } else if usize::from(u16::from_be_bytes([packet[4], packet[5]])) + 40 != packet.len() {
+            return None;
+        }
+        let hdrs = l4 + usize::from(packet[l4 + 12] >> 4) * 4;
+        if hdrs < l4 + 20 || hdrs >= packet.len() || packet[l4 + 13] & !PSH != ACK {
+            return None;
+        }
+        Some(Self {
+            l4,
+            hdrs,
+            seq: u32::from_be_bytes(packet[l4 + 4..l4 + 8].try_into().unwrap()),
+            len: packet.len() - hdrs,
+        })
+    }
+
+    /// Where TCP starts, if this is TCP right after an IP header without options.
+    fn flow_of(packet: &[u8]) -> Option<usize> {
+        let l4 = match packet.first()? >> 4 {
+            4 if packet[0] & 0x0f == 5 && packet.get(9) == Some(&TCP) => 20,
+            6 if packet.get(6) == Some(&TCP) => 40,
+            _ => return None,
+        };
+        (packet.len() >= l4 + 20).then_some(l4)
+    }
+}
+
+/// Segments being joined into the packet at `out[at]`, whose headers are still the first one's.
+struct Group {
+    at: usize,
+    l4: usize,
+    hdrs: usize,
+    segment_len: usize,
+    next_seq: u32,
+    count: usize,
+}
+
+impl Group {
+    /// Whether `packet`, of the same flow, can join: the next in sequence, no longer than the
+    /// others, with the same IP and TCP header apart from its sequence, length and checksums.
+    fn takes(&self, first: &[u8], packet: &[u8], segment: &Segment) -> bool {
+        if segment.hdrs != self.hdrs
+            || segment.seq != self.next_seq
+            || segment.len > self.segment_len
+            || first.len() + segment.len > MAX_PACKET
+        {
+            return false;
+        }
+        let ip_same = if self.l4 == 20 {
+            // Version, TOS; flags; TTL and protocol.
+            first[..2] == packet[..2]
+                && first[6..7] == packet[6..7]
+                && first[8..10] == packet[8..10]
+        } else {
+            // Version, traffic class and flow label; next header and hop limit.
+            first[..4] == packet[..4] && first[6..8] == packet[6..8]
+        };
+        let l4 = self.l4;
+        // Acknowledgement, header length, flags but PSH, window; then the options.
+        ip_same
+            && first[l4 + 8..l4 + 13] == packet[l4 + 8..l4 + 13]
+            && first[l4 + 13] & !PSH == packet[l4 + 13] & !PSH
+            && first[l4 + 14..l4 + 16] == packet[l4 + 14..l4 + 16]
+            && first[l4 + 20..self.hdrs] == packet[l4 + 20..self.hdrs]
+    }
+}
+
+/// Whether `packet`'s addresses and ports are those of the packet `first`.
+fn same_flow(first: &[u8], l4: usize, packet: &[u8], packet_l4: usize) -> bool {
+    let addresses = if l4 == 20 { 12..20 } else { 8..40 };
+    l4 == packet_l4
+        && first[0] >> 4 == packet[0] >> 4
+        && first[addresses.clone()] == packet[addresses]
+        && first[l4..l4 + 4] == packet[l4..l4 + 4]
+}
+
+/// Gives a joined packet its lengths, and the header that tells the kernel how to cut it again.
+fn finish(out: &mut [(VnetHdr, Vec<u8>)], group: Group) {
+    if group.count == 1 {
+        return;
+    }
+    let (hdr, packet) = &mut out[group.at];
+    let l4 = group.l4;
+    let len = packet.len();
+    if l4 == 20 {
+        packet[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        ipv4_checksum(packet);
+    } else {
+        packet[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
+    }
+    // The kernel finishes the checksum from the pseudo-header's sum, as it does for its own.
+    let partial = fold(pseudo_header(packet, l4));
+    packet[l4 + 16..l4 + 18].copy_from_slice(&partial.to_be_bytes());
+    *hdr = VnetHdr {
+        flags: NEEDS_CSUM,
+        gso_type: if l4 == 20 { GSO_TCPV4 } else { GSO_TCPV6 },
+        hdr_len: group.hdrs as u16,
+        gso_size: group.segment_len as u16,
+        csum_start: l4 as u16,
+        csum_offset: 16,
+    };
+}
+
+/// The sum of TCP's pseudo-header for the TCP segment at `l4` to the end of `packet`.
+fn pseudo_header(packet: &[u8], l4: usize) -> u64 {
+    let addresses = if packet[0] >> 4 == 4 {
+        &packet[12..20]
+    } else {
+        &packet[8..40]
+    };
+    sum(u64::from(TCP) + (packet.len() - l4) as u64, addresses)
+}
+
+fn ipv4_checksum(packet: &mut [u8]) {
+    let len = usize::from(packet[0] & 0x0f) * 4;
+    packet[10..12].fill(0);
+    let checksum = !fold(sum(0, &packet[..len]));
+    packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+}
+
+/// RFC 1071's sum, of big-endian 16-bit words, not yet folded.
+fn sum(mut acc: u64, data: &[u8]) -> u64 {
+    let (words, rest) = data.as_chunks::<2>();
+    for word in words {
+        acc += u64::from(u16::from_be_bytes(*word));
+    }
+    if let [last] = rest {
+        acc += u64::from(*last) << 8;
+    }
+    acc
+}
+
+fn fold(mut acc: u64) -> u16 {
+    while acc > 0xffff {
+        acc = (acc & 0xffff) + (acc >> 16);
+    }
+    acc as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checks a TCP checksum the long way, word by word, apart from the code above.
+    fn tcp_checksum_ok(packet: &[u8]) -> bool {
+        let (l4, src_dst) = if packet[0] >> 4 == 4 {
+            (usize::from(packet[0] & 0x0f) * 4, &packet[12..20])
+        } else {
+            (40, &packet[8..40])
+        };
+        let mut bytes = src_dst.to_vec();
+        bytes.extend_from_slice(&[0, TCP]);
+        let len = (packet.len() - l4) as u32;
+        bytes.extend_from_slice(&len.to_be_bytes());
+        bytes.extend_from_slice(&packet[l4..]);
+        if bytes.len() % 2 == 1 {
+            bytes.push(0);
+        }
+        let mut total: u32 = 0;
+        for pair in bytes.chunks(2) {
+            total += u32::from(pair[0]) << 8 | u32::from(pair[1]);
+            total = (total & 0xffff) + (total >> 16);
+        }
+        total == 0xffff
+    }
+
+    fn ipv4_checksum_ok(packet: &[u8]) -> bool {
+        let mut total: u32 = 0;
+        for pair in packet[..20].chunks(2) {
+            total += u32::from(pair[0]) << 8 | u32::from(pair[1]);
+            total = (total & 0xffff) + (total >> 16);
+        }
+        total == 0xffff
+    }
+
+    /// A TCP segment with timestamps, as Linux sends them, and right checksums.
+    fn segment(v6: bool, seq: u32, payload: &[u8], flags: u8) -> Vec<u8> {
+        let mut tcp = vec![0u8; 32];
+        tcp[..4].copy_from_slice(&[0xc3, 0x50, 0x14, 0x51]);
+        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+        tcp[8..12].copy_from_slice(&7777u32.to_be_bytes());
+        tcp[12] = 8 << 4;
+        tcp[13] = flags;
+        tcp[14..16].copy_from_slice(&502u16.to_be_bytes());
+        tcp[20..32].copy_from_slice(&[1, 1, 8, 10, 0, 0, 0, 9, 0, 0, 0, 3]);
+        tcp.extend_from_slice(payload);
+        let mut packet = if v6 {
+            let mut ip = vec![0x60, 0, 0, 0, 0, 0, TCP, 64];
+            ip[4..6].copy_from_slice(&(tcp.len() as u16).to_be_bytes());
+            ip.extend_from_slice(&[0xfd; 16]);
+            ip.extend_from_slice(&[0x20; 16]);
+            ip
+        } else {
+            let mut ip = vec![0x45, 0, 0, 0, 0x12, 0x34, 0x40, 0, 64, TCP, 0, 0];
+            ip[2..4].copy_from_slice(&((20 + tcp.len()) as u16).to_be_bytes());
+            ip.extend_from_slice(&[100, 64, 0, 2, 203, 0, 113, 80]);
+            ip
+        };
+        let l4 = packet.len();
+        packet.extend_from_slice(&tcp);
+        if !v6 {
+            ipv4_checksum(&mut packet);
+        }
+        let checksum = !fold(sum(pseudo_header(&packet, l4), &packet[l4..]));
+        packet[l4 + 16..l4 + 18].copy_from_slice(&checksum.to_be_bytes());
+        packet
+    }
+
+    fn data(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 7 + i / 251) as u8).collect()
+    }
+
+    /// What the kernel's checksum offload does with a packet marked NEEDS_CSUM.
+    fn kernel_finishes(hdr: VnetHdr, packet: &mut [u8]) {
+        assert_eq!(hdr.flags, NEEDS_CSUM);
+        finish_checksum(packet, hdr.csum_start.into(), hdr.csum_offset.into()).unwrap();
+    }
+
+    #[test]
+    fn headers_read_back_as_written() {
+        let hdr = VnetHdr {
+            flags: 1,
+            gso_type: 4,
+            hdr_len: 72,
+            gso_size: 1208,
+            csum_start: 40,
+            csum_offset: 16,
+        };
+        assert_eq!(VnetHdr::parse(&hdr.to_bytes()), Some(hdr));
+        assert_eq!(VnetHdr::parse(&[0; 9]), None);
+    }
+
+    #[test]
+    fn segments_are_joined_and_cut_back_the_same() {
+        for v6 in [false, true] {
+            let payload = data(1208 * 5 + 300);
+            let mut originals: Vec<Vec<u8>> = payload
+                .chunks(1208)
+                .enumerate()
+                .map(|(i, chunk)| segment(v6, 1000 + (i * 1208) as u32, chunk, ACK))
+                .collect();
+            *originals.last_mut().unwrap() =
+                segment(v6, 1000 + 5 * 1208, &payload[5 * 1208..], ACK | PSH);
+            let mut out = Vec::new();
+            coalesce(originals.clone(), &mut out);
+            assert_eq!(out.len(), 1, "v6 {v6}: all six joined");
+            let (hdr, joined) = out.pop().unwrap();
+            assert_eq!(hdr.gso_size, 1208);
+            assert_eq!(hdr.gso_type, if v6 { GSO_TCPV6 } else { GSO_TCPV4 });
+            assert_eq!(joined.len(), originals[0].len() - 1208 + payload.len());
+            if !v6 {
+                assert!(ipv4_checksum_ok(&joined));
+            }
+            // Finished as a network card would, the joined packet's checksum is right.
+            let mut finished = joined.clone();
+            kernel_finishes(hdr, &mut finished);
+            assert!(tcp_checksum_ok(&finished));
+            // And cut again as the kernel hands it over, it is the segments it was made of (but
+            // for the IP ID, which the kernel counts up from the first one's).
+            let mut cut = Vec::new();
+            split(hdr, &joined, &mut cut).unwrap();
+            assert_eq!(cut.len(), originals.len());
+            for (i, (cut, original)) in cut.iter().zip(&originals).enumerate() {
+                assert!(tcp_checksum_ok(cut), "segment {i}");
+                if v6 {
+                    assert_eq!(cut, original, "segment {i}");
+                } else {
+                    assert!(ipv4_checksum_ok(cut));
+                    assert_eq!(u16::from_be_bytes([cut[4], cut[5]]), 0x1234 + i as u16);
+                    assert_eq!(cut[20..], original[20..], "segment {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_what_may_be_joined_is() {
+        let a = segment(false, 1, &data(100), ACK);
+        let gap = segment(false, 500, &data(100), ACK);
+        let mut other_window = segment(false, 101, &data(100), ACK);
+        other_window[34..36].copy_from_slice(&9u16.to_be_bytes());
+        let mut fin = segment(false, 101, &data(100), ACK | FIN);
+        let longer = segment(false, 101, &data(200), ACK);
+        let udp = {
+            let mut p = a.clone();
+            p[9] = 17;
+            p
+        };
+        for (what, second) in [
+            ("a gap in the sequence", gap),
+            ("another window", other_window),
+            ("FIN", fin.clone()),
+            ("a longer segment", longer),
+            ("UDP", udp),
+        ] {
+            let mut out = Vec::new();
+            coalesce(vec![a.clone(), second.clone()], &mut out);
+            assert_eq!(out.len(), 2, "{what}");
+            assert_eq!(out[0], (VnetHdr::default(), a.clone()), "{what}");
+            assert_eq!(out[1], (VnetHdr::default(), second), "{what}");
+        }
+        // A FIN after a segment of its flow doesn't let the next one overtake it.
+        fin[13 + 20] = ACK | FIN;
+        let next = segment(false, 201, &data(100), ACK);
+        let mut out = Vec::new();
+        coalesce(vec![a.clone(), fin.clone(), next.clone()], &mut out);
+        assert_eq!(
+            out.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>(),
+            [a, fin, next]
+        );
+    }
+
+    #[test]
+    fn flows_are_joined_apart_and_keep_their_order() {
+        let other = |seq| {
+            let mut p = segment(false, seq, &data(100), ACK);
+            p[20 + 1] ^= 1; // another source port
+            p[36..38].fill(0);
+            let checksum = !fold(sum(pseudo_header(&p, 20), &p[20..]));
+            p[36..38].copy_from_slice(&checksum.to_be_bytes());
+            p
+        };
+        let packets = vec![
+            segment(false, 1, &data(100), ACK),
+            other(1),
+            segment(false, 101, &data(100), ACK),
+            other(101),
+            segment(false, 201, &data(50), ACK),
+            segment(false, 251, &data(100), ACK),
+        ];
+        let mut out = Vec::new();
+        coalesce(packets, &mut out);
+        let sizes: Vec<_> = out
+            .iter()
+            .map(|(h, p)| (h.gso_size, p.len() - 52))
+            .collect();
+        // A shorter segment ends its packet; the next one starts another.
+        assert_eq!(sizes, [(100, 250), (100, 200), (0, 100)]);
+    }
+
+    #[test]
+    fn joined_packets_stay_within_the_largest_ip_packet() {
+        let packets: Vec<_> = (0..80)
+            .map(|i| segment(false, 1 + i * 1208, &data(1208), ACK))
+            .collect();
+        let mut out = Vec::new();
+        coalesce(packets, &mut out);
+        assert!(out.len() >= 2);
+        assert!(out.iter().all(|(_, p)| p.len() <= MAX_PACKET));
+        let total: usize = out.iter().map(|(_, p)| p.len() - 52).sum();
+        assert_eq!(total, 80 * 1208);
+    }
+
+    #[test]
+    fn checksums_left_to_us_are_finished() {
+        let mut packet = segment(true, 5, &data(333), ACK);
+        let right = packet.clone();
+        let partial = fold(pseudo_header(&packet, 40));
+        packet[56..58].copy_from_slice(&partial.to_be_bytes());
+        let hdr = VnetHdr {
+            flags: NEEDS_CSUM,
+            csum_start: 40,
+            csum_offset: 16,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        split(hdr, &packet, &mut out).unwrap();
+        assert_eq!(out, [right]);
+    }
+
+    #[test]
+    fn what_cannot_be_cut_is_refused() {
+        let packet = segment(false, 1, &data(3000), ACK);
+        let tcp4 = VnetHdr {
+            flags: NEEDS_CSUM,
+            gso_type: GSO_TCPV4,
+            gso_size: 1000,
+            csum_start: 20,
+            csum_offset: 16,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        for hdr in [
+            VnetHdr {
+                gso_type: 5,
+                ..tcp4
+            },
+            VnetHdr {
+                gso_type: GSO_TCPV6,
+                ..tcp4
+            },
+            VnetHdr {
+                gso_size: 0,
+                ..tcp4
+            },
+            VnetHdr {
+                csum_start: 24,
+                ..tcp4
+            },
+        ] {
+            assert!(split(hdr, &packet, &mut out).is_err(), "{hdr:?}");
+        }
+        assert!(split(tcp4, &packet[..30], &mut out).is_err());
+        let none = VnetHdr {
+            gso_type: GSO_NONE,
+            csum_offset: 4000,
+            ..tcp4
+        };
+        assert!(split(none, &packet, &mut out).is_err());
+        assert!(out.is_empty());
+        split(
+            VnetHdr {
+                gso_type: GSO_TCPV4 | GSO_ECN,
+                ..tcp4
+            },
+            &packet,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 3);
+    }
+}

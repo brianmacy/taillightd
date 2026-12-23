@@ -7,7 +7,7 @@ use std::sync::{
 
 use tailscale::{PacketReceiver, PacketSender};
 
-use crate::tun::Tun;
+use crate::tun::{OffloadCounters, Tun};
 
 /// Packets read from the TUN device at once, as Go's TUN reader batches them.
 const BATCH: usize = 64;
@@ -17,6 +17,7 @@ pub struct Counters {
     pub to_tailnet: AtomicU64,
     pub from_tailnet: AtomicU64,
     pub write_errors: AtomicU64,
+    pub offload: OffloadCounters,
 }
 
 /// From the internet (through the kernel's NAT) into the tailnet. Ends with an error only when
@@ -29,7 +30,8 @@ pub async fn tun_to_tailnet(
 ) -> anyhow::Result<()> {
     let mut batch = Vec::with_capacity(BATCH);
     loop {
-        tun.read_batch(&mut batch, BATCH, mtu).await?;
+        tun.read_batch(&mut batch, BATCH, mtu, &counters.offload)
+            .await?;
         counters.to_tailnet.fetch_add(batch.len() as u64, Relaxed);
         sender.send(batch.drain(..)).await?;
     }
@@ -41,12 +43,14 @@ pub async fn tailnet_to_tun(
     mut receiver: PacketReceiver,
     counters: Arc<Counters>,
 ) -> anyhow::Result<()> {
+    let mut writes = Vec::new();
     while let Some(batch) = receiver.recv().await {
         counters.from_tailnet.fetch_add(batch.len() as u64, Relaxed);
-        for packet in batch {
+        tun.prepare(batch, &mut writes, &counters.offload);
+        for (hdr, packet) in writes.drain(..) {
             // A packet the kernel refuses (no route, a bad header) is dropped, as a router
             // would; the next one may well pass.
-            if let Err(e) = tun.write(&packet).await
+            if let Err(e) = tun.write(&hdr, &packet).await
                 && counters.write_errors.fetch_add(1, Relaxed) == 0
             {
                 tracing::warn!(error = %e, "the kernel refused a packet; counting the rest");
