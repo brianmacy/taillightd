@@ -9,7 +9,13 @@ use std::{path::PathBuf, sync::Arc, sync::atomic::Ordering::Relaxed, time::Durat
 use anyhow::{Context, bail};
 use tailscale::{AuthState, Device};
 use tokio::signal::unix::{SignalKind, signal};
-use tracing_subscriber::{EnvFilter, filter::LevelFilter};
+use tracing_subscriber::{
+    EnvFilter, Layer,
+    filter::{FilterExt, LevelFilter, filter_fn},
+    fmt,
+    layer::SubscriberExt,
+    util::SubscriberInitExt,
+};
 
 mod cli;
 mod config;
@@ -165,14 +171,24 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn log() {
-    tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_env_filter(
-            EnvFilter::builder()
-                .with_default_directive(LevelFilter::INFO.into())
-                .from_env_lossy(),
+    let levels = EnvFilter::builder()
+        .with_default_directive(LevelFilter::INFO.into())
+        .from_env_lossy();
+    let spans = spans_wanted(&levels);
+    tracing_subscriber::registry()
+        .with(
+            fmt::layer()
+                .with_ansi(false)
+                .with_filter(levels.and(filter_fn(move |m| spans || !m.is_span()))),
         )
         .init();
+}
+
+/// A span's fields are formatted when it opens, whether or not anything is logged in it, and the
+/// node opens one for every batch of packets: a quarter of the upload's speed (ADR 0001). So
+/// spans are kept only when some part logs at debug or finer; lines then lose their prefixes.
+fn spans_wanted(levels: &EnvFilter) -> bool {
+    levels.max_level_hint() >= Some(LevelFilter::DEBUG)
 }
 
 fn block_on<T>(work: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
@@ -718,6 +734,22 @@ async fn offer(device: &Device, routes: Vec<IpNet>, daemon: &Daemon) -> anyhow::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spans_only_when_debugging() {
+        for (directives, wanted) in [
+            ("info", false),
+            ("warn,taillightd=info", false),
+            ("debug", true),
+            ("info,ts_runtime=trace", true),
+        ] {
+            assert_eq!(
+                spans_wanted(&EnvFilter::new(directives)),
+                wanted,
+                "{directives}"
+            );
+        }
+    }
 
     #[test]
     fn down_offers_nothing() {

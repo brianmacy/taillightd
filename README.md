@@ -90,6 +90,8 @@ sudo rc-update add taillightd default && sudo rc-service taillightd start
 ```
 
 `supervise-daemon` starts it again when it ends, and its output goes to the system log (`/var/log/messages`).
+`RUST_LOG` sets how much it logs (default `info`); at `debug` or finer, lines also name the task they come from,
+which slows forwarding.
 For SSH, also `apk add util-linux-login musl-utils openssh-sftp-server` and add `taillightd-ssh` in the same way;
 it doesn't start while there is no `ssh` in the settings. The systemd services are locked down further than
 these. `package/test-openrc.sh` is how CI tests this.
