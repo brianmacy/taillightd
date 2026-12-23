@@ -84,8 +84,52 @@ const FORWARDING: [&str; 2] = [
 /// Turn on forwarding, which an exit node needs. Go only warns when it is off; this machine
 /// has no other job, so the daemon turns it on.
 pub fn enable_forwarding() -> anyhow::Result<()> {
+    keep_router_advertisements(IPV6_CONF)?;
     for path in forwarding_off() {
         std::fs::write(path, "1").map_err(|e| forwarding_error(path, e))?;
+    }
+    Ok(())
+}
+
+const IPV6_CONF: &str = "/proc/sys/net/ipv6/conf";
+
+/// Once IPv6 forwarding is on, Linux takes no router advertisements on an interface whose
+/// `accept_ra` is 1, and drops the default routes they gave: a host that gets its IPv6 route that
+/// way would lose it while offering `::/0`. So interfaces that take them (and `default`, for
+/// those that come later) are set to 2, which takes them while forwarding. Those set to 0 stay.
+fn keep_router_advertisements(conf: &str) -> anyhow::Result<()> {
+    let entries = std::fs::read_dir(conf).with_context(|| format!("reading {conf}"))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("reading {conf}"))?;
+        if ["all", "lo"]
+            .map(std::ffi::OsStr::new)
+            .contains(&entry.file_name().as_os_str())
+        {
+            continue;
+        }
+        let path = entry.path().join("accept_ra");
+        let Ok(value) = std::fs::read_to_string(&path) else {
+            continue; // an interface that has just gone
+        };
+        if value.trim() != "1" {
+            continue;
+        }
+        match std::fs::write(&path, "2") {
+            Ok(()) => {
+                tracing::info!(path = %path.display(), "taking router advertisements while forwarding")
+            }
+            // As in a container, whose runtime sets its sysctls: say what to do, and go on.
+            Err(e) if e.kind() == std::io::ErrorKind::ReadOnlyFilesystem => tracing::warn!(
+                path = %path.display(),
+                "read-only: if this interface gets its IPv6 route from router advertisements, \
+                 set accept_ra to 2 when starting, or the route goes once forwarding is on"
+            ),
+            Err(e) => {
+                return Err(
+                    anyhow::Error::new(e).context(format!("writing 2 to {}", path.display()))
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -160,6 +204,164 @@ async fn ip(args: &[&str]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    /// Runs `ip` with `args`, which must succeed.
+    fn ip(args: &str) {
+        let ok = std::process::Command::new("ip")
+            .args(args.split(' '))
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "ip {args}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn default_route() -> String {
+        let out = std::process::Command::new("ip")
+            .args(["-6", "route", "show", "default"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[cfg(target_os = "linux")]
+    /// Router advertisements for `dev`, every second, with a lifetime of 4 s, until `stop`.
+    fn advertise(dev: &str, stop: &std::sync::atomic::AtomicBool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: plain socket calls on a socket this function owns, with buffers that outlive
+        // the calls.
+        unsafe {
+            let fd = libc::socket(libc::AF_INET6, libc::SOCK_RAW, libc::IPPROTO_ICMPV6);
+            assert!(fd >= 0, "raw socket: {}", std::io::Error::last_os_error());
+            let index = libc::if_nametoindex(std::ffi::CString::new(dev).unwrap().as_ptr());
+            let hops: libc::c_int = 255;
+            for (option, value) in [
+                (libc::IPV6_MULTICAST_HOPS, hops),
+                (libc::IPV6_MULTICAST_IF, index as libc::c_int),
+            ] {
+                let rc = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    option,
+                    (&raw const value).cast(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                assert_eq!(rc, 0, "setsockopt: {}", std::io::Error::last_os_error());
+            }
+            let mut to: libc::sockaddr_in6 = std::mem::zeroed();
+            to.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            to.sin6_addr.s6_addr = "ff02::1".parse::<Ipv6Addr>().unwrap().octets();
+            to.sin6_scope_id = index;
+            // Type 134, hop limit 64, no flags, a router lifetime of 4 s; the kernel sums it.
+            let advertisement = [134u8, 0, 0, 0, 64, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+            while !stop.load(Relaxed) {
+                let sent = libc::sendto(
+                    fd,
+                    advertisement.as_ptr().cast(),
+                    advertisement.len(),
+                    0,
+                    (&raw const to).cast(),
+                    size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                );
+                assert!(sent > 0, "sendto: {}", std::io::Error::last_os_error());
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            libc::close(fd);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    /// Needs root: see the next test.
+    #[test]
+    #[ignore = "needs root, and its own process and network namespace"]
+    fn router_advertisements_in_this_namespace() {
+        use std::{
+            sync::{Arc, atomic::AtomicBool, atomic::Ordering::Relaxed},
+            time::{Duration, Instant},
+        };
+        if !crate::testing::own_process() {
+            return;
+        }
+        ip("link set lo up");
+        ip("link add tlra0 type veth peer name tlra1");
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (moved_tx, moved_rx) = std::sync::mpsc::channel::<()>();
+        let router = std::thread::spawn({
+            let stop = stop.clone();
+            move || {
+                // SAFETY: unshare moves only this thread into a new network namespace; the
+                // programs it starts are in it too.
+                let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+                assert_eq!(rc, 0, "unshare: {}", std::io::Error::last_os_error());
+                // SAFETY: no arguments, and it cannot fail.
+                tid_tx.send(unsafe { libc::gettid() }).unwrap();
+                moved_rx.recv().unwrap();
+                ip("link set tlra1 addrgenmode none");
+                ip("addr add fe80::1/64 dev tlra1 nodad");
+                ip("link set tlra1 up");
+                advertise("tlra1", &stop);
+            }
+        });
+        ip(&format!("link set tlra1 netns {}", tid_rx.recv().unwrap()));
+        moved_tx.send(()).unwrap();
+        ip("link set tlra0 addrgenmode none");
+        ip("addr add fe80::2/64 dev tlra0 nodad");
+        ip("link set tlra0 up");
+        let start = Instant::now();
+        while !default_route().contains("via fe80::1") {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "no route from the advertisements"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        enable_forwarding().unwrap();
+        // Longer than the last advertisement's lifetime before forwarding went on.
+        std::thread::sleep(Duration::from_secs(7));
+        let route = default_route();
+        stop.store(true, Relaxed);
+        router.join().unwrap();
+        assert!(
+            route.contains("via fe80::1 dev tlra0"),
+            "default route after 7 s: {route:?}"
+        );
+        let accept_ra = std::fs::read_to_string("/proc/sys/net/ipv6/conf/tlra0/accept_ra").unwrap();
+        assert_eq!(accept_ra.trim(), "2");
+    }
+
+    #[cfg(target_os = "linux")]
+    /// A host that gets its IPv6 default route from router advertisements keeps it once the
+    /// exit node turns forwarding on.
+    #[test]
+    #[ignore = "needs root"]
+    fn the_default_route_outlives_forwarding() {
+        crate::testing::in_own_namespace("host::tests::router_advertisements_in_this_namespace");
+    }
+
+    #[test]
+    fn only_interfaces_that_take_advertisements_are_changed() {
+        let conf = tempfile::tempdir().unwrap();
+        for (name, value) in [
+            ("all", "1"),
+            ("default", "1"),
+            ("lo", "1"),
+            ("eth0", "1"),
+            ("eth1", "0"),
+            ("wg0", "2"),
+        ] {
+            std::fs::create_dir(conf.path().join(name)).unwrap();
+            std::fs::write(conf.path().join(name).join("accept_ra"), value).unwrap();
+        }
+        keep_router_advertisements(conf.path().to_str().unwrap()).unwrap();
+        let read =
+            |name: &str| std::fs::read_to_string(conf.path().join(name).join("accept_ra")).unwrap();
+        let now: Vec<_> = ["all", "default", "lo", "eth0", "eth1", "wg0"]
+            .map(read)
+            .into();
+        assert_eq!(now, ["1", "2", "1", "2", "0", "2"]);
+    }
 
     #[test]
     fn a_read_only_proc_sys_says_what_to_do() {

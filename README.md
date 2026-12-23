@@ -76,6 +76,9 @@ expiry there too, or give it a tag, so that it does not stop after some months.
 
 Settings are in `/etc/taillightd/taillightd.yaml`.
 
+While it forwards IPv6, interfaces that take router advertisements are set to
+`accept_ra = 2`, so that one that gets its IPv6 route that way keeps it.
+
 Other Linux systems with systemd: unpack the tar archive over `/`, install nftables and iproute2, and run
 `systemd-tmpfiles --create taillightd.conf` once.
 
