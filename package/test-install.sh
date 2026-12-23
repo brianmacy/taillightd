@@ -41,6 +41,13 @@ if sudo iptables -S | grep -q taillightd; then
     echo "there are rules already" >&2
     exit 1
 fi
+# One that hangs says nothing to systemd's watchdog, which kills it and starts another.
+stopped=$(systemctl show -p MainPID --value taillightd)
+sudo kill -STOP "$stopped"
+restarted() { pid=$(systemctl show -p MainPID --value taillightd); [[ $pid != 0 && $pid != "$stopped" ]]; }
+for _ in {1..60}; do restarted && break; sleep 1; done
+restarted
+sudo journalctl -u taillightd --no-pager | grep -q "Watchdog timeout"
 # The keys are only root's.
 [[ $(sudo stat -c '%a %U' /var/lib/taillightd) == "700 root" ]]
 sudo apt-get purge -y taillightd

@@ -209,6 +209,8 @@ pub struct Daemon {
     now: Mutex<Now>,
     /// Whether `taillightd down` holds back the routes.
     held: watch::Sender<bool>,
+    /// Rounds of the uplink watcher: while they come, the daemon makes progress.
+    rounds: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -229,7 +231,17 @@ impl Daemon {
             counters: Arc::default(),
             now: Mutex::default(),
             held: watch::Sender::new(false),
+            rounds: Default::default(),
         }
+    }
+
+    /// One more round of the uplink watcher.
+    pub fn round(&self) {
+        self.rounds.fetch_add(1, Relaxed);
+    }
+
+    pub fn rounds(&self) -> u64 {
+        self.rounds.load(Relaxed)
     }
 
     fn change(&self, change: impl FnOnce(&mut Now)) {

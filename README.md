@@ -76,7 +76,9 @@ expiry there too, or give it a tag, so that it does not stop after some months.
 
 Settings are in `/etc/taillightd/taillightd.yaml`.
 
-While it forwards IPv6, interfaces that take router advertisements are set to
+systemd starts it again when it ends, and also when it hangs: it has to say it makes progress every 30 s
+(`WatchdogSec`), which it does only while it keeps checking its uplink. The programs it runs (`ip`, `nft`,
+`iptables`) get 10 s each. While it forwards IPv6, interfaces that take router advertisements are set to
 `accept_ra = 2`, so that one that gets its IPv6 route that way keeps it.
 
 Other Linux systems with systemd: unpack the tar archive over `/`, install nftables and iproute2, and run
@@ -92,7 +94,7 @@ sudo install -m 755 /usr/share/taillightd/openrc/* /etc/init.d/
 sudo rc-update add taillightd default && sudo rc-service taillightd start
 ```
 
-`supervise-daemon` starts it again when it ends, and its output goes to the system log (`/var/log/messages`).
+`supervise-daemon` starts it again when it ends, but has no watchdog for one that hangs, and its output goes to the system log (`/var/log/messages`).
 `RUST_LOG` sets how much it logs (default `info`); at `debug` or finer, lines also name the task they come from,
 which slows forwarding.
 For SSH, also `apk add util-linux-login musl-utils openssh-sftp-server` and add `taillightd-ssh` in the same way;

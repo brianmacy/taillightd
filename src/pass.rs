@@ -119,7 +119,7 @@ fn filters(listing: &str) -> bool {
 /// nothing filters with it.
 async fn run(program: &str, args: &[&str]) -> anyhow::Result<Option<String>> {
     // `-w` waits for others that change the rules at the same moment.
-    let out = match Command::new(program).arg("-w").args(args).output().await {
+    let out = match crate::host::output(Command::new(program).arg("-w").args(args), None).await {
         Ok(out) => out,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("running {program}")),

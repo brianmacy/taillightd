@@ -5,6 +5,11 @@ Wants=network-online.target
 After=network-online.target nftables.service
 
 [Service]
+# Ready once `taillightd status` answers; then it must tell systemd it makes progress at least every
+# 30 s, or systemd kills it and starts it again.
+Type=notify
+NotifyAccess=main
+WatchdogSec=30
 ExecStart=/usr/bin/taillightd run /etc/taillightd/taillightd.yaml
 ExecStartPre=/usr/bin/taillightd check /etc/taillightd/taillightd.yaml
 Restart=always

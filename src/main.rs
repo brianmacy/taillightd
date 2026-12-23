@@ -25,6 +25,7 @@ mod enroll;
 mod firewall;
 mod forward;
 mod host;
+mod notify;
 mod pass;
 mod peers;
 mod policy;
@@ -213,6 +214,8 @@ async fn run(config: Config) -> anyhow::Result<()> {
     };
     let daemon = Arc::new(Daemon::new(&config, name.clone()));
     let local = control::serve(control::listen(&config.socket)?, daemon.clone());
+    // Ready once `status` can answer: signing in may wait for long, on control or on a person.
+    notify::send("READY=1");
     let work = async {
         let device = start_device(&config, name, &daemon).await?;
         serve(&config, &device, &daemon).await
@@ -220,11 +223,13 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let result = tokio::select! {
         result = work => result,
         result = local => result,
+        () = watchdog(&config, &daemon) => unreachable!(),
         _ = terminate.recv() => Ok(()),
         _ = interrupt.recv() => Ok(()),
     };
 
     tracing::info!("ending");
+    notify::send("STOPPING=1");
     if config.firewall == config::Firewall::Own {
         if let Err(e) = firewall::remove().await {
             tracing::warn!(error = %e, "taking the nftables table away");
@@ -241,6 +246,33 @@ async fn run(config: Config) -> anyhow::Result<()> {
         tracing::warn!(error = %e, "taking the local socket away");
     }
     result
+}
+
+/// Tells systemd, if it watches, that the daemon is alive: while the uplink watcher's rounds keep
+/// coming, as they do only while the task that forwards and keeps the rules isn't stuck. Without a
+/// word, systemd kills the daemon and starts it again.
+async fn watchdog(config: &Config, daemon: &Daemon) {
+    let Some(limit) = notify::watchdog() else {
+        return std::future::pending().await;
+    };
+    let uplink = &config.uplink;
+    let stale = 2 * (uplink.interval() + uplink.timeout()) + host::PROGRAM_LIMIT;
+    let mut progress = notify::Progress::new(stale, tokio::time::Instant::now());
+    let mut every = tokio::time::interval(limit / 3);
+    let mut said = false;
+    loop {
+        every.tick().await;
+        if progress.alive(daemon.rounds(), tokio::time::Instant::now()) {
+            notify::send("WATCHDOG=1");
+            said = false;
+        } else if !said {
+            tracing::error!(
+                stale_secs = stale.as_secs(),
+                "the uplink watcher has done no round for this long: systemd will start the daemon again"
+            );
+            said = true;
+        }
+    }
 }
 
 async fn stop(device: &Device) {
@@ -686,6 +718,7 @@ async fn watch_uplink(config: &Config, device: &Device, daemon: &Daemon) -> anyh
         daemon,
     )
     .await?;
+    daemon.round();
 
     loop {
         let wait = if health.hurried() {
@@ -696,6 +729,7 @@ async fn watch_uplink(config: &Config, device: &Device, daemon: &Daemon) -> anyh
         tokio::select! {
             () = tokio::time::sleep(wait) => {
                 let ok = uplink::reachable(&uplink.targets, uplink.timeout()).await;
+                daemon.round();
                 let Some(now) = health.observe(ok, std::time::Instant::now()) else { continue };
                 up = now;
                 daemon.uplink(up);

@@ -1,10 +1,64 @@
 //! The host's side: the interface's addresses and routes, forwarding, and the host's LANs.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::{
+    io,
+    net::{Ipv4Addr, Ipv6Addr},
+    process::{Output, Stdio},
+    time::Duration,
+};
 
 use anyhow::{Context, bail};
 use ipnet::IpNet;
-use tokio::process::Command;
+use tokio::{io::AsyncWriteExt, process::Command};
+
+/// How long a program this daemon runs may take. `ip`, `nft`, `iptables` and `getent` answer at
+/// once, so one that hasn't is hung, and waiting on would hold up the start or keep the rules.
+pub const PROGRAM_LIMIT: Duration = Duration::from_secs(10);
+
+/// Runs `command` to its end, with `input` on its standard input, and returns what it wrote. An
+/// error if it doesn't start, or doesn't end within [`PROGRAM_LIMIT`]; then it is killed.
+pub async fn output(command: &mut Command, input: Option<&[u8]>) -> io::Result<Output> {
+    output_within(command, input, PROGRAM_LIMIT).await
+}
+
+async fn output_within(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    limit: Duration,
+) -> io::Result<Output> {
+    let program = command
+        .as_std()
+        .get_program()
+        .to_string_lossy()
+        .into_owned();
+    command
+        .kill_on_drop(true)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let run = async {
+        if let Some(input) = input {
+            let mut stdin = child.stdin.take().expect("piped");
+            stdin.write_all(input).await?;
+        }
+        child.wait_with_output().await
+    };
+    // Dropping `run` drops the child, which kills it.
+    tokio::time::timeout(limit, run).await.unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "{program} did not end within {} s, and was killed",
+                limit.as_secs_f32()
+            ),
+        ))
+    })
+}
 
 /// Tailscale's address ranges, routed into the tunnel so that replies reach the clients.
 pub const TAILNET_V4: &str = "100.64.0.0/10";
@@ -43,9 +97,7 @@ pub async fn uid_of(name: &str) -> anyhow::Result<Option<u32>> {
     if !is_user_name(name) {
         return Ok(None);
     }
-    let out = Command::new("getent")
-        .args(["passwd", name])
-        .output()
+    let out = output(Command::new("getent").args(["passwd", name]), None)
         .await
         .context("running getent")?;
     Ok(out
@@ -151,9 +203,7 @@ fn forwarding_error(path: &str, e: std::io::Error) -> anyhow::Error {
 /// exit node's default route must not reach. Single addresses (`/32`, `/128`, as a cloud VM's public
 /// address or one from DHCPv6) are the host's own, which Go keeps from the default route too.
 pub async fn lan_subnets(tun: &str) -> anyhow::Result<Vec<IpNet>> {
-    let out = Command::new("ip")
-        .args(["-o", "addr", "show"])
-        .output()
+    let out = output(Command::new("ip").args(["-o", "addr", "show"]), None)
         .await
         .context("running ip")?;
     if !out.status.success() {
@@ -186,9 +236,7 @@ fn parse_subnets(text: &str, tun: &str) -> Vec<IpNet> {
 }
 
 async fn ip(args: &[&str]) -> anyhow::Result<()> {
-    let out = Command::new("ip")
-        .args(args)
-        .output()
+    let out = output(Command::new("ip").args(args), None)
         .await
         .context("running ip")?;
     if !out.status.success() {
@@ -338,6 +386,27 @@ mod tests {
     #[ignore = "needs root"]
     fn the_default_route_outlives_forwarding() {
         crate::testing::in_own_namespace("host::tests::router_advertisements_in_this_namespace");
+    }
+
+    #[tokio::test]
+    async fn a_program_that_hangs_is_killed_and_named() {
+        let started = std::time::Instant::now();
+        let limit = Duration::from_millis(300);
+        let e = output_within(Command::new("sleep").arg("30"), None, limit)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            e.to_string(),
+            "sleep did not end within 0.3 s, and was killed"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // One that ends in time, with what it was given.
+        let out = output_within(Command::new("cat").arg("-"), Some(b"rules"), limit)
+            .await
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"rules");
     }
 
     #[test]

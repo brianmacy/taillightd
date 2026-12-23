@@ -1,15 +1,12 @@
 //! The kernel's part of forwarding: NAT out to the internet, the exit node's "guest Wi-Fi" rule,
 //! and MSS clamping, as one nftables table that is replaced as a whole.
 
-use std::{
-    net::{Ipv4Addr, Ipv6Addr},
-    process::Stdio,
-};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use anyhow::{Context, bail};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
     sync::mpsc,
     time::{Duration, Instant},
@@ -210,11 +207,12 @@ impl std::error::Error for Lost {}
 
 /// How `nft list table` prints our table, or `None` when it is not there.
 pub async fn listing() -> anyhow::Result<Option<String>> {
-    let out = Command::new("nft")
-        .args(["list", "table", "inet", TABLE])
-        .output()
-        .await
-        .context("running nft")?;
+    let out = crate::host::output(
+        Command::new("nft").args(["list", "table", "inet", TABLE]),
+        None,
+    )
+    .await
+    .context("running nft")?;
     if out.status.success() {
         return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));
     }
@@ -310,16 +308,12 @@ fn set<N: std::fmt::Display>(nets: impl Iterator<Item = N>) -> String {
 }
 
 async fn nft(ruleset: &str) -> anyhow::Result<()> {
-    let mut child = Command::new("nft")
-        .args(["-f", "-"])
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("running nft")?;
-    let mut stdin = child.stdin.take().expect("piped");
-    stdin.write_all(ruleset.as_bytes()).await?;
-    drop(stdin);
-    let out = child.wait_with_output().await?;
+    let out = crate::host::output(
+        Command::new("nft").args(["-f", "-"]),
+        Some(ruleset.as_bytes()),
+    )
+    .await
+    .context("running nft")?;
     if !out.status.success() {
         bail!("nft: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -469,8 +463,8 @@ mod tests {
         let program = words.next().unwrap();
         std::process::Command::new(program)
             .args(words)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .unwrap()
             .success()
