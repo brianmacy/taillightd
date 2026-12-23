@@ -262,6 +262,43 @@ Seconds, every run.
   a handshake 0.26 s after the data arrives, instead of waiting 5 s.
 - Gaps of 5.5-6.5 s are left when the node's port changes: the client goes on sending to the old one.
 
+### Sixth pass (2026-12-23): segmentation offload on the TUN device, and the fork's batched UDP
+
+Same bench, the Go client from main. "base" is taillightd at `bf0686c` on `.32`; "offload" adds segmentation
+offload on the TUN device (#17); "batched UDP" is base's TUN code on the fork's `main` at `feeb319` (batched
+`recvmmsg`/`sendmmsg` and UDP GSO/GRO, not yet released), that is offload with `tun.offload: false`; "both" is
+offload on `feeb319`. One run each, two for Go and "both" (second run in brackets); runs differed by up to 8%.
+
+| | base | offload | batched UDP | both | Go `tailscaled` |
+|---|---|---|---|---|---|
+| TCP upload, 1 / 4 streams, Gbit/s | 2.93 / 2.97 | 4.11 / 4.21 | 2.48 / 3.18 | 4.35 / 4.51 (4.73 / 4.77) | 5.98 / 6.36 (6.22 / 6.63) |
+| TCP download, 1 / 4 streams, Gbit/s | 1.57 / 1.38 | 1.83 / 1.72 | 3.25 / 3.54 | 3.76 / 4.03 (3.85 / 4.15) | 5.93 / 6.35 (6.08 / 6.68) |
+| TCP download over IPv6, Gbit/s | 1.48 | 1.73 | 2.24 | 3.70 (3.78) | 5.73 (6.28) |
+| ping during a download, avg / max, ms | 4.6 / 9.7 | 3.9 / 9.9 | 4.1 / 9.1 | 3.5 / 8.7 (3.3 / 6.6) | 2.1 / 5.0 (1.8 / 3.2) |
+| ping idle, avg / max, ms | 1.0 / 3.2 | 1.2 / 4.7 | 1.2 / 7.6 | 1.2 / 8.8 | 1.5 / 14.5 |
+| call-like UDP, 15 s: loss / p99 RTT | 0 / 5.8 ms | 0 / 4.8 ms | 0 / 8.2 ms | 0 / 9.0 ms | 0 / 9.4 ms |
+
+Recovery, "both" against Go, call-like flow (50 packets/s):
+
+| | both | Go `tailscaled` |
+|---|---|---|
+| exit node restarts | 2.4 s gap | 1.5 s gap |
+| direct path cut for 3 s, five times (`path-flap.sh`, IPv4 and IPv6), two runs | every 3 s cut lost whole, flowing again within 70 ms after | the same |
+| uplink gone for 10 s (`uplink-gap.sh`) | 10 s, then another 15.2 s | 10 s |
+
+- Offload on the TUN device carries upload (client to internet) from 2.9 to 4.1 Gbit/s: the client's segments
+  are joined, and the kernel forwards them as one. Download gains little from it alone (1.6 to 1.8): sending
+  each packet with its own UDP syscall is what holds it back, and the fork's batched UDP doubles it (3.3).
+  Together: about 70% of Go's upload and 62% of its download, and less latency under load than before,
+  though still more than Go's.
+- Go still wins on throughput, latency under load and the restart gap.
+- Neither moves to DERP within a 3 s cut of the direct path; both lose the cut whole and are back at once.
+- After a 10 s loss of the uplink, taillightd withdraws its routes just as the uplink comes back (two failed
+  checks, 5 s apart), and offers them again only after three good ones, so a client with no other exit node
+  loses 15 s more than with Go, which never withdraws. With other exit nodes, the withdrawal moves clients to
+  them; with none, it only costs time. The bench's settings (`interval_secs: 5`, `down_after: 2`,
+  `up_after: 3`) are the defaults.
+
 ## Gaps in the fork, and the plan
 
 | # | Gap | Needed for | Plan |
@@ -271,7 +308,7 @@ Seconds, every run.
 | 2b | Changing the offered routes while running | withdrawing the exit routes when the uplink fails | **built**: branch `runtime-routes` (5af80ca, on `advertise-routes`), `Device::set_advertised_routes`; the routes are shared with the control actor, so a withdrawal outlives reconnects; test in `ts_runtime` |
 | 3 | Peer API with DoH at `/dns-query`, `Hostinfo.Services` (`peerapi4`, `peerapi6`, `peerapi-dns-proxy`), the filter letting peer-API traffic through, and a filter query for Go's access check (`CheckTCP(peer, 0.0.0.0, 53)`) | **Go clients' DNS.** From reading Go: a client whose exit node reports capability ≥ 26 sends all DNS to that node's DoH URL (`exitNodeCanProxyDNS`). Without a peer API that URL is broken. Taillight sends plain DNS through the exit node, which works now | **built**: fork branch `peerapi-dns-19` (on `.19`, `runtime-routes-19` and ts-app's `peerapi-taildrop`, whose `Device::set_peerapi_port` sets the port): the `peerapi-dns-proxy` service, the exemption (new TCP connections to the node's own addresses at that port only) and `Device::allows_tcp`; tests in `ts_control`, `ts_dataplane` and an end-to-end `ts_runtime` test (a peer whose rules open only port 53 reaches the peer API and nothing else). The DoH server is in taillightd (`src/doh.rs`). Measured with Go's client (second pass) |
 | 4 | Recovery after the exit node restarts | the restart pause | **built**: fork branch `unknown-session-handshake` (11a85de, off `.19`), not in Go: when a known peer keeps sending for a session the node lost, the node starts a handshake with it after 250 ms, at most once per peer every 5 s. taillightd also keeps a fixed `udp_port`. Gap with both: 2.1–2.9 s in 12 of 13 runs, 7.3 s in one (third and fourth pass). For clients on the same LAN, the fork's `disco-introductions` (for `.21`) learns their addresses from disco pings (fifth pass). Left: the 2 s start, for which the TUN and table could come up before control answers |
-| 5 | Throughput (a third of Go's) | busy exit nodes | port Go's TUN offloads (`tstun` with virtio-net headers, TSO split), UDP GSO/GRO in the underlay sockets, and batched crypto across cores, as separate change sets |
+| 5 | Throughput (a third of Go's) | busy exit nodes | **built in part**: segmentation offload on the TUN device in taillightd (sixth pass, #17), and batched UDP with GSO/GRO on the fork's `main` (`feeb319`, not yet released); together 62-70% of Go's. Left: crypto across cores |
 | 6 | The node's runtime does not end on its own after `Device::shutdown` | clean restarts | worked around with `shutdown_timeout`; upstream PR 470 ("don't panic on runtime shutdown") is related; look at it in the fork |
 | 7 | The host's LANs were read once at start | guest Wi-Fi on hosts whose addresses change | **built**: read again every `uplink.interval_secs`, and the table is replaced when they changed |
 | 9 | The peer API's DNS answered every name; Go refuses names in the netmap's `DNS.ExitNodeFilteredSet` | Go parity | **built**: fork branch `exit-dns-filter` (aa1508e, on `peerapi-dns`): `StateUpdate::exit_node_filtered_set` and `Device::exit_node_dns_allows` (Go's matching: exact names, dot-prefixed suffixes, everything refused before the first netmap); taillightd answers a filtered name with `REFUSED` and the question, as Go. Tests in `ts_control`, `ts_runtime` (end to end through a node) and `src/doh.rs`. Not done: Go also lets the node's own untagged user in without the rule check; an exit node is normally tagged |

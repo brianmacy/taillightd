@@ -44,7 +44,8 @@ tailnet. What it does:
   this node itself isn't signed yet, so that no client can use it: sign it with `tailscale lock sign` on a signing
   device.
 
-About a third as fast as Go's `tailscaled`: 1.5 to 2.4 Gbit/s in the bench.
+Slower than Go's `tailscaled`: in the bench, 4.1 Gbit/s upload and 1.8 download, against Go's 6.0 and 5.9. The
+fork's batched UDP, not yet released, brings download to 3.8 (ADR 0001, sixth pass).
 
 ## Install
 
@@ -179,8 +180,10 @@ plain-HTTP headscale.
 `bench/` sets up a Linux VM with three network namespaces, a private headscale and DERP
 server, Go's `tailscaled` as the client, and either taillightd or Go's `tailscaled` as the
 exit node: `topo.sh`, `client-up.sh`, `go-exit-up.sh`, `measure.sh`, `restart-gap.sh`,
-`uplink-failover.sh` (withdrawal and re-offer times) and `dns-check.sh` (Go clients' DNS
-through the peer API, with `dnsserver.py` as the "internet's" name server).
+`uplink-failover.sh` (withdrawal and re-offer times), `uplink-gap.sh` and `path-flap.sh` (a call-like
+flow while the uplink goes away, or the direct path to the exit node comes and goes) and `dns-check.sh`
+(Go clients' DNS through the peer API, with `dnsserver.py` as the "internet's" name server). The bench's
+taillightd has to be in a file called `taillightd`, for `stop.sh`.
 
 On a Mac, `bench/container.sh` runs all of it in one Apple `container` VM with Kata's kernel, and publishes no
 ports. Build taillightd for Linux with `--features insecure-bench-control` and Go's tools for Linux, then:

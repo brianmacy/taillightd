@@ -5,7 +5,7 @@
 set -eu
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq iproute2 nftables iptables iperf3 python3 curl openssl procps kmod > /dev/null
+apt-get install -y -qq iproute2 nftables iptables iperf3 iputils-ping python3 curl openssl procps kmod > /dev/null
 sh /bench/scripts/topo.sh
 # The exit node's namespace forwards, as a container runtime's --sysctl sets it. /proc/sys stays
 # read-only otherwise, as in a container, so taillightd does not turn it on itself.
@@ -31,4 +31,5 @@ until $HS users list > /dev/null 2>&1; do sleep 0.5; done
 $HS users create bench > /dev/null
 ID=$($HS users list -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')
 $HS preauthkeys create --user "$ID" --reusable --expiration 24h > /root/authkey
+chmod 600 /root/authkey
 echo "control ready"
