@@ -60,11 +60,15 @@ uplink:
   # the check does not hang on DNS. Without any, the node takes the uplink to work.
   targets: ["1.1.1.1:443", "8.8.8.8:443", "[2606:4700:4700::1111]:443"]
   interval_secs: 5
+  # Between rounds once one has failed, until the uplink works again.
+  retry_secs: 1
   timeout_secs: 2
   # Rounds in a row that fail before the exit routes are withdrawn, and that succeed before
-  # they are offered again.
+  # they are offered again. An uplink that fails again within hold_down_secs of coming back
+  # needs twice as many good rounds each time, up to 64.
   down_after: 2
-  up_after: 3
+  up_after: 1
+  hold_down_secs: 60
 
 # The peer API, as Go's: Go clients that use this node as their exit node send it all their DNS
 # queries, so that names resolve as they do where the traffic leaves. Clients find the port in

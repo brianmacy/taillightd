@@ -160,14 +160,20 @@ pub struct Uplink {
     pub targets: Vec<SocketAddr>,
     #[serde(default = "Uplink::default_interval")]
     pub interval_secs: u64,
+    /// Time between rounds after one has failed, until the uplink works again.
+    #[serde(default = "Uplink::default_retry")]
+    pub retry_secs: u64,
     #[serde(default = "Uplink::default_timeout")]
     pub timeout_secs: u64,
     /// Rounds in a row that must fail before the exit routes are withdrawn.
     #[serde(default = "Uplink::default_down_after")]
     pub down_after: u32,
-    /// Rounds in a row that must succeed before they are offered again.
+    /// Rounds in a row that must succeed before they are offered again; twice as many each time
+    /// the uplink fails again within `hold_down_secs` of coming back.
     #[serde(default = "Uplink::default_up_after")]
     pub up_after: u32,
+    #[serde(default = "Uplink::default_hold_down")]
+    pub hold_down_secs: u64,
 }
 
 impl Uplink {
@@ -175,8 +181,16 @@ impl Uplink {
         5
     }
 
+    fn default_retry() -> u64 {
+        1
+    }
+
     fn default_timeout() -> u64 {
         2
+    }
+
+    fn default_hold_down() -> u64 {
+        60
     }
 
     fn default_down_after() -> u32 {
@@ -184,15 +198,23 @@ impl Uplink {
     }
 
     fn default_up_after() -> u32 {
-        3
+        1
     }
 
     pub fn interval(&self) -> Duration {
         Duration::from_secs(self.interval_secs)
     }
 
+    pub fn retry(&self) -> Duration {
+        Duration::from_secs(self.retry_secs)
+    }
+
     pub fn timeout(&self) -> Duration {
         Duration::from_secs(self.timeout_secs)
+    }
+
+    pub fn hold_down(&self) -> Duration {
+        Duration::from_secs(self.hold_down_secs)
     }
 }
 
@@ -201,9 +223,11 @@ impl Default for Uplink {
         Self {
             targets: Vec::new(),
             interval_secs: Self::default_interval(),
+            retry_secs: Self::default_retry(),
             timeout_secs: Self::default_timeout(),
             down_after: Self::default_down_after(),
             up_after: Self::default_up_after(),
+            hold_down_secs: Self::default_hold_down(),
         }
     }
 }
@@ -280,8 +304,8 @@ impl Config {
             }
         }
         let uplink = &self.uplink;
-        if uplink.interval_secs == 0 || uplink.timeout_secs == 0 {
-            bail!("uplink.interval_secs and uplink.timeout_secs must be above 0");
+        if uplink.interval_secs == 0 || uplink.retry_secs == 0 || uplink.timeout_secs == 0 {
+            bail!("uplink.interval_secs, retry_secs and timeout_secs must be above 0");
         }
         if uplink.timeout_secs > uplink.interval_secs {
             bail!("uplink.timeout_secs must not be longer than uplink.interval_secs");

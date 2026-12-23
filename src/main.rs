@@ -676,7 +676,8 @@ impl doh::Access for Rules {
 async fn watch_uplink(config: &Config, device: &Device, daemon: &Daemon) -> anyhow::Result<()> {
     let uplink = &config.uplink;
     let mut up = uplink::reachable(&uplink.targets, uplink.timeout()).await;
-    let mut health = uplink::Health::new(up, uplink.down_after, uplink.up_after);
+    let mut health =
+        uplink::Health::new(up, uplink.down_after, uplink.up_after, uplink.hold_down());
     let mut held = daemon.held_down();
     daemon.uplink(up);
     offer(
@@ -686,14 +687,16 @@ async fn watch_uplink(config: &Config, device: &Device, daemon: &Daemon) -> anyh
     )
     .await?;
 
-    let mut every = tokio::time::interval(uplink.interval());
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    every.tick().await;
     loop {
+        let wait = if health.hurried() {
+            uplink.retry()
+        } else {
+            uplink.interval()
+        };
         tokio::select! {
-            _ = every.tick() => {
+            () = tokio::time::sleep(wait) => {
                 let ok = uplink::reachable(&uplink.targets, uplink.timeout()).await;
-                let Some(now) = health.observe(ok) else { continue };
+                let Some(now) = health.observe(ok, std::time::Instant::now()) else { continue };
                 up = now;
                 daemon.uplink(up);
             }
