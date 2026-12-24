@@ -3,7 +3,7 @@
 
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read},
     os::fd::AsRawFd,
     os::unix::fs::OpenOptionsExt,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, bail};
 use tokio::io::{Interest, unix::AsyncFd};
 
-use crate::offload::{self, MAX_PACKET, VNET_HDR_LEN, VnetHdr};
+use crate::offload::{self, MAX_PACKET, VNET_HDR_LEN, VnetHdr, Writes};
 
 // The C libraries disagree on their type, hence the casts where they are used.
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
@@ -159,52 +159,56 @@ impl Tun {
     pub fn prepare(
         &self,
         packets: Vec<Vec<u8>>,
-        out: &mut Vec<(VnetHdr, Vec<u8>)>,
+        out: &mut Writes<Vec<u8>>,
         counters: &OffloadCounters,
     ) {
         if self.offload {
             let start = out.len();
             offload::coalesce(packets, out);
-            let joined = out[start..]
+            let joined = out
                 .iter()
+                .skip(start)
                 .filter(|(hdr, _)| hdr.gso_size != 0)
                 .count();
             counters.joined.fetch_add(joined as u64, Relaxed);
         } else {
-            out.extend(
-                packets
-                    .into_iter()
-                    .map(|packet| (VnetHdr::default(), packet)),
-            );
+            for packet in packets {
+                out.push(packet);
+            }
         }
     }
 
-    /// Write one packet, waiting while the kernel's queue is full.
-    pub async fn write(&self, hdr: &VnetHdr, packet: &[u8]) -> io::Result<()> {
-        if !self.offload {
-            return self
-                .fd
-                .async_io(Interest::WRITABLE, |mut file| {
-                    file.write(packet).map(|_| ())
-                })
-                .await;
-        }
+    /// Write one packet, made of `parts` in order, waiting while the kernel's queue is full. With
+    /// offload, `hdr` goes in front. The parts are gathered by the kernel, not copied here.
+    pub async fn write<'a>(
+        &self,
+        hdr: &VnetHdr,
+        parts: impl Iterator<Item = &'a [u8]>,
+    ) -> io::Result<()> {
         let hdr = hdr.to_bytes();
+        let mut slices: [&[u8]; 1 + offload::MOST_PARTS] = [&[]; 1 + offload::MOST_PARTS];
+        let mut n = 0;
+        if self.offload {
+            slices[0] = &hdr;
+            n = 1;
+        }
+        for part in parts {
+            if n == slices.len() {
+                return Err(io::Error::other("a packet of too many parts"));
+            }
+            slices[n] = part;
+            n += 1;
+        }
         self.fd
             .async_io(Interest::WRITABLE, |file| {
-                let parts = [
-                    libc::iovec {
-                        iov_base: hdr.as_ptr() as *mut _,
-                        iov_len: hdr.len(),
-                    },
-                    libc::iovec {
-                        iov_base: packet.as_ptr() as *mut _,
-                        iov_len: packet.len(),
-                    },
-                ];
-                // SAFETY: both buffers live through the call, and the kernel only reads them.
-                // The fd is open.
-                let rc = unsafe { libc::writev(file.as_raw_fd(), parts.as_ptr(), 2) };
+                let iovecs = slices.map(|part| libc::iovec {
+                    iov_base: part.as_ptr() as *mut _,
+                    iov_len: part.len(),
+                });
+                // SAFETY: the buffers of the first `n` iovecs are borrowed through the call, and
+                // the kernel only reads them. The fd is open.
+                let rc =
+                    unsafe { libc::writev(file.as_raw_fd(), iovecs.as_ptr(), n as libc::c_int) };
                 if rc < 0 {
                     Err(io::Error::last_os_error())
                 } else {
@@ -290,15 +294,16 @@ mod tests {
 
     /// Moves packets from one TUN device to the other, as the tunnel would, until dropped.
     async fn wire(from: Arc<Tun>, to: Arc<Tun>, counters: Arc<OffloadCounters>) {
-        let (mut batch, mut writes, mut big) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut batch, mut writes, mut big) = (Vec::new(), Writes::new(), Vec::new());
         loop {
             from.read_batch(&mut batch, 64, 1280, &counters, &mut big)
                 .await
                 .unwrap();
             to.prepare(std::mem::take(&mut batch), &mut writes, &counters);
-            for (hdr, packet) in writes.drain(..) {
-                to.write(&hdr, &packet).await.unwrap();
+            for (hdr, parts) in writes.iter() {
+                to.write(hdr, parts).await.unwrap();
             }
+            writes.clear();
         }
     }
 

@@ -150,43 +150,145 @@ fn split_tcp(hdr: VnetHdr, packet: &[u8], out: &mut Vec<Vec<u8>>) -> Result<(), 
     Ok(())
 }
 
+/// The most packets in one write: a joined packet is at most [`MAX_PACKET`] bytes, which is 64
+/// segments of a little over 1000 bytes.
+pub const MOST_PARTS: usize = 64;
+
+/// What to write to the kernel for a batch from the tailnet, in order: each write is a virtio
+/// header and one packet, or the first segment of a joined flow followed by the payloads of the
+/// others, which `writev` gathers without copying them. Kept between batches, so that it
+/// allocates nothing once it is big enough.
+pub struct Writes<P> {
+    writes: Vec<Write>,
+    packets: Vec<P>,
+    /// For each packet, the next one of the same write, or [`END`].
+    next: Vec<usize>,
+    /// The groups that [`coalesce`] is joining, kept for the room.
+    open: Vec<Group>,
+}
+
+struct Write {
+    hdr: VnetHdr,
+    first: usize,
+    /// How many bytes of each later packet are headers, left out of the write.
+    skip: usize,
+}
+
+const END: usize = usize::MAX;
+
+impl<P: AsRef<[u8]>> Writes<P> {
+    pub fn new() -> Self {
+        Self {
+            writes: Vec::new(),
+            packets: Vec::new(),
+            next: Vec::new(),
+            open: Vec::new(),
+        }
+    }
+
+    /// A write of `packet` as it is.
+    pub fn push(&mut self, packet: P) {
+        self.writes.push(Write {
+            hdr: VnetHdr::default(),
+            first: self.packets.len(),
+            skip: 0,
+        });
+        self.next.push(END);
+        self.packets.push(packet);
+    }
+
+    pub fn len(&self) -> usize {
+        self.writes.len()
+    }
+
+    /// The writes, each with its header and its parts in order.
+    pub fn iter(&self) -> impl Iterator<Item = (&VnetHdr, Parts<'_, P>)> {
+        self.writes.iter().map(|write| {
+            let parts = Parts {
+                writes: self,
+                at: write.first,
+                skip: 0,
+                later: write.skip,
+            };
+            (&write.hdr, parts)
+        })
+    }
+
+    /// Forgets the writes and drops their packets, keeping the room.
+    pub fn clear(&mut self) {
+        self.writes.clear();
+        self.packets.clear();
+        self.next.clear();
+    }
+
+    fn first(&self, write: usize) -> &[u8] {
+        self.packets[self.writes[write].first].as_ref()
+    }
+}
+
+/// The bytes of one write, part by part.
+pub struct Parts<'a, P> {
+    writes: &'a Writes<P>,
+    at: usize,
+    skip: usize,
+    later: usize,
+}
+
+impl<'a, P: AsRef<[u8]>> Iterator for Parts<'a, P> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        if self.at == END {
+            return None;
+        }
+        let part = &self.writes.packets[self.at].as_ref()[self.skip..];
+        self.at = self.writes.next[self.at];
+        self.skip = self.later;
+        Some(part)
+    }
+}
+
 /// Packets for the kernel, each with the header that says what it is: consecutive segments of a
-/// TCP flow in `packets` are joined into one, as the kernel's own receive offload would; others go
-/// as they are. Packets of one flow keep their order.
-pub fn coalesce(packets: Vec<Vec<u8>>, out: &mut Vec<(VnetHdr, Vec<u8>)>) {
-    let start = out.len();
-    let mut open: Vec<Group> = Vec::new();
+/// TCP flow in `packets` are joined into one write, as the kernel's own receive offload would join
+/// them; others go as they are. Packets of one flow keep their order. Payloads are not copied:
+/// only the first segment's headers are changed, in place.
+pub fn coalesce<P: AsRef<[u8]> + AsMut<[u8]>>(
+    packets: impl IntoIterator<Item = P>,
+    out: &mut Writes<P>,
+) {
+    let mut open = std::mem::take(&mut out.open);
     for packet in packets {
-        let Some(segment) = Segment::of(&packet) else {
+        let bytes = packet.as_ref();
+        let Some(segment) = Segment::of(bytes) else {
             // A packet of a flow that is being joined could overtake it; the flow's next segment
             // starts a new packet instead.
-            if let Some(flow) = Segment::flow_of(&packet)
+            if let Some(flow) = Segment::flow_of(bytes)
                 && let Some(index) = open
                     .iter()
-                    .position(|group| same_flow(&out[group.at].1, group.l4, &packet, flow))
+                    .position(|group| same_flow(out.first(group.write), group.l4, bytes, flow))
             {
                 finish(out, open.swap_remove(index));
             }
-            out.push((VnetHdr::default(), packet));
+            out.push(packet);
             continue;
         };
+        let pushed = bytes[segment.l4 + 13] & PSH != 0;
         let joined = open
             .iter()
-            .position(|group| same_flow(&out[group.at].1, group.l4, &packet, segment.l4));
+            .position(|group| same_flow(out.first(group.write), group.l4, bytes, segment.l4));
         if let Some(index) = joined {
             let group = &mut open[index];
-            let (_, first) = &mut out[group.at];
-            if group.takes(first, &packet, &segment) {
-                if group.count == 1 {
-                    first.reserve(MAX_PACKET - first.len());
-                }
-                first.extend_from_slice(&packet[segment.hdrs..]);
+            if group.takes(out.first(group.write), bytes, &segment) {
+                let at = out.packets.len();
+                out.next[group.last] = at;
+                out.next.push(END);
+                out.packets.push(packet);
+                group.last = at;
                 group.count += 1;
+                group.len += segment.len;
                 group.next_seq = segment.seq.wrapping_add(segment.len as u32);
-                if packet[segment.l4 + 13] & PSH != 0 {
-                    first[group.l4 + 13] |= PSH;
-                }
-                if packet[segment.l4 + 13] & PSH != 0 || segment.len < group.segment_len {
+                group.pushed |= pushed;
+                if pushed || segment.len < group.segment_len || group.count == MOST_PARTS {
                     finish(out, open.swap_remove(index));
                 }
                 continue;
@@ -194,23 +296,25 @@ pub fn coalesce(packets: Vec<Vec<u8>>, out: &mut Vec<(VnetHdr, Vec<u8>)>) {
             finish(out, open.swap_remove(index));
         }
         let group = Group {
-            at: out.len(),
+            write: out.len(),
+            last: out.packets.len(),
             l4: segment.l4,
             hdrs: segment.hdrs,
             segment_len: segment.len,
+            len: bytes.len(),
             next_seq: segment.seq.wrapping_add(segment.len as u32),
             count: 1,
+            pushed,
         };
-        let pushed = packet[segment.l4 + 13] & PSH != 0;
-        out.push((VnetHdr::default(), packet));
+        out.push(packet);
         if !pushed {
             open.push(group);
         }
     }
-    for group in open {
+    for group in open.drain(..) {
         finish(out, group);
     }
-    debug_assert!(out[start..].iter().all(|(_, p)| p.len() <= MAX_PACKET));
+    out.open = open;
 }
 
 /// A data segment of TCP that may be joined to others: no IP options or fragments, only ACK and
@@ -263,14 +367,21 @@ impl Segment {
     }
 }
 
-/// Segments being joined into the packet at `out[at]`, whose headers are still the first one's.
+/// Segments being joined into one write, `out.writes[write]`, whose headers are still the first
+/// one's.
 struct Group {
-    at: usize,
+    write: usize,
+    /// The packet that ends it so far.
+    last: usize,
     l4: usize,
     hdrs: usize,
     segment_len: usize,
+    /// Of the joined packet, headers included.
+    len: usize,
     next_seq: u32,
     count: usize,
+    /// Whether a later segment had PSH, which the joined packet then has.
+    pushed: bool,
 }
 
 impl Group {
@@ -280,7 +391,7 @@ impl Group {
         if segment.hdrs != self.hdrs
             || segment.seq != self.next_seq
             || segment.len > self.segment_len
-            || first.len() + segment.len > MAX_PACKET
+            || self.len + segment.len > MAX_PACKET
         {
             return false;
         }
@@ -313,23 +424,28 @@ fn same_flow(first: &[u8], l4: usize, packet: &[u8], packet_l4: usize) -> bool {
 }
 
 /// Gives a joined packet its lengths, and the header that tells the kernel how to cut it again.
-fn finish(out: &mut [(VnetHdr, Vec<u8>)], group: Group) {
+fn finish<P: AsRef<[u8]> + AsMut<[u8]>>(out: &mut Writes<P>, group: Group) {
     if group.count == 1 {
         return;
     }
-    let (hdr, packet) = &mut out[group.at];
+    let write = &mut out.writes[group.write];
+    let packet = out.packets[write.first].as_mut();
     let l4 = group.l4;
-    let len = packet.len();
+    let len = group.len;
     if l4 == 20 {
         packet[2..4].copy_from_slice(&(len as u16).to_be_bytes());
         ipv4_checksum(packet);
     } else {
         packet[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
     }
+    if group.pushed {
+        packet[l4 + 13] |= PSH;
+    }
     // The kernel finishes the checksum from the pseudo-header's sum, as it does for its own.
-    let partial = fold(pseudo_header(packet, l4));
+    let partial = fold(pseudo_header_of(packet, len - l4));
     packet[l4 + 16..l4 + 18].copy_from_slice(&partial.to_be_bytes());
-    *hdr = VnetHdr {
+    write.skip = group.hdrs;
+    write.hdr = VnetHdr {
         flags: NEEDS_CSUM,
         gso_type: if l4 == 20 { GSO_TCPV4 } else { GSO_TCPV6 },
         hdr_len: group.hdrs as u16,
@@ -339,14 +455,18 @@ fn finish(out: &mut [(VnetHdr, Vec<u8>)], group: Group) {
     };
 }
 
-/// The sum of TCP's pseudo-header for the TCP segment at `l4` to the end of `packet`.
 fn pseudo_header(packet: &[u8], l4: usize) -> u64 {
+    pseudo_header_of(packet, packet.len() - l4)
+}
+
+/// The sum of TCP's pseudo-header for a segment of `tcp_len` bytes, headers included.
+fn pseudo_header_of(packet: &[u8], tcp_len: usize) -> u64 {
     let addresses = if packet[0] >> 4 == 4 {
         &packet[12..20]
     } else {
         &packet[8..40]
     };
-    sum(u64::from(TCP) + (packet.len() - l4) as u64, addresses)
+    sum(u64::from(TCP) + tcp_len as u64, addresses)
 }
 
 fn ipv4_checksum(packet: &mut [u8]) {
@@ -383,6 +503,15 @@ fn fold(mut acc: u64) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `coalesce` writes, each write's parts put together as the kernel gets them.
+    fn joined(packets: Vec<Vec<u8>>) -> Vec<(VnetHdr, Vec<u8>)> {
+        let mut out = Writes::new();
+        coalesce(packets, &mut out);
+        out.iter()
+            .map(|(hdr, parts)| (*hdr, parts.flatten().copied().collect()))
+            .collect()
+    }
 
     /// Checks a TCP checksum the long way, word by word, apart from the code above.
     fn tcp_checksum_ok(packet: &[u8]) -> bool {
@@ -491,8 +620,7 @@ mod tests {
                 .collect();
             *originals.last_mut().unwrap() =
                 segment(v6, 1000 + 5 * 1208, &payload[5 * 1208..], ACK | PSH);
-            let mut out = Vec::new();
-            coalesce(originals.clone(), &mut out);
+            let mut out = joined(originals.clone());
             assert_eq!(out.len(), 1, "v6 {v6}: all six joined");
             let (hdr, joined) = out.pop().unwrap();
             assert_eq!(hdr.gso_size, 1208);
@@ -544,8 +672,7 @@ mod tests {
             ("a longer segment", longer),
             ("UDP", udp),
         ] {
-            let mut out = Vec::new();
-            coalesce(vec![a.clone(), second.clone()], &mut out);
+            let out = joined(vec![a.clone(), second.clone()]);
             assert_eq!(out.len(), 2, "{what}");
             assert_eq!(out[0], (VnetHdr::default(), a.clone()), "{what}");
             assert_eq!(out[1], (VnetHdr::default(), second), "{what}");
@@ -553,8 +680,7 @@ mod tests {
         // A FIN after a segment of its flow doesn't let the next one overtake it.
         fin[13 + 20] = ACK | FIN;
         let next = segment(false, 201, &data(100), ACK);
-        let mut out = Vec::new();
-        coalesce(vec![a.clone(), fin.clone(), next.clone()], &mut out);
+        let out = joined(vec![a.clone(), fin.clone(), next.clone()]);
         assert_eq!(
             out.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>(),
             [a, fin, next]
@@ -583,8 +709,7 @@ mod tests {
                     vec![bad.clone(), next.clone()],
                     vec![first.clone(), bad.clone(), next.clone()],
                 ] {
-                    let mut out = Vec::new();
-                    coalesce(packets.clone(), &mut out);
+                    let out = joined(packets.clone());
                     assert_eq!(out.len(), packets.len(), "{what}, v6 {v6}");
                     for ((hdr, packet), sent) in out.iter().zip(&packets) {
                         assert_eq!((hdr, packet), (&VnetHdr::default(), sent), "{what}");
@@ -612,8 +737,7 @@ mod tests {
             segment(false, 201, &data(50), ACK),
             segment(false, 251, &data(100), ACK),
         ];
-        let mut out = Vec::new();
-        coalesce(packets, &mut out);
+        let out = joined(packets);
         let sizes: Vec<_> = out
             .iter()
             .map(|(h, p)| (h.gso_size, p.len() - 52))
@@ -622,13 +746,49 @@ mod tests {
         assert_eq!(sizes, [(100, 250), (100, 200), (0, 100)]);
     }
 
+    /// Joining copies no payload and allocates nothing once `Writes` has room: each later part is
+    /// the received packet's own bytes.
+    #[test]
+    fn joining_copies_and_allocates_nothing() {
+        let batch = |n: u32| -> Vec<Vec<u8>> {
+            (0..n)
+                .map(|i| segment(i % 2 == 1, 1 + i / 2 * 1200, &data(1200), ACK))
+                .collect()
+        };
+        let mut out = Writes::new();
+        // The first batch makes the room.
+        coalesce(batch(64), &mut out);
+        out.clear();
+        let packets = batch(64);
+        let payloads: Vec<*const u8> = packets.iter().map(|p| p.as_ptr()).collect();
+        let made = crate::testing::allocations_in(|| coalesce(packets, &mut out));
+        assert_eq!(made, 0, "allocations while joining");
+        // Two flows, v4 and v6, each joined into one write.
+        assert_eq!(out.len(), 2);
+        let mut seen = Vec::new();
+        for (hdr, parts) in out.iter() {
+            assert_eq!(hdr.gso_size, 1200);
+            for part in parts {
+                let at = payloads
+                    .iter()
+                    .position(|&p| part.as_ptr() >= p && part.as_ptr() < p.wrapping_add(1300));
+                assert!(at.is_some(), "a part that is not in a received packet");
+                seen.push(at);
+            }
+        }
+        assert_eq!(
+            seen.len(),
+            64,
+            "each packet written once, from where it arrived"
+        );
+    }
+
     #[test]
     fn joined_packets_stay_within_the_largest_ip_packet() {
         let packets: Vec<_> = (0..80)
             .map(|i| segment(false, 1 + i * 1208, &data(1208), ACK))
             .collect();
-        let mut out = Vec::new();
-        coalesce(packets, &mut out);
+        let out = joined(packets);
         assert!(out.len() >= 2);
         assert!(out.iter().all(|(_, p)| p.len() <= MAX_PACKET));
         let total: usize = out.iter().map(|(_, p)| p.len() - 52).sum();

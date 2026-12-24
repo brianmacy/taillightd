@@ -49,6 +49,7 @@ const _: () = assert!(
 );
 
 #[cfg(target_env = "musl")]
+#[cfg(not(test))]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

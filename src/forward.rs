@@ -45,19 +45,20 @@ pub async fn tailnet_to_tun(
     mut receiver: PacketReceiver,
     counters: Arc<Counters>,
 ) -> anyhow::Result<()> {
-    let mut writes = Vec::new();
+    let mut writes = crate::offload::Writes::new();
     while let Some(batch) = receiver.recv().await {
         counters.from_tailnet.fetch_add(batch.len() as u64, Relaxed);
         tun.prepare(batch, &mut writes, &counters.offload);
-        for (hdr, packet) in writes.drain(..) {
+        for (hdr, parts) in writes.iter() {
             // A packet the kernel refuses (no route, a bad header) is dropped, as a router
             // would; the next one may well pass.
-            if let Err(e) = tun.write(&hdr, &packet).await
+            if let Err(e) = tun.write(hdr, parts).await
                 && counters.write_errors.fetch_add(1, Relaxed) == 0
             {
                 tracing::warn!(error = %e, "the kernel refused a packet; counting the rest");
             }
         }
+        writes.clear();
     }
     anyhow::bail!("the device stopped delivering packets")
 }

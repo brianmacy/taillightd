@@ -97,3 +97,61 @@ impl Drop for FilesFull {
         );
     }
 }
+
+/// The allocator of the tests: the system's, counting each thread's allocations so
+/// that a test can show that code allocates nothing.
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+struct Counting;
+
+thread_local! {
+    static ALLOCATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn counted() {
+    // Not while the thread's storage is gone, at its end.
+    _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
+}
+
+// SAFETY: every call goes to the system allocator unchanged; counting allocates nothing.
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        counted();
+        // SAFETY: as the caller promised for this call.
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        counted();
+        // SAFETY: as the caller promised for this call.
+        unsafe { std::alloc::System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        counted();
+        // SAFETY: as the caller promised for this call.
+        unsafe { std::alloc::System.realloc(ptr, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        // SAFETY: as the caller promised for this call.
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+}
+
+/// How many allocations (and reallocations) `f` made on this thread.
+pub fn allocations_in(f: impl FnOnce()) -> u64 {
+    let before = ALLOCATIONS.with(|n| n.get());
+    f();
+    ALLOCATIONS.with(|n| n.get()) - before
+}
+
+#[test]
+fn allocations_are_counted() {
+    assert_eq!(
+        allocations_in(|| drop(std::hint::black_box(vec![1u8; 10]))),
+        1
+    );
+    assert_eq!(allocations_in(|| ()), 0);
+}
