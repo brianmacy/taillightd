@@ -63,25 +63,42 @@ impl VnetHdr {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Malformed(pub &'static str);
 
+/// Where packets for the tailnet are written: each in a buffer of its own, which is sent as it
+/// is. The tunnel's buffers have room around the packet for its header and tag, so that nothing
+/// is copied again.
+pub trait Buffers {
+    type Packet: AsMut<[u8]>;
+
+    /// A buffer of `len` bytes, whatever they are: all of them are written.
+    fn get(&mut self, len: usize) -> Self::Packet;
+}
+
 /// Turns what the kernel read out into packets for the tailnet: the segments of a TCP packet
-/// that it left to be cut, and checksums that it left to be done.
-pub fn split(hdr: VnetHdr, packet: &[u8], out: &mut Vec<Vec<u8>>) -> Result<(), Malformed> {
+/// that it left to be cut, and checksums that it left to be done. Each byte is copied once,
+/// into the buffer that is sent, and the TCP checksum is summed in the same pass.
+pub fn split<B: Buffers>(
+    hdr: VnetHdr,
+    packet: &[u8],
+    buffers: &mut B,
+    out: &mut Vec<B::Packet>,
+) -> Result<(), Malformed> {
     match hdr.gso_type & !GSO_ECN {
         GSO_NONE => {
-            let mut packet = packet.to_vec();
+            let mut copy = buffers.get(packet.len());
+            let bytes = copy.as_mut();
+            bytes.copy_from_slice(packet);
             if hdr.flags & NEEDS_CSUM != 0 {
                 let (start, offset) = (usize::from(hdr.csum_start), usize::from(hdr.csum_offset));
-                finish_checksum(&mut packet, start, offset)?;
+                finish_checksum(bytes, start, offset)?;
             }
-            out.push(packet);
+            out.push(copy);
             Ok(())
         }
-        GSO_TCPV4 | GSO_TCPV6 => split_tcp(hdr, packet, out),
+        GSO_TCPV4 | GSO_TCPV6 => split_tcp(hdr, packet, buffers, out),
         _ => Err(Malformed("a kind of segmentation that was not offered")),
     }
 }
 
-/// Finishes a checksum that the kernel started: the field holds the pseudo-header's sum.
 fn finish_checksum(packet: &mut [u8], start: usize, offset: usize) -> Result<(), Malformed> {
     let at = start + offset;
     if at + 2 > packet.len() {
@@ -96,7 +113,12 @@ fn finish_checksum(packet: &mut [u8], start: usize, offset: usize) -> Result<(),
     Ok(())
 }
 
-fn split_tcp(hdr: VnetHdr, packet: &[u8], out: &mut Vec<Vec<u8>>) -> Result<(), Malformed> {
+fn split_tcp<B: Buffers>(
+    hdr: VnetHdr,
+    packet: &[u8],
+    buffers: &mut B,
+    out: &mut Vec<B::Packet>,
+) -> Result<(), Malformed> {
     let l4 = usize::from(hdr.csum_start);
     if l4 < 20 || packet.len() < l4 + 20 {
         return Err(Malformed("too short for TCP"));
@@ -121,14 +143,14 @@ fn split_tcp(hdr: VnetHdr, packet: &[u8], out: &mut Vec<Vec<u8>>) -> Result<(), 
         let chunk = payload
             .get(i * mss..payload.len().min((i + 1) * mss))
             .unwrap_or(&[]);
-        let mut segment = Vec::with_capacity(hdrs + chunk.len());
-        segment.extend_from_slice(&packet[..hdrs]);
-        segment.extend_from_slice(chunk);
-        let len = segment.len();
+        let len = hdrs + chunk.len();
+        let mut buffer = buffers.get(len);
+        let segment = buffer.as_mut();
+        segment[..hdrs].copy_from_slice(&packet[..hdrs]);
         if v4 {
             segment[2..4].copy_from_slice(&(len as u16).to_be_bytes());
             segment[4..6].copy_from_slice(&id.wrapping_add(i as u16).to_be_bytes());
-            ipv4_checksum(&mut segment);
+            ipv4_checksum(segment);
         } else {
             segment[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
         }
@@ -143,9 +165,11 @@ fn split_tcp(hdr: VnetHdr, packet: &[u8], out: &mut Vec<Vec<u8>>) -> Result<(), 
         }
         segment[l4 + 13] = flags;
         segment[l4 + 16..l4 + 18].fill(0);
-        let tcp = !fold(sum(pseudo_header(&segment, l4), &segment[l4..]));
+        // The TCP header is a whole number of words, so the payload's words line up.
+        let headers = sum(pseudo_header_of(segment, len - l4), &segment[l4..hdrs]);
+        let tcp = !fold(copy_and_sum(&mut segment[hdrs..], chunk, headers));
         segment[l4 + 16..l4 + 18].copy_from_slice(&tcp.to_be_bytes());
-        out.push(segment);
+        out.push(buffer);
     }
     Ok(())
 }
@@ -478,6 +502,20 @@ fn ipv4_checksum(packet: &mut [u8]) {
 
 /// RFC 1071's sum, of big-endian 16-bit words, not yet folded. It is taken four bytes at a
 /// time: folded, the sum of 32-bit words is the same.
+/// Copies `from` into `to`, of the same length, and adds its 16-bit words to `acc` as [`sum`]
+/// does: one pass over the bytes instead of two.
+fn copy_and_sum(to: &mut [u8], from: &[u8], mut acc: u64) -> u64 {
+    let (to_words, to_rest) = to.as_chunks_mut::<8>();
+    let (words, rest) = from.as_chunks::<8>();
+    for (to, word) in to_words.iter_mut().zip(words) {
+        *to = *word;
+        let word = u64::from_be_bytes(*word);
+        acc += (word >> 32) + (word & 0xffff_ffff);
+    }
+    to_rest.copy_from_slice(rest);
+    sum(acc, rest)
+}
+
 fn sum(mut acc: u64, data: &[u8]) -> u64 {
     let (words, rest) = data.as_chunks::<4>();
     for word in words {
@@ -503,6 +541,17 @@ fn fold(mut acc: u64) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// New buffers, as the program has until the tunnel gives its own.
+    struct Fresh;
+
+    impl Buffers for Fresh {
+        type Packet = Vec<u8>;
+
+        fn get(&mut self, len: usize) -> Vec<u8> {
+            vec![0; len]
+        }
+    }
 
     /// What `coalesce` writes, each write's parts put together as the kernel gets them.
     fn joined(packets: Vec<Vec<u8>>) -> Vec<(VnetHdr, Vec<u8>)> {
@@ -636,7 +685,7 @@ mod tests {
             // And cut again as the kernel hands it over, it is the segments it was made of (but
             // for the IP ID, which the kernel counts up from the first one's).
             let mut cut = Vec::new();
-            split(hdr, &joined, &mut cut).unwrap();
+            split(hdr, &joined, &mut Fresh, &mut cut).unwrap();
             assert_eq!(cut.len(), originals.len());
             for (i, (cut, original)) in cut.iter().zip(&originals).enumerate() {
                 assert!(tcp_checksum_ok(cut), "segment {i}");
@@ -784,6 +833,62 @@ mod tests {
     }
 
     #[test]
+    fn copying_sums_as_summing_does() {
+        let from = data(77);
+        for len in 0..from.len() {
+            let mut to = vec![0; len];
+            assert_eq!(
+                copy_and_sum(&mut to, &from[..len], 5),
+                sum(5, &from[..len]),
+                "{len}"
+            );
+            assert_eq!(to, from[..len], "{len}");
+        }
+    }
+
+    /// Buffers made before, as the tunnel's pool hands them out, counting what is asked for.
+    struct Pool(Vec<Vec<u8>>, usize);
+
+    impl Buffers for Pool {
+        type Packet = Vec<u8>;
+
+        fn get(&mut self, len: usize) -> Vec<u8> {
+            self.1 += 1;
+            let mut buffer = self.0.pop().expect("a buffer in the pool");
+            buffer.truncate(len);
+            buffer
+        }
+    }
+
+    /// A 64 KiB packet from the kernel is cut into its segments with one buffer each, from the
+    /// tunnel, and no other allocation: the bytes go straight to where they are sent from.
+    #[test]
+    fn cutting_allocates_nothing_but_the_segments() {
+        for v6 in [false, true] {
+            let payload = data(1208 * 50);
+            let first = segment(v6, 1, &payload[..1208], ACK);
+            let mut whole = first[..first.len() - 1208].to_vec();
+            whole.extend_from_slice(&payload);
+            let hdr = VnetHdr {
+                flags: NEEDS_CSUM,
+                gso_type: if v6 { GSO_TCPV6 } else { GSO_TCPV4 },
+                hdr_len: (first.len() - 1208) as u16,
+                gso_size: 1208,
+                csum_start: if v6 { 40 } else { 20 },
+                csum_offset: 16,
+            };
+            let mut pool = Pool((0..50).map(|_| vec![0; 1400]).collect(), 0);
+            let mut out = Vec::with_capacity(50);
+            let made = crate::testing::allocations_in(|| {
+                split(hdr, &whole, &mut pool, &mut out).unwrap();
+            });
+            assert_eq!(made, 0, "v6 {v6}: allocations while cutting");
+            assert_eq!((pool.1, out.len()), (50, 50), "v6 {v6}");
+            assert!(out.iter().all(|s| tcp_checksum_ok(s)), "v6 {v6}");
+        }
+    }
+
+    #[test]
     fn joined_packets_stay_within_the_largest_ip_packet() {
         let packets: Vec<_> = (0..80)
             .map(|i| segment(false, 1 + i * 1208, &data(1208), ACK))
@@ -808,7 +913,7 @@ mod tests {
             ..Default::default()
         };
         let mut out = Vec::new();
-        split(hdr, &packet, &mut out).unwrap();
+        split(hdr, &packet, &mut Fresh, &mut out).unwrap();
         assert_eq!(out, [right]);
     }
 
@@ -842,15 +947,18 @@ mod tests {
                 ..tcp4
             },
         ] {
-            assert!(split(hdr, &packet, &mut out).is_err(), "{hdr:?}");
+            assert!(
+                split(hdr, &packet, &mut Fresh, &mut out).is_err(),
+                "{hdr:?}"
+            );
         }
-        assert!(split(tcp4, &packet[..30], &mut out).is_err());
+        assert!(split(tcp4, &packet[..30], &mut Fresh, &mut out).is_err());
         let none = VnetHdr {
             gso_type: GSO_NONE,
             csum_offset: 4000,
             ..tcp4
         };
-        assert!(split(none, &packet, &mut out).is_err());
+        assert!(split(none, &packet, &mut Fresh, &mut out).is_err());
         assert!(out.is_empty());
         split(
             VnetHdr {
@@ -858,6 +966,7 @@ mod tests {
                 ..tcp4
             },
             &packet,
+            &mut Fresh,
             &mut out,
         )
         .unwrap();

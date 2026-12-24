@@ -221,13 +221,26 @@ impl Tun {
 
 /// Cuts what one read with offload returned into packets for the tunnel; drops and counts what
 /// isn't what its header says.
+/// Buffers for the tunnel's `PacketSender`, which takes bytes and copies them into its own: a new
+/// one each time. Its own buffers, with room for the tunnel's header and tag, replace these once
+/// it takes them.
+struct Fresh;
+
+impl offload::Buffers for Fresh {
+    type Packet = Vec<u8>;
+
+    fn get(&mut self, len: usize) -> Vec<u8> {
+        vec![0; len]
+    }
+}
+
 fn cut(read: &[u8], batch: &mut Vec<Vec<u8>>, counters: &OffloadCounters) {
     let result = match VnetHdr::parse(read) {
         Some(hdr) => {
             if hdr.gso_type != 0 {
                 counters.cut.fetch_add(1, Relaxed);
             }
-            offload::split(hdr, &read[VNET_HDR_LEN..], batch)
+            offload::split(hdr, &read[VNET_HDR_LEN..], &mut Fresh, batch)
         }
         None => Err(offload::Malformed("shorter than its header")),
     };
