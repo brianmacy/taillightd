@@ -20,6 +20,7 @@ const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
 const IFF_TUN: libc::c_short = 0x0001;
 const IFF_NO_PI: libc::c_short = 0x1000;
 const IFF_VNET_HDR: libc::c_short = 0x4000;
+const IFF_MULTI_QUEUE: libc::c_short = 0x0100;
 const TUN_F_CSUM: libc::c_uint = 0x01;
 const TUN_F_TSO4: libc::c_uint = 0x02;
 const TUN_F_TSO6: libc::c_uint = 0x04;
@@ -54,11 +55,40 @@ impl Tun {
     /// Create the interface, or attach to it if it is left from an earlier run. With `offload`,
     /// asks the kernel for segmentation offload, and goes without it if it refuses.
     pub fn open(name: &str, offload: bool) -> anyhow::Result<Self> {
+        Self::first(name, offload, false)
+    }
+
+    /// As [`Self::open`], with `queues` queues: the kernel spreads the flows that it hands over
+    /// among them, and each is read on its own. One queue where the kernel can't have several
+    /// (an older kernel, or the interface left from an earlier run with one).
+    pub fn open_queues(name: &str, offload: bool, queues: usize) -> anyhow::Result<Vec<Self>> {
+        if queues > 1 {
+            let all = Self::first(name, offload, true).and_then(|first| {
+                let offload = first.offload;
+                let mut all = vec![first];
+                for _ in 1..queues {
+                    all.push(Self::open_with(name, offload, true)?);
+                }
+                Ok(all)
+            });
+            match all {
+                Ok(all) => {
+                    tracing::info!(tun = name, queues, "queues");
+                    return Ok(all);
+                }
+                // Closing the queues opened takes the interface away, and it is made again.
+                Err(e) => tracing::warn!(tun = name, error = %format!("{e:#}"), "one queue"),
+            }
+        }
+        Ok(vec![Self::open(name, offload)?])
+    }
+
+    fn first(name: &str, offload: bool, queues: bool) -> anyhow::Result<Self> {
         if name.is_empty() || name.len() >= libc::IFNAMSIZ {
             bail!("bad interface name {name:?}");
         }
         if offload {
-            match Self::open_with(name, true) {
+            match Self::open_with(name, true, queues) {
                 Ok(tun) => {
                     tracing::info!(tun = name, "segmentation offload on");
                     return Ok(tun);
@@ -68,10 +98,10 @@ impl Tun {
                 }
             }
         }
-        Self::open_with(name, false)
+        Self::open_with(name, false, queues)
     }
 
-    fn open_with(name: &str, offload: bool) -> anyhow::Result<Self> {
+    fn open_with(name: &str, offload: bool, queues: bool) -> anyhow::Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -80,7 +110,10 @@ impl Tun {
             .context("opening /dev/net/tun")?;
         let mut req = IfReq {
             name: [0; libc::IFNAMSIZ],
-            flags: IFF_TUN | IFF_NO_PI | if offload { IFF_VNET_HDR } else { 0 },
+            flags: IFF_TUN
+                | IFF_NO_PI
+                | if offload { IFF_VNET_HDR } else { 0 }
+                | if queues { IFF_MULTI_QUEUE } else { 0 },
             _pad: [0; 22],
         };
         req.name[..name.len()].copy_from_slice(name.as_bytes());
@@ -345,11 +378,16 @@ mod tests {
 
     /// TCP through two TUN devices joined by the code above, each with or without offload, both
     /// ways, over IPv4 and IPv6. The kernel at each end checks what it is handed. The far end is
-    /// a thread in a network namespace of its own.
-    fn across(offload_here: bool, offload_there: bool) -> (u64, u64) {
+    /// a thread in a network namespace of its own. This end has `queues` queues.
+    fn across(offload_here: bool, offload_there: bool, queues: usize) -> (u64, u64) {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _in = rt.enter();
-        let here = Arc::new(Tun::open("tla", offload_here).unwrap());
+        let here: Vec<Arc<Tun>> = Tun::open_queues("tla", offload_here, queues)
+            .unwrap()
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        assert_eq!(here.len(), queues);
         configure("tla", 1, 2);
         let handle = rt.handle().clone();
         let (ready, there) = std::sync::mpsc::channel();
@@ -369,21 +407,22 @@ mod tests {
             }
         });
         let there = there.recv().unwrap();
-        assert_eq!(
-            (here.offload(), there.offload()),
-            (offload_here, offload_there)
-        );
+        assert!(here.iter().all(|queue| queue.offload() == offload_here));
+        assert_eq!(there.offload(), offload_there);
         let counters = Arc::new(OffloadCounters::default());
-        let a = rt.spawn(wire(here.clone(), there.clone(), counters.clone()));
-        let b = rt.spawn(wire(there, here, counters.clone()));
+        // Each of this end's queues is read on its own, as the program does; one writes.
+        let mut wires: Vec<_> = here
+            .iter()
+            .map(|queue| rt.spawn(wire(queue.clone(), there.clone(), counters.clone())))
+            .collect();
+        wires.push(rt.spawn(wire(there, here[0].clone(), counters.clone())));
         for address in ADDRESSES {
             let address: SocketAddr = address.parse().unwrap();
             send(TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap());
             receive(TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap());
         }
         peer.join().unwrap();
-        a.abort();
-        b.abort();
+        wires.iter().for_each(|wire| wire.abort());
         assert_eq!(counters.dropped.load(Relaxed), 0);
         (counters.cut.load(Relaxed), counters.joined.load(Relaxed))
     }
@@ -395,9 +434,10 @@ mod tests {
             return;
         }
         ip("link set lo up");
-        for (here, there) in [(true, true), (true, false), (false, true), (false, false)] {
-            let (cut, joined) = across(here, there);
-            println!("offload {here}/{there}: {cut} cut, {joined} joined");
+        let ways = [(true, true), (true, false), (false, true), (false, false)];
+        for ((here, there), queues) in ways.into_iter().zip([1, 4, 1, 4]) {
+            let (cut, joined) = across(here, there, queues);
+            println!("offload {here}/{there}, {queues} queues: {cut} cut, {joined} joined");
             // Large packets come from a kernel with offload, and are joined for one with it.
             assert_eq!(cut > 0, here || there, "offload {here}/{there}: {cut} cut");
             assert_eq!(

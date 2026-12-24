@@ -242,6 +242,10 @@ pub struct Tun {
     /// Segmentation offload: the kernel hands over and takes TCP in packets of up to 64 KiB.
     #[serde(default = "yes")]
     pub offload: bool,
+    /// Queues of the TUN device, each read on its own task; left out, one per two cores, from
+    /// one on a machine of up to two cores to eight.
+    #[serde(default)]
+    pub queues: Option<usize>,
 }
 
 impl Tun {
@@ -252,6 +256,14 @@ impl Tun {
     fn default_mtu() -> u16 {
         1280
     }
+
+    /// How many queues to open, `queues` or one per two cores.
+    pub fn queues(&self) -> usize {
+        self.queues.unwrap_or_else(|| {
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            if cores <= 2 { 1 } else { (cores / 2).min(8) }
+        })
+    }
 }
 
 impl Default for Tun {
@@ -260,6 +272,7 @@ impl Default for Tun {
             name: Self::default_name(),
             mtu: Self::default_mtu(),
             offload: true,
+            queues: None,
         }
     }
 }
@@ -296,6 +309,9 @@ impl Config {
             bail!("tun.name must be 1 to 15 characters");
         }
         // IPv6 needs at least 1280 bytes; more than Tailscale's own path can carry is lost.
+        if self.tun.queues.is_some_and(|n| !(1..=16).contains(&n)) {
+            bail!("tun.queues must be between 1 and 16");
+        }
         if !(1280..=1500).contains(&self.tun.mtu) {
             bail!("tun.mtu must be between 1280 and 1500");
         }

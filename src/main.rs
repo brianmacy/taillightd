@@ -474,11 +474,19 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
     let counters = daemon.counters.clone();
     daemon.problem(None);
     let mtu = usize::from(config.tun.mtu);
-    let offload = tun.offload();
-    // Both directions on this task: on a small machine, handing packets between threads
-    // costs more than it gains (measured in the bench, ADR 0001).
-    let up = forward::tun_to_tailnet(tun.clone(), tunnel.sender, mtu, counters.clone());
-    let down = forward::tailnet_to_tun(tun, tunnel.receiver, counters.clone());
+    let offload = tun[0].offload();
+    let queues = tun.len();
+    // Each queue's packets to the tailnet on a task of its own, and those from it on another, so
+    // that neither direction waits on the other and the flows that the kernel spreads among the
+    // queues are cut on several cores.
+    let mut directions = tokio::task::JoinSet::new();
+    for queue in &tun {
+        let up =
+            forward::tun_to_tailnet(queue.clone(), tunnel.sender.clone(), mtu, counters.clone());
+        directions.spawn(async move { up.await.context("tun to tailnet") });
+    }
+    let down = forward::tailnet_to_tun(tun[0].clone(), tunnel.receiver, counters.clone());
+    directions.spawn(async move { down.await.context("tailnet to tun") });
     let report = async {
         let mut every = tokio::time::interval(Duration::from_secs(60));
         every.tick().await;
@@ -495,10 +503,9 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
             );
         }
     };
-    tracing::info!(tun = %config.tun.name, offload, "forwarding");
+    tracing::info!(tun = %config.tun.name, offload, queues, "forwarding");
     tokio::select! {
-        result = up => result.context("tun to tailnet"),
-        result = down => result.context("tailnet to tun"),
+        Some(result) = directions.join_next() => result.context("a packet direction")?,
         result = watch_uplink(config, device, daemon) => result.context("watching the uplink"),
         result = peer_api => result.context("the peer api"),
         result = keep_rules(config, kept, daemon) => result.context("keeping the firewall rules"),
@@ -511,8 +518,11 @@ async fn set_up_forwarding(
     config: &Config,
     v4: std::net::Ipv4Addr,
     v6: std::net::Ipv6Addr,
-) -> anyhow::Result<(Arc<tun::Tun>, Option<(firewall::Rules, String)>)> {
-    let tun = Arc::new(tun::Tun::open(&config.tun.name, config.tun.offload)?);
+) -> anyhow::Result<(Vec<Arc<tun::Tun>>, Option<(firewall::Rules, String)>)> {
+    let tun = tun::Tun::open_queues(&config.tun.name, config.tun.offload, config.tun.queues())?
+        .into_iter()
+        .map(Arc::new)
+        .collect();
     host::configure(&config.tun.name, config.tun.mtu, v4, v6).await?;
     Ok((tun, set_up_firewall(config, v4, v6).await?))
 }

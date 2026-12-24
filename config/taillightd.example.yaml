@@ -44,6 +44,10 @@ tun:
   # the tunnel, and takes them back joined. It saves most of the work per packet. Without it, or
   # where the kernel refuses it, each packet goes on its own.
   offload: true
+  # Queues of the TUN device: the kernel spreads the flows among them, and each is read on a task
+  # of its own, so that several cores cut packets. Left out, one per two cores (one on a machine
+  # of up to two cores, at most eight). Where the kernel can't have several, one.
+  # queues: 4
 
 # The UDP port for WireGuard, as `tailscaled --port` (41641 by default). Keep it fixed: after a
 # restart, peers still send to it, and get through again at once. 0 picks any free port.

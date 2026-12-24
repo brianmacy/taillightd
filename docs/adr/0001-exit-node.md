@@ -119,8 +119,11 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
   (change set `peerapi-dns`, built on ts-app's `peerapi-taildrop`, whose
   `Device::set_peerapi_port` taillightd calls only once it listens). A node that cannot listen or read its resolvers offers nothing,
   as a Go client told of a broken peer API loses DNS.
-- Both directions are pumped on one task. Spreading them over two tasks was slower in the bench
-  (see below).
+- Both directions were pumped on one task: spreading them over two tasks was slower in the bench
+  (see below), while each packet still cost copies and allocations. With those gone, each
+  direction has its own task, and the TUN device has several queues (`tun.queues`), each read on
+  its own task, so that one direction never waits on the other and packets are cut on several
+  cores. To be measured in the one comparison with Go.
 
 ### Configuration
 
