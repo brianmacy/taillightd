@@ -351,6 +351,23 @@ mod tests {
         stream.write_all(&chunk).unwrap();
     }
 
+    fn send_n(mut stream: TcpStream, bytes: usize) {
+        let chunk: Vec<u8> = (0..bytes).map(byte).collect();
+        stream.write_all(&chunk).unwrap();
+    }
+
+    fn receive_n(mut stream: TcpStream, bytes: usize) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let mut got = vec![0; bytes];
+        stream.read_exact(&mut got).unwrap();
+        assert!(
+            got.iter().enumerate().all(|(i, b)| *b == byte(i)),
+            "the bytes differ"
+        );
+    }
+
     fn receive(mut stream: TcpStream) {
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
@@ -374,6 +391,188 @@ mod tests {
             }
             writes.clear();
         }
+    }
+
+    /// Reads `from` and writes to `to` as `wire` does, counting the packets as the program does:
+    /// read from queue `number`, or, past the queues, written to the only one.
+    async fn count_wire(
+        from: Arc<Tun>,
+        to: Arc<Tun>,
+        counters: Arc<crate::forward::Counters>,
+        number: usize,
+    ) {
+        let (mut batch, mut writes, mut big) = (Vec::new(), Writes::new(), Vec::new());
+        loop {
+            from.read_batch(
+                &mut Fresh,
+                &mut batch,
+                64,
+                1280,
+                &counters.offload,
+                &mut big,
+            )
+            .await
+            .unwrap();
+            match counters.queues.get(number) {
+                Some(queue) => queue.read.fetch_add(batch.len() as u64, Relaxed),
+                // Writing the only queue, as the program does.
+                None => counters.queues[0]
+                    .written
+                    .fetch_add(batch.len() as u64, Relaxed),
+            };
+            to.prepare(std::mem::take(&mut batch), &mut writes, &counters.offload);
+            for (hdr, parts) in writes.iter() {
+                to.write(hdr, parts).await.unwrap();
+            }
+            writes.clear();
+        }
+    }
+
+    const FLOWS: usize = 16;
+    const FLOW_BYTES: usize = 2 << 20;
+
+    /// Sixteen TCP connections at once through `asked` queues (`queues` of them opened), half of
+    /// them each way. Returns the packets read from each queue, and written to each.
+    fn spread_across(asked: usize, queues: usize) -> (Vec<u64>, Vec<u64>) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in = rt.enter();
+        let here: Vec<Arc<Tun>> = Tun::open_queues("tlq", true, asked)
+            .unwrap()
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        assert_eq!(here.len(), queues);
+        configure("tlq", 1, 2);
+        let handle = rt.handle().clone();
+        let (ready, there) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            // SAFETY: as in `across`.
+            let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+            assert_eq!(rc, 0, "unshare: {}", io::Error::last_os_error());
+            let _in = handle.enter();
+            let tun = Arc::new(Tun::open("tlr", true).unwrap());
+            configure("tlr", 2, 1);
+            let listener = TcpListener::bind(ADDRESSES[0]).unwrap();
+            ready.send(tun.clone()).unwrap();
+            // Connections may complete in another order than they were made, over several
+            // queues: each says first which way its bytes go.
+            let ends: Vec<_> = (0..FLOWS)
+                .map(|_| {
+                    let mut stream = listener.accept().unwrap().0;
+                    std::thread::spawn(move || {
+                        let mut way = [0];
+                        stream.read_exact(&mut way).unwrap();
+                        if way[0] == 0 {
+                            receive_n(stream, FLOW_BYTES)
+                        } else {
+                            send_n(stream, FLOW_BYTES)
+                        }
+                    })
+                })
+                .collect();
+            ends.into_iter().for_each(|end| end.join().unwrap());
+        });
+        let there = there.recv().unwrap();
+        let counters = Arc::new(crate::forward::Counters::default());
+        let mut wires: Vec<_> = here
+            .iter()
+            .enumerate()
+            .map(|(number, queue)| {
+                rt.spawn(count_wire(
+                    queue.clone(),
+                    there.clone(),
+                    counters.clone(),
+                    number,
+                ))
+            })
+            .collect();
+        // The other way, as the program does: with one queue, written as read; with several,
+        // spread by flow over the queues' writers.
+        if let [queue] = &here[..] {
+            let write = count_wire(there, queue.clone(), counters.clone(), usize::MAX);
+            wires.push(rt.spawn(write));
+        } else {
+            let (mut spread, writers) = crate::forward::Spread::new(here.len());
+            for (number, (queue, writes)) in here.iter().zip(writers).enumerate() {
+                let write =
+                    crate::forward::write_queue(number, queue.clone(), writes, counters.clone());
+                wires.push(rt.spawn(write));
+            }
+            let spreading = counters.clone();
+            wires.push(rt.spawn(async move {
+                let (mut batch, mut big) = (Vec::new(), Vec::new());
+                loop {
+                    there
+                        .read_batch(
+                            &mut Fresh,
+                            &mut batch,
+                            64,
+                            1280,
+                            &spreading.offload,
+                            &mut big,
+                        )
+                        .await
+                        .unwrap();
+                    let batch = std::mem::take(&mut batch);
+                    spread.send(batch, &spreading).unwrap();
+                }
+            }));
+        }
+        let address: SocketAddr = ADDRESSES[0].parse().unwrap();
+        let ends: Vec<_> = (0..FLOWS)
+            .map(|i| {
+                let mut stream =
+                    TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+                stream.write_all(&[(i % 2) as u8]).unwrap();
+                std::thread::spawn(move || {
+                    if i % 2 == 0 {
+                        send_n(stream, FLOW_BYTES)
+                    } else {
+                        receive_n(stream, FLOW_BYTES)
+                    }
+                })
+            })
+            .collect();
+        ends.into_iter().for_each(|end| end.join().unwrap());
+        peer.join().unwrap();
+        wires.iter().for_each(|wire| wire.abort());
+        let lost = counters.queue_full.load(Relaxed);
+        assert_eq!(lost, 0, "packets lost to full queues");
+        let each = |f: fn(&crate::forward::QueueCounters) -> &AtomicU64| {
+            counters.queues[..queues]
+                .iter()
+                .map(|q| f(q).load(Relaxed))
+                .collect()
+        };
+        (each(|q| &q.read), each(|q| &q.written))
+    }
+
+    #[test]
+    #[ignore = "run by flows_are_spread_over_the_queues, in a namespace of its own"]
+    fn queues_in_this_namespace() {
+        if !crate::testing::own_process() {
+            return;
+        }
+        ip("link set lo up");
+        let (read, written) = spread_across(4, 4);
+        println!("per queue: read {read:?}, written {written:?}");
+        for (what, counts) in [("read", &read), ("written", &written)] {
+            let total: u64 = counts.iter().sum();
+            let busy = counts.iter().filter(|&&n| n * 10 >= total).count();
+            assert!(busy >= 2, "one queue carries nearly all {what}: {counts:?}");
+        }
+        // The fall-back: an interface left with one queue gets one, and still forwards.
+        ip("tuntap add dev tlq mode tun");
+        let (read, written) = spread_across(4, 1);
+        println!("one queue: read {read:?}, written {written:?}");
+        assert!(read[0] > 0 && written[0] > 0);
+        ip("tuntap del dev tlq mode tun");
+    }
+
+    #[test]
+    #[ignore = "needs root and /dev/net/tun"]
+    fn flows_are_spread_over_the_queues() {
+        crate::testing::in_own_namespace("tun::tests::queues_in_this_namespace");
     }
 
     /// TCP through two TUN devices joined by the code above, each with or without offload, both

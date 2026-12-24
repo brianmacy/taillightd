@@ -121,9 +121,12 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
   as a Go client told of a broken peer API loses DNS.
 - Both directions were pumped on one task: spreading them over two tasks was slower in the bench
   (see below), while each packet still cost copies and allocations. With those gone, each
-  direction has its own task, and the TUN device has several queues (`tun.queues`), each read on
-  its own task, so that one direction never waits on the other and packets are cut on several
-  cores. To be measured in the one comparison with Go.
+  direction has its own task, and the TUN device has several queues (`tun.queues`). The kernel
+  reads a flow's packets from the queue that last wrote one of that flow, so packets from the
+  tailnet are spread over the queues by a hash of their flow, each queue with a writer task of its
+  own; the replies then come back on that queue, read on its own task. A writer that falls behind
+  loses its packets, counted, rather than holding up the others. To be measured in the one
+  comparison with Go.
 
 ### Configuration
 

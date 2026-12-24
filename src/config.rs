@@ -308,10 +308,17 @@ impl Config {
         if self.tun.name.is_empty() || self.tun.name.len() > 15 {
             bail!("tun.name must be 1 to 15 characters");
         }
-        // IPv6 needs at least 1280 bytes; more than Tailscale's own path can carry is lost.
-        if self.tun.queues.is_some_and(|n| !(1..=16).contains(&n)) {
-            bail!("tun.queues must be between 1 and 16");
+        if self
+            .tun
+            .queues
+            .is_some_and(|n| !(1..=crate::forward::MOST_QUEUES).contains(&n))
+        {
+            bail!(
+                "tun.queues must be between 1 and {}",
+                crate::forward::MOST_QUEUES
+            );
         }
+        // IPv6 needs at least 1280 bytes; more than Tailscale's own path can carry is lost.
         if !(1280..=1500).contains(&self.tun.mtu) {
             bail!("tun.mtu must be between 1280 and 1500");
         }

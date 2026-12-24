@@ -480,12 +480,17 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
     // that neither direction waits on the other and the flows that the kernel spreads among the
     // queues are cut on several cores.
     let mut directions = tokio::task::JoinSet::new();
-    for queue in &tun {
-        let up =
-            forward::tun_to_tailnet(queue.clone(), tunnel.sender.clone(), mtu, counters.clone());
+    for (number, queue) in tun.iter().enumerate() {
+        let up = forward::tun_to_tailnet(
+            number,
+            queue.clone(),
+            tunnel.sender.clone(),
+            mtu,
+            counters.clone(),
+        );
         directions.spawn(async move { up.await.context("tun to tailnet") });
     }
-    let down = forward::tailnet_to_tun(tun[0].clone(), tunnel.receiver, counters.clone());
+    let down = forward::tailnet_to_tun(tun, tunnel.receiver, counters.clone());
     directions.spawn(async move { down.await.context("tailnet to tun") });
     let report = async {
         let mut every = tokio::time::interval(Duration::from_secs(60));
@@ -499,6 +504,9 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
                 cut = counters.offload.cut.load(Relaxed),
                 joined = counters.offload.joined.load(Relaxed),
                 dropped = counters.offload.dropped.load(Relaxed),
+                queue_full = counters.queue_full.load(Relaxed),
+                read = ?counters.queues[..queues].iter().map(|q| q.read.load(Relaxed)).collect::<Vec<_>>(),
+                written = ?counters.queues[..queues].iter().map(|q| q.written.load(Relaxed)).collect::<Vec<_>>(),
                 "packets"
             );
         }
