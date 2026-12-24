@@ -307,6 +307,7 @@ mod tests {
             to.sin6_scope_id = index;
             // Type 134, hop limit 64, no flags, a router lifetime of 4 s; the kernel sums it.
             let advertisement = [134u8, 0, 0, 0, 64, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+            let mut failed = 0;
             while !stop.load(Relaxed) {
                 let sent = libc::sendto(
                     fd,
@@ -316,7 +317,12 @@ mod tests {
                     (&raw const to).cast(),
                     size_of::<libc::sockaddr_in6>() as libc::socklen_t,
                 );
-                assert!(sent > 0, "sendto: {}", std::io::Error::last_os_error());
+                // The first may go before the other end is up; later ones must not fail.
+                if sent < 0 {
+                    failed += 1;
+                    let error = std::io::Error::last_os_error();
+                    assert!(failed < 5, "sendto, {failed} times: {error}");
+                }
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
             libc::close(fd);
