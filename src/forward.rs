@@ -1,15 +1,16 @@
 //! Packets between the tailnet and the TUN device.
 
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering::Relaxed},
 };
 
 use std::mem::MaybeUninit;
 
+use anyhow::Context;
 use bytes::BufMut;
 use tailscale::{PacketMut, PacketReceiver, PacketSender};
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 
 use crate::{
     offload::{Buffers, Fill, Writes},
@@ -42,10 +43,10 @@ pub struct QueueCounters {
     pub written: AtomicU64,
 }
 
-/// Batches from the tailnet that may wait for the queues' writers, all queues together. Each
-/// queue gets a share of each batch, so a queue may hold this many of its shares times the
-/// number of queues.
-const QUEUE_DEPTH: usize = 2;
+/// What may wait for the queues' writers, all queues together, in the measure of the tunnel's
+/// own queue to here (tailscale-rs's `TRAFFIC_LIMIT`): each packet's bytes and `PACKET_COST`.
+const WAITING: usize = 4 << 20;
+const PACKET_COST: usize = 128;
 
 /// From the internet (through the kernel's NAT) into the tailnet. Ends with an error only when
 /// the device has shut down or the TUN device failed.
@@ -90,47 +91,60 @@ pub async fn tailnet_to_tun(
 ) -> anyhow::Result<()> {
     if let [tun] = &tun[..] {
         let mut writes = Writes::new();
-        while let Some(batch) = receiver.recv_packets().await {
+        while let Some(mut batch) = receiver.recv_packets().await {
             counters.from_tailnet.fetch_add(batch.len() as u64, Relaxed);
-            write_batch(0, tun, batch, &mut writes, &counters).await;
+            write_batch(0, tun, &mut batch, &mut writes, &counters).await;
         }
         anyhow::bail!("the device stopped delivering packets");
     }
     let (mut spread, queues) = Spread::new(tun.len());
+    // Dropped with this task, which aborts the writers.
+    let mut writers = tokio::task::JoinSet::new();
     for (number, (tun, queue)) in tun.into_iter().zip(queues).enumerate() {
-        tokio::spawn(write_queue(number, tun, queue, counters.clone()));
+        writers.spawn(write_queue(number, tun, queue, counters.clone()));
     }
-    while let Some(batch) = receiver.recv_packets().await {
-        counters.from_tailnet.fetch_add(batch.len() as u64, Relaxed);
-        spread.send(batch, &counters)?;
+    loop {
+        tokio::select! {
+            batch = receiver.recv_packets() => {
+                let Some(batch) = batch else {
+                    anyhow::bail!("the device stopped delivering packets");
+                };
+                counters.from_tailnet.fetch_add(batch.len() as u64, Relaxed);
+                spread.send(batch, &counters);
+            }
+            Some(ended) = writers.join_next() => {
+                ended.context("a TUN queue's writer")?;
+                anyhow::bail!("a TUN queue's writer stopped");
+            }
+        }
     }
-    anyhow::bail!("the device stopped delivering packets")
 }
 
-/// Writes what one queue is given, until the sending side is gone.
+/// Writes what is waiting for one queue, all of it at once, until the spreading side is gone.
 pub async fn write_queue<P: AsRef<[u8]> + AsMut<[u8]>>(
     number: usize,
     tun: Arc<Tun>,
-    mut queue: mpsc::Receiver<Vec<P>>,
+    queue: Arc<Queue<P>>,
     counters: Arc<Counters>,
 ) {
-    let mut writes = Writes::new();
-    while let Some(batch) = queue.recv().await {
-        write_batch(number, &tun, batch, &mut writes, &counters).await;
+    let (mut batch, mut writes) = (Vec::new(), Writes::new());
+    while queue.take(&mut batch).await {
+        write_batch(number, &tun, &mut batch, &mut writes, &counters).await;
     }
 }
 
+/// Writes `batch`, emptying it.
 async fn write_batch<P: AsRef<[u8]> + AsMut<[u8]>>(
     number: usize,
     tun: &Tun,
-    batch: Vec<P>,
+    batch: &mut Vec<P>,
     writes: &mut Writes<P>,
     counters: &Counters,
 ) {
     counters.queues[number]
         .written
         .fetch_add(batch.len() as u64, Relaxed);
-    tun.prepare(batch, writes, &counters.offload);
+    tun.prepare(batch.drain(..), writes, &counters.offload);
     for (hdr, parts) in writes.iter() {
         // A packet the kernel refuses (no route, a bad header) is dropped, as a router
         // would; the next one may well pass.
@@ -144,46 +158,116 @@ async fn write_batch<P: AsRef<[u8]> + AsMut<[u8]>>(
     writes.clear();
 }
 
+/// The packets waiting for one queue's writer.
+pub struct Queue<P> {
+    waiting: Mutex<Waiting<P>>,
+    ready: Notify,
+    /// How much may wait, in bytes and `PACKET_COST` per packet.
+    room: usize,
+}
+
+struct Waiting<P> {
+    packets: Vec<P>,
+    cost: usize,
+    /// The spreading side is gone.
+    closed: bool,
+}
+
+impl<P> Queue<P> {
+    /// Waits for packets, and takes all that wait into `into`, which must be empty: the two
+    /// buffers change places, so neither is made again. False once the spreading side is gone
+    /// and nothing waits.
+    pub async fn take(&self, into: &mut Vec<P>) -> bool {
+        loop {
+            {
+                let mut waiting = self.waiting.lock().unwrap();
+                if !waiting.packets.is_empty() {
+                    std::mem::swap(&mut waiting.packets, into);
+                    waiting.cost = 0;
+                    return true;
+                }
+                if waiting.closed {
+                    return false;
+                }
+            }
+            self.ready.notified().await;
+        }
+    }
+}
+
 /// Hands each packet to a queue's writer by its flow, so that a flow's packets keep their order
-/// and are joined as before. A queue whose writer is behind loses what it is given, counted, and
-/// holds up nothing else.
+/// and are joined as before. A writer that is behind gets all that waited at once, and joins more
+/// of it; past its room, a queue loses what it is given, counted, and holds up nothing else.
 pub struct Spread<P> {
-    queues: Vec<mpsc::Sender<Vec<P>>>,
+    queues: Vec<Arc<Queue<P>>>,
+    /// Each queue's part of a batch, kept between batches.
+    each: Vec<Vec<P>>,
 }
 
 impl<P> Spread<P> {
-    pub fn new(queues: usize) -> (Self, Vec<mpsc::Receiver<Vec<P>>>) {
-        let depth = QUEUE_DEPTH * queues;
-        let (senders, receivers) = (0..queues).map(|_| mpsc::channel(depth)).unzip();
-        (Self { queues: senders }, receivers)
+    pub fn new(queues: usize) -> (Self, Vec<Arc<Queue<P>>>) {
+        let all: Vec<_> = (0..queues)
+            .map(|_| {
+                Arc::new(Queue {
+                    waiting: Mutex::new(Waiting {
+                        packets: Vec::new(),
+                        cost: 0,
+                        closed: false,
+                    }),
+                    ready: Notify::new(),
+                    room: WAITING / queues,
+                })
+            })
+            .collect();
+        let each = (0..queues).map(|_| Vec::new()).collect();
+        (
+            Self {
+                queues: all.clone(),
+                each,
+            },
+            all,
+        )
     }
 }
 
 impl<P: AsRef<[u8]>> Spread<P> {
-    /// Fails only when a queue's writer is gone.
-    pub fn send(&mut self, batch: Vec<P>, counters: &Counters) -> anyhow::Result<()> {
+    pub fn send(&mut self, batch: Vec<P>, counters: &Counters) {
         let n = self.queues.len() as u64;
-        let mut each: Vec<Vec<P>> = self.queues.iter().map(|_| Vec::new()).collect();
         for packet in batch {
-            each[(flow_hash(packet.as_ref()) % n) as usize].push(packet);
+            self.each[(flow_hash(packet.as_ref()) % n) as usize].push(packet);
         }
-        for (queue, packets) in self.queues.iter().zip(each) {
+        for (queue, packets) in self.queues.iter().zip(&mut self.each) {
             if packets.is_empty() {
                 continue;
             }
-            match queue.try_send(packets) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(lost)) => {
-                    if counters.queue_full.fetch_add(lost.len() as u64, Relaxed) == 0 {
-                        tracing::warn!("a TUN queue fell behind; counting the packets lost");
+            let mut lost = 0;
+            {
+                let mut waiting = queue.waiting.lock().unwrap();
+                for packet in packets.drain(..) {
+                    let cost = packet.as_ref().len() + PACKET_COST;
+                    if waiting.cost + cost > queue.room {
+                        lost += 1;
+                    } else {
+                        waiting.cost += cost;
+                        waiting.packets.push(packet);
                     }
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    anyhow::bail!("a TUN queue's writer stopped")
-                }
+            }
+            queue.ready.notify_one();
+            if lost > 0 && counters.queue_full.fetch_add(lost, Relaxed) == 0 {
+                tracing::warn!("a TUN queue fell behind; counting the packets lost");
             }
         }
-        Ok(())
+    }
+}
+
+impl<P> Drop for Spread<P> {
+    /// The writers end once they have written what waits.
+    fn drop(&mut self) {
+        for queue in &self.queues {
+            queue.waiting.lock().unwrap().closed = true;
+            queue.ready.notify_one();
+        }
     }
 }
 
@@ -306,50 +390,121 @@ mod tests {
         }
     }
 
-    /// Each flow's packets reach one queue, in the order they came; and a queue whose writer is
-    /// behind loses its packets, counted, while the others get theirs.
-    #[test]
-    fn flows_keep_their_order_and_a_full_queue_holds_up_no_other() {
-        let counters = Counters::default();
-        let (mut spread, mut queues) = Spread::new(4);
-        let batch: Vec<Vec<u8>> = (0..64)
-            .map(|n| udp(1000 + (n % 16) as u16, n, false))
-            .collect();
-        spread.send(batch, &counters).unwrap();
-        let mut seen = std::collections::HashMap::new();
-        for (number, queue) in queues.iter_mut().enumerate() {
-            while let Ok(batch) = queue.try_recv() {
-                for packet in batch {
-                    let port = u16::from_be_bytes([packet[20], packet[21]]);
-                    let n = u32::from_be_bytes(packet[28..32].try_into().unwrap());
-                    let (queue, last) = seen.entry(port).or_insert((number, None));
-                    assert_eq!(*queue, number, "flow {port} on two queues");
-                    assert!(*last < Some(n), "flow {port} out of order");
-                    *last = Some(n);
-                }
-            }
-        }
-        assert_eq!(seen.len(), 16);
+    /// Takes what waits for `queue` without waiting for more: empty when nothing waits.
+    fn take_now<P>(queue: &Queue<P>, into: &mut Vec<P>) -> bool {
+        let take = std::pin::pin!(queue.take(into));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        matches!(take.poll(&mut cx), std::task::Poll::Ready(true))
+    }
 
-        // One flow's queue is never read: after QUEUE_DEPTH × 4 shares, it loses packets.
-        let stuck = (flow_hash(&udp(1000, 0, false)) % 4) as usize;
-        let other = (1001..)
-            .find(|&p| (flow_hash(&udp(p, 0, false)) % 4) as usize != stuck)
-            .unwrap();
-        for round in 0..(QUEUE_DEPTH * 4) as u32 + 3 {
-            let batch = vec![udp(1000, round, false), udp(other, round, false)];
-            spread.send(batch, &counters).unwrap();
-            for (number, queue) in queues.iter_mut().enumerate() {
-                if number != stuck {
-                    let got: usize = std::iter::from_fn(|| queue.try_recv().ok())
-                        .map(|batch| batch.len())
-                        .sum();
-                    let want =
-                        usize::from((flow_hash(&udp(other, 0, false)) % 4) as usize == number);
-                    assert_eq!(got, want, "round {round}, queue {number}");
-                }
+    fn port(packet: &[u8]) -> u16 {
+        u16::from_be_bytes([packet[20], packet[21]])
+    }
+
+    fn queue_of(port: u16) -> usize {
+        (flow_hash(&udp(port, 0, false)) % 4) as usize
+    }
+
+    /// 200 batches of one packet each, while no writer takes them, all wait and none is lost;
+    /// then each flow's packets are on one queue, in the order they came.
+    #[test]
+    fn single_packets_wait_for_a_writer_behind_and_keep_their_order() {
+        let counters = Counters::default();
+        let (mut spread, queues) = Spread::new(4);
+        for n in 0..200 {
+            spread.send(vec![udp(1000 + (n % 16) as u16, n, false)], &counters);
+        }
+        assert_eq!(counters.queue_full.load(Relaxed), 0);
+        let mut seen = std::collections::HashMap::new();
+        let mut taken = 0;
+        for (number, queue) in queues.iter().enumerate() {
+            let mut batch = Vec::new();
+            assert!(take_now(queue, &mut batch));
+            assert!(!take_now(queue, &mut Vec::new()), "all of it at once");
+            for packet in batch {
+                let n = u32::from_be_bytes(packet[28..32].try_into().unwrap());
+                let (queue, last) = seen.entry(port(&packet)).or_insert((number, None));
+                assert_eq!(*queue, number, "a flow on two queues");
+                assert!(*last < Some(n), "a flow out of order");
+                *last = Some(n);
+                taken += 1;
             }
         }
-        assert_eq!(counters.queue_full.load(Relaxed), 3);
+        assert_eq!((taken, seen.len()), (200, 16));
+    }
+
+    /// Past its room, a queue loses what it is given, counted, while another gets its own.
+    #[test]
+    fn a_full_queue_holds_up_no_other() {
+        let counters = Counters::default();
+        let (mut spread, queues) = Spread::new(4);
+        let stuck = 1000;
+        let other = (1001..).find(|&p| queue_of(p) != queue_of(stuck)).unwrap();
+        let big = |port, n| {
+            let mut packet = udp(port, n, false);
+            packet.resize(1400, 0);
+            packet
+        };
+        let fit = WAITING / 4 / (1400 + PACKET_COST);
+        let mut got = 0;
+        for n in 0..(fit as u32 + 50) {
+            spread.send(vec![big(stuck, n), big(other, n)], &counters);
+            let mut batch = Vec::new();
+            assert!(take_now(&queues[queue_of(other)], &mut batch));
+            got += batch.len();
+        }
+        assert_eq!(got, fit + 50, "the other queue got all of its own");
+        assert_eq!(counters.queue_full.load(Relaxed), 50);
+        let mut batch = Vec::new();
+        assert!(take_now(&queues[queue_of(stuck)], &mut batch));
+        assert_eq!(batch.len(), fit);
+        // The first that came wait; the last were lost.
+        let last = u32::from_be_bytes(batch[fit - 1][28..32].try_into().unwrap());
+        assert_eq!(last as usize, fit - 1);
+    }
+
+    /// Once its buffers have grown, spreading a batch and taking it allocates nothing.
+    #[test]
+    fn spreading_allocates_nothing_once_warm() {
+        let counters = Counters::default();
+        let (mut spread, queues) = Spread::new(4);
+        let mut taken: Vec<Vec<Vec<u8>>> = queues.iter().map(|_| Vec::new()).collect();
+        let batch = || {
+            (0..64)
+                .map(|n| udp(1000 + (n % 16) as u16, n, false))
+                .collect()
+        };
+        let mut round = |spread: &mut Spread<Vec<u8>>, batch: Vec<Vec<u8>>| {
+            spread.send(batch, &counters);
+            for (queue, into) in queues.iter().zip(&mut taken) {
+                into.clear();
+                take_now(queue, into);
+            }
+        };
+        for _ in 0..3 {
+            round(&mut spread, batch());
+        }
+        let next = batch();
+        let made = crate::testing::allocations_in(|| round(&mut spread, next));
+        assert_eq!(made, 0);
+    }
+
+    /// The writers end once the spreading side is gone and they have taken what waited.
+    #[test]
+    fn writers_end_with_the_spreading() {
+        let counters = Counters::default();
+        let (mut spread, queues) = Spread::new(2);
+        spread.send(vec![udp(1000, 0, false)], &counters);
+        drop(spread);
+        let waited: usize = queues
+            .iter()
+            .map(|queue| {
+                let mut batch = Vec::new();
+                take_now(queue, &mut batch);
+                batch.len()
+            })
+            .sum();
+        assert_eq!(waited, 1);
+        assert!(queues.iter().all(|queue| !take_now(queue, &mut Vec::new())));
     }
 }

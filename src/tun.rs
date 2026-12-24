@@ -186,7 +186,7 @@ impl Tun {
     /// What to write for `packets`: with offload, consecutive segments of a flow joined.
     pub fn prepare<P: AsRef<[u8]> + AsMut<[u8]>>(
         &self,
-        packets: Vec<P>,
+        packets: impl IntoIterator<Item = P>,
         out: &mut Writes<P>,
         counters: &OffloadCounters,
     ) {
@@ -514,7 +514,7 @@ mod tests {
                         .await
                         .unwrap();
                     let batch = std::mem::take(&mut batch);
-                    spread.send(batch, &spreading).unwrap();
+                    spread.send(batch, &spreading);
                 }
             }));
         }
