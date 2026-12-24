@@ -5,9 +5,15 @@ use std::sync::{
     atomic::{AtomicU64, Ordering::Relaxed},
 };
 
-use tailscale::{PacketReceiver, PacketSender};
+use std::mem::MaybeUninit;
 
-use crate::tun::{OffloadCounters, Tun};
+use bytes::BufMut;
+use tailscale::{PacketMut, PacketReceiver, PacketSender};
+
+use crate::{
+    offload::{Buffers, Fill, Writes},
+    tun::{OffloadCounters, Tun},
+};
 
 /// Packets read from the TUN device at once, as Go's TUN reader batches them.
 const BATCH: usize = 64;
@@ -28,14 +34,23 @@ pub async fn tun_to_tailnet(
     mtu: usize,
     counters: Arc<Counters>,
 ) -> anyhow::Result<()> {
-    let mut batch = Vec::with_capacity(BATCH);
     // What an offloaded read lands in, kept between batches.
     let mut big = Vec::new();
+    let mut buffers = Room(sender);
     loop {
-        tun.read_batch(&mut batch, BATCH, mtu, &counters.offload, &mut big)
-            .await?;
+        // Each batch is handed over, with its packets, to be sealed where they are.
+        let mut batch = Vec::with_capacity(BATCH);
+        tun.read_batch(
+            &mut buffers,
+            &mut batch,
+            BATCH,
+            mtu,
+            &counters.offload,
+            &mut big,
+        )
+        .await?;
         counters.to_tailnet.fetch_add(batch.len() as u64, Relaxed);
-        sender.send(batch.drain(..)).await?;
+        buffers.0.send_packets(batch).await?;
     }
 }
 
@@ -45,8 +60,8 @@ pub async fn tailnet_to_tun(
     mut receiver: PacketReceiver,
     counters: Arc<Counters>,
 ) -> anyhow::Result<()> {
-    let mut writes = crate::offload::Writes::new();
-    while let Some(batch) = receiver.recv().await {
+    let mut writes = Writes::new();
+    while let Some(batch) = receiver.recv_packets().await {
         counters.from_tailnet.fetch_add(batch.len() as u64, Relaxed);
         tun.prepare(batch, &mut writes, &counters.offload);
         for (hdr, parts) in writes.iter() {
@@ -58,7 +73,32 @@ pub async fn tailnet_to_tun(
                 tracing::warn!(error = %e, "the kernel refused a packet; counting the rest");
             }
         }
+        // The packets go back to the tunnel's pool.
         writes.clear();
     }
     anyhow::bail!("the device stopped delivering packets")
+}
+
+/// The tunnel's buffers, with room in front of the packet for its header and behind it for its
+/// tag, so that it is sealed where it was read.
+struct Room(PacketSender);
+
+impl Buffers for Room {
+    type Packet = PacketMut;
+
+    fn get(&mut self, len: usize) -> PacketMut {
+        self.0.buffer(len)
+    }
+}
+
+impl Fill for PacketMut {
+    fn room(&mut self) -> &mut [MaybeUninit<u8>] {
+        // SAFETY: only bytes are written to it, never uninitialized memory.
+        unsafe { self.chunk_mut().as_uninit_slice_mut() }
+    }
+
+    unsafe fn took(&mut self, n: usize) {
+        // SAFETY: the caller wrote them, within the room that `room` showed.
+        unsafe { self.advance_mut(n) };
+    }
 }

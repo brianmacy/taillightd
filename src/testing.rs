@@ -155,3 +155,14 @@ fn allocations_are_counted() {
     );
     assert_eq!(allocations_in(|| ()), 0);
 }
+
+/// New buffers for packets, as a program without the tunnel's would make.
+pub struct Fresh;
+
+impl crate::offload::Buffers for Fresh {
+    type Packet = Vec<u8>;
+
+    fn get(&mut self, len: usize) -> Vec<u8> {
+        Vec::with_capacity(len)
+    }
+}

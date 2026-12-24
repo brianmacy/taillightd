@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, bail};
 use tokio::io::{Interest, unix::AsyncFd};
 
-use crate::offload::{self, MAX_PACKET, VNET_HDR_LEN, VnetHdr, Writes};
+use crate::offload::{self, Buffers, Fill, MAX_PACKET, VNET_HDR_LEN, VnetHdr, Writes};
 
 // The C libraries disagree on their type, hence the casts where they are used.
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
@@ -109,11 +109,13 @@ impl Tun {
         self.offload
     }
 
-    /// Read as many packets as are waiting, up to about `max`, into `batch`, cut to fit the
-    /// tunnel. Waits for at least one. With offload, the kernel's packets land in `big` first.
-    pub async fn read_batch(
+    /// Read as many packets as are waiting, up to about `max`, into `batch`, each in a buffer of
+    /// `buffers`, cut to fit the tunnel. Waits for at least one. With offload, the kernel's packets
+    /// land in `big` first, and are cut from there into their buffers.
+    pub async fn read_batch<B: Buffers>(
         &self,
-        batch: &mut Vec<Vec<u8>>,
+        buffers: &mut B,
+        batch: &mut Vec<B::Packet>,
         max: usize,
         mtu: usize,
         counters: &OffloadCounters,
@@ -125,23 +127,16 @@ impl Tun {
         loop {
             let mut guard = self.fd.readable().await?;
             while batch.len() < max {
-                if self.offload {
-                    match guard.get_inner().read(big) {
-                        Ok(n) => cut(&big[..n], batch, counters),
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            guard.clear_ready();
-                            break;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                    continue;
-                }
-                let mut buf = vec![0u8; mtu];
-                match guard.get_inner().read(&mut buf) {
-                    Ok(n) => {
-                        buf.truncate(n);
-                        batch.push(buf);
-                    }
+                let read = if self.offload {
+                    guard.get_inner().read(big).map(|n| {
+                        cut(&big[..n], buffers, batch, counters);
+                    })
+                } else {
+                    let mut packet = buffers.get(mtu);
+                    read_into(guard.get_inner(), &mut packet, mtu).map(|()| batch.push(packet))
+                };
+                match read {
+                    Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         guard.clear_ready();
                         break;
@@ -156,10 +151,10 @@ impl Tun {
     }
 
     /// What to write for `packets`: with offload, consecutive segments of a flow joined.
-    pub fn prepare(
+    pub fn prepare<P: AsRef<[u8]> + AsMut<[u8]>>(
         &self,
-        packets: Vec<Vec<u8>>,
-        out: &mut Writes<Vec<u8>>,
+        packets: Vec<P>,
+        out: &mut Writes<P>,
         counters: &OffloadCounters,
     ) {
         if self.offload {
@@ -219,28 +214,34 @@ impl Tun {
     }
 }
 
-/// Cuts what one read with offload returned into packets for the tunnel; drops and counts what
-/// isn't what its header says.
-/// Buffers for the tunnel's `PacketSender`, which takes bytes and copies them into its own: a new
-/// one each time. Its own buffers, with room for the tunnel's header and tag, replace these once
-/// it takes them.
-struct Fresh;
-
-impl offload::Buffers for Fresh {
-    type Packet = Vec<u8>;
-
-    fn get(&mut self, len: usize) -> Vec<u8> {
-        vec![0; len]
+/// Reads one packet of at most `mtu` bytes into the room of `packet`, which is not zeroed first.
+pub fn read_into(file: &File, packet: &mut impl Fill, mtu: usize) -> io::Result<()> {
+    let room = packet.room();
+    let len = room.len().min(mtu);
+    // SAFETY: the kernel writes at most `len` bytes, into room that `packet` owns. The fd is open.
+    let n = unsafe { libc::read(file.as_raw_fd(), room.as_mut_ptr().cast(), len) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
     }
+    // SAFETY: the kernel wrote the first `n` bytes.
+    unsafe { packet.took(n as usize) };
+    Ok(())
 }
 
-fn cut(read: &[u8], batch: &mut Vec<Vec<u8>>, counters: &OffloadCounters) {
+/// Cuts what one read with offload returned into packets for the tunnel; drops and counts what
+/// isn't what its header says.
+fn cut<B: Buffers>(
+    read: &[u8],
+    buffers: &mut B,
+    batch: &mut Vec<B::Packet>,
+    counters: &OffloadCounters,
+) {
     let result = match VnetHdr::parse(read) {
         Some(hdr) => {
             if hdr.gso_type != 0 {
                 counters.cut.fetch_add(1, Relaxed);
             }
-            offload::split(hdr, &read[VNET_HDR_LEN..], &mut Fresh, batch)
+            offload::split(hdr, &read[VNET_HDR_LEN..], buffers, batch)
         }
         None => Err(offload::Malformed("shorter than its header")),
     };
@@ -257,11 +258,33 @@ mod tests {
     use std::{
         io::{Read, Write},
         net::{SocketAddr, TcpListener, TcpStream},
+        os::fd::FromRawFd,
         sync::Arc,
         time::Duration,
     };
 
     use super::*;
+    use crate::testing::Fresh;
+
+    /// A packet is read into the tunnel's buffer as it is, not zeroed or copied, and keeps the
+    /// room around it. A pipe stands in for the TUN device, whose reads are the same call.
+    #[test]
+    fn a_packet_is_read_where_it_is_sealed() {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for both.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: both are new, and each is owned by one `File` from here.
+        let (read, mut write) = unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
+        let sent: Vec<u8> = (0..1500).map(|i| i as u8).collect();
+        write.write_all(&sent).unwrap();
+        let mut packet = tailscale::PacketMut::for_tunnel(1280);
+        let at = packet.as_ref().as_ptr();
+        let made = crate::testing::allocations_in(|| read_into(&read, &mut packet, 1280).unwrap());
+        assert_eq!(made, 0);
+        assert_eq!(packet.as_ref(), &sent[..1280], "read no more than the MTU");
+        assert_eq!(packet.as_ref().as_ptr(), at);
+        assert!(packet.headroom() >= 16 && packet.capacity() - packet.len() >= 31);
+    }
 
     const BYTES: usize = 16 << 20;
     const ADDRESSES: [&str; 2] = ["10.7.0.2:5201", "[fd00:7::2]:5201"];
@@ -309,7 +332,7 @@ mod tests {
     async fn wire(from: Arc<Tun>, to: Arc<Tun>, counters: Arc<OffloadCounters>) {
         let (mut batch, mut writes, mut big) = (Vec::new(), Writes::new(), Vec::new());
         loop {
-            from.read_batch(&mut batch, 64, 1280, &counters, &mut big)
+            from.read_batch(&mut Fresh, &mut batch, 64, 1280, &counters, &mut big)
                 .await
                 .unwrap();
             to.prepare(std::mem::take(&mut batch), &mut writes, &counters);

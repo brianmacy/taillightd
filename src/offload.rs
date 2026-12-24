@@ -5,6 +5,8 @@
 //! segments of a flow in one batch from the tailnet are joined ([`coalesce`]) and written at once.
 //! Nothing waits for more packets to join: what one batch holds is all that is joined.
 
+use std::mem::MaybeUninit;
+
 /// `struct virtio_net_hdr`, which the kernel puts before each packet: its size.
 pub const VNET_HDR_LEN: usize = 10;
 /// The largest IP packet, and so the largest one that the kernel reads or that is joined here.
@@ -67,15 +69,58 @@ pub struct Malformed(pub &'static str);
 /// is. The tunnel's buffers have room around the packet for its header and tag, so that nothing
 /// is copied again.
 pub trait Buffers {
-    type Packet: AsMut<[u8]>;
+    type Packet: Fill;
 
-    /// A buffer of `len` bytes, whatever they are: all of them are written.
+    /// An empty packet with room for `len` bytes.
     fn get(&mut self, len: usize) -> Self::Packet;
+}
+
+/// A packet that is filled by appending to it, with nothing written twice and nothing zeroed
+/// first.
+pub trait Fill: AsRef<[u8]> + AsMut<[u8]> {
+    /// The room after the packet's bytes: at least what was asked for when it was made.
+    fn room(&mut self) -> &mut [MaybeUninit<u8>];
+
+    /// Takes the first `n` bytes of the room into the packet.
+    ///
+    /// # Safety
+    ///
+    /// They have been written.
+    unsafe fn took(&mut self, n: usize);
+
+    fn put(&mut self, bytes: &[u8]) {
+        let room = &mut self.room()[..bytes.len()];
+        // SAFETY: `room` is as long as `bytes`, and is ours, apart from them.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), room.as_mut_ptr().cast(), bytes.len())
+        };
+        // SAFETY: just written.
+        unsafe { self.took(bytes.len()) };
+    }
+
+    /// Appends `bytes` and adds their 16-bit words to `acc`, as [`sum`] does, in the same pass.
+    fn put_summed(&mut self, bytes: &[u8], acc: u64) -> u64 {
+        let acc = copy_and_sum(&mut self.room()[..bytes.len()], bytes, acc);
+        // SAFETY: copy_and_sum wrote each of them.
+        unsafe { self.took(bytes.len()) };
+        acc
+    }
+}
+
+impl Fill for Vec<u8> {
+    fn room(&mut self) -> &mut [MaybeUninit<u8>] {
+        self.spare_capacity_mut()
+    }
+
+    unsafe fn took(&mut self, n: usize) {
+        // SAFETY: the caller wrote them, within the capacity that `room` showed.
+        unsafe { self.set_len(self.len() + n) };
+    }
 }
 
 /// Turns what the kernel read out into packets for the tailnet: the segments of a TCP packet
 /// that it left to be cut, and checksums that it left to be done. Each byte is copied once,
-/// into the buffer that is sent, and the TCP checksum is summed in the same pass.
+/// into the buffer that is sent, and checksums are summed in the same pass.
 pub fn split<B: Buffers>(
     hdr: VnetHdr,
     packet: &[u8],
@@ -85,11 +130,16 @@ pub fn split<B: Buffers>(
     match hdr.gso_type & !GSO_ECN {
         GSO_NONE => {
             let mut copy = buffers.get(packet.len());
-            let bytes = copy.as_mut();
-            bytes.copy_from_slice(packet);
-            if hdr.flags & NEEDS_CSUM != 0 {
+            if hdr.flags & NEEDS_CSUM == 0 {
+                copy.put(packet);
+            } else {
                 let (start, offset) = (usize::from(hdr.csum_start), usize::from(hdr.csum_offset));
-                finish_checksum(bytes, start, offset)?;
+                if start + offset + 2 > packet.len() {
+                    return Err(Malformed("its checksum is outside it"));
+                }
+                copy.put(&packet[..start]);
+                let acc = copy.put_summed(&packet[start..], 0);
+                store_checksum(copy.as_mut(), start + offset, acc, offset);
             }
             out.push(copy);
             Ok(())
@@ -99,17 +149,24 @@ pub fn split<B: Buffers>(
     }
 }
 
-fn finish_checksum(packet: &mut [u8], start: usize, offset: usize) -> Result<(), Malformed> {
-    let at = start + offset;
-    if at + 2 > packet.len() {
-        return Err(Malformed("its checksum is outside it"));
-    }
-    let mut sum = !fold(sum(0, &packet[start..]));
+/// Writes the checksum that `acc` sums to at `at`. `offset`, from where the sum started, tells
+/// UDP (6) apart.
+fn store_checksum(packet: &mut [u8], at: usize, acc: u64, offset: usize) {
+    let mut sum = !fold(acc);
     // In UDP, 0 means "no checksum"; its one's complement twin says the same sum.
     if sum == 0 && offset == 6 {
         sum = 0xffff;
     }
     packet[at..at + 2].copy_from_slice(&sum.to_be_bytes());
+}
+
+#[cfg(test)]
+fn finish_checksum(packet: &mut [u8], start: usize, offset: usize) -> Result<(), Malformed> {
+    if start + offset + 2 > packet.len() {
+        return Err(Malformed("its checksum is outside it"));
+    }
+    let acc = sum(0, &packet[start..]);
+    store_checksum(packet, start + offset, acc, offset);
     Ok(())
 }
 
@@ -145,8 +202,8 @@ fn split_tcp<B: Buffers>(
             .unwrap_or(&[]);
         let len = hdrs + chunk.len();
         let mut buffer = buffers.get(len);
+        buffer.put(&packet[..hdrs]);
         let segment = buffer.as_mut();
-        segment[..hdrs].copy_from_slice(&packet[..hdrs]);
         if v4 {
             segment[2..4].copy_from_slice(&(len as u16).to_be_bytes());
             segment[4..6].copy_from_slice(&id.wrapping_add(i as u16).to_be_bytes());
@@ -167,8 +224,8 @@ fn split_tcp<B: Buffers>(
         segment[l4 + 16..l4 + 18].fill(0);
         // The TCP header is a whole number of words, so the payload's words line up.
         let headers = sum(pseudo_header_of(segment, len - l4), &segment[l4..hdrs]);
-        let tcp = !fold(copy_and_sum(&mut segment[hdrs..], chunk, headers));
-        segment[l4 + 16..l4 + 18].copy_from_slice(&tcp.to_be_bytes());
+        let tcp = !fold(buffer.put_summed(chunk, headers));
+        buffer.as_mut()[l4 + 16..l4 + 18].copy_from_slice(&tcp.to_be_bytes());
         out.push(buffer);
     }
     Ok(())
@@ -503,16 +560,18 @@ fn ipv4_checksum(packet: &mut [u8]) {
 /// RFC 1071's sum, of big-endian 16-bit words, not yet folded. It is taken four bytes at a
 /// time: folded, the sum of 32-bit words is the same.
 /// Copies `from` into `to`, of the same length, and adds its 16-bit words to `acc` as [`sum`]
-/// does: one pass over the bytes instead of two.
-fn copy_and_sum(to: &mut [u8], from: &[u8], mut acc: u64) -> u64 {
+/// does: one pass over the bytes instead of two. `to` need not hold bytes yet.
+pub fn copy_and_sum(to: &mut [MaybeUninit<u8>], from: &[u8], mut acc: u64) -> u64 {
     let (to_words, to_rest) = to.as_chunks_mut::<8>();
     let (words, rest) = from.as_chunks::<8>();
     for (to, word) in to_words.iter_mut().zip(words) {
-        *to = *word;
+        *to = word.map(MaybeUninit::new);
         let word = u64::from_be_bytes(*word);
         acc += (word >> 32) + (word & 0xffff_ffff);
     }
-    to_rest.copy_from_slice(rest);
+    for (to, byte) in to_rest.iter_mut().zip(rest) {
+        to.write(*byte);
+    }
     sum(acc, rest)
 }
 
@@ -542,16 +601,7 @@ fn fold(mut acc: u64) -> u16 {
 mod tests {
     use super::*;
 
-    /// New buffers, as the program has until the tunnel gives its own.
-    struct Fresh;
-
-    impl Buffers for Fresh {
-        type Packet = Vec<u8>;
-
-        fn get(&mut self, len: usize) -> Vec<u8> {
-            vec![0; len]
-        }
-    }
+    use crate::testing::Fresh;
 
     /// What `coalesce` writes, each write's parts put together as the kernel gets them.
     fn joined(packets: Vec<Vec<u8>>) -> Vec<(VnetHdr, Vec<u8>)> {
@@ -836,9 +886,9 @@ mod tests {
     fn copying_sums_as_summing_does() {
         let from = data(77);
         for len in 0..from.len() {
-            let mut to = vec![0; len];
+            let mut to = Vec::with_capacity(len);
             assert_eq!(
-                copy_and_sum(&mut to, &from[..len], 5),
+                to.put_summed(&from[..len], 5),
                 sum(5, &from[..len]),
                 "{len}"
             );
@@ -855,7 +905,8 @@ mod tests {
         fn get(&mut self, len: usize) -> Vec<u8> {
             self.1 += 1;
             let mut buffer = self.0.pop().expect("a buffer in the pool");
-            buffer.truncate(len);
+            assert!(buffer.capacity() >= len);
+            buffer.clear();
             buffer
         }
     }
@@ -885,6 +936,90 @@ mod tests {
             assert_eq!(made, 0, "v6 {v6}: allocations while cutting");
             assert_eq!((pool.1, out.len()), (50, 50), "v6 {v6}");
             assert!(out.iter().all(|s| tcp_checksum_ok(s)), "v6 {v6}");
+        }
+    }
+
+    /// The tunnel's buffers, made before, as its pool hands them out.
+    struct Tunnel(Vec<tailscale::PacketMut>);
+
+    impl Buffers for Tunnel {
+        type Packet = tailscale::PacketMut;
+
+        fn get(&mut self, len: usize) -> tailscale::PacketMut {
+            let packet = self.0.pop().expect("a buffer in the pool");
+            assert!(packet.capacity() >= len);
+            packet
+        }
+    }
+
+    /// Cut into the tunnel's own buffers, each segment is written where it is sealed: no
+    /// allocation, the buffer not moved, and its room for the WireGuard header (16 bytes) in
+    /// front and the padding and tag (at least 31) behind kept.
+    #[test]
+    fn segments_are_cut_into_the_tunnel_s_buffers() {
+        for v6 in [false, true] {
+            let payload = data(1208 * 50);
+            let first = segment(v6, 1, &payload[..1208], ACK);
+            let hdrs = first.len() - 1208;
+            let mut whole = first[..hdrs].to_vec();
+            whole.extend_from_slice(&payload);
+            let hdr = VnetHdr {
+                flags: NEEDS_CSUM,
+                gso_type: if v6 { GSO_TCPV6 } else { GSO_TCPV4 },
+                hdr_len: hdrs as u16,
+                gso_size: 1208,
+                csum_start: if v6 { 40 } else { 20 },
+                csum_offset: 16,
+            };
+            let mut pool = Tunnel(
+                (0..50)
+                    .map(|_| tailscale::PacketMut::for_tunnel(hdrs + 1208))
+                    .collect(),
+            );
+            let mut at: Vec<*const u8> = pool.0.iter().map(|p| p.as_ref().as_ptr()).collect();
+            at.reverse();
+            let mut out = Vec::with_capacity(50);
+            let made = crate::testing::allocations_in(|| {
+                split(hdr, &whole, &mut pool, &mut out).unwrap();
+            });
+            assert_eq!(made, 0, "v6 {v6}: allocations while cutting");
+            assert_eq!(out.len(), 50);
+            for (i, (segment, at)) in out.iter().zip(at).enumerate() {
+                assert_eq!(segment.as_ref().as_ptr(), at, "v6 {v6}: segment {i} moved");
+                assert!(segment.headroom() >= 16, "v6 {v6}: segment {i}");
+                assert!(
+                    segment.capacity() - segment.len() >= 31,
+                    "v6 {v6}: segment {i}"
+                );
+                assert!(tcp_checksum_ok(segment.as_ref()), "v6 {v6}: segment {i}");
+                assert_eq!(segment[hdrs..], payload[i * 1208..(i + 1) * 1208]);
+            }
+        }
+    }
+
+    /// Packets as the tunnel hands them over are joined where they are, as received.
+    #[test]
+    fn the_tunnel_s_packets_are_joined_where_they_are() {
+        let batch = |n: u32| -> Vec<tailscale::PacketMut> {
+            (0..n)
+                .map(|i| tailscale::PacketMut::from(segment(false, 1 + i * 1200, &data(1200), ACK)))
+                .collect()
+        };
+        let mut out = Writes::new();
+        coalesce(batch(50), &mut out);
+        out.clear();
+        let packets = batch(50);
+        let starts: Vec<*const u8> = packets.iter().map(|p| p.as_ref().as_ptr()).collect();
+        let made = crate::testing::allocations_in(|| coalesce(packets, &mut out));
+        assert_eq!(made, 0, "allocations while joining");
+        let (hdr, parts) = out.iter().next().unwrap();
+        assert_eq!((out.len(), hdr.gso_size), (1, 1200));
+        let parts: Vec<&[u8]> = parts.collect();
+        let hdrs = parts[0].len() - 1200;
+        assert_eq!(parts.len(), 50);
+        for (i, (part, start)) in parts.into_iter().zip(starts).enumerate() {
+            let skip = if i == 0 { 0 } else { hdrs };
+            assert_eq!(part.as_ptr(), start.wrapping_add(skip), "part {i}");
         }
     }
 
