@@ -411,7 +411,6 @@ mod tests {
         assert_eq!(accept_ra.trim(), "2");
     }
 
-    #[cfg(target_os = "linux")]
     /// Needs root: see the next test.
     #[cfg(target_os = "linux")]
     #[test]

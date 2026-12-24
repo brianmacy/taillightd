@@ -542,10 +542,11 @@ async fn set_up_firewall(
         );
         return Ok(None);
     }
-    host::enable_forwarding()?;
     tracing::info!(lan = ?rules.lan, "clients cannot reach these through the default route");
     let installed = rules.apply().await?;
     passes(config).apply().await?;
+    // Last, so that the host never forwards for the tailnet without the rules.
+    host::enable_forwarding()?;
     Ok(Some((rules, installed)))
 }
 
@@ -880,6 +881,27 @@ mod tests {
         assert_ne!(host_state(), before);
         firewall::remove().await.unwrap();
         pass::remove().await.unwrap();
+
+        // Rules that can't be installed leave forwarding off: it is turned on last.
+        forwarding(false);
+        let dir = std::env::temp_dir().join("taillightd-failing-nft");
+        std::fs::create_dir_all(&dir).unwrap();
+        let nft = dir.join("nft");
+        std::fs::write(&nft, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&nft, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let path = std::env::var("PATH").unwrap();
+        // SAFETY: this test runs alone in its process, and nothing else uses the environment now.
+        unsafe { std::env::set_var("PATH", format!("{}:{path}", dir.display())) };
+        let failed = set_up_firewall(&own, v4, v6).await;
+        // SAFETY: as above.
+        unsafe { std::env::set_var("PATH", path) };
+        assert!(failed.is_err());
+        assert_eq!(
+            host::forwarding_off().len(),
+            2,
+            "forwarding turned on without the rules"
+        );
     }
 
     #[test]

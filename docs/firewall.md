@@ -15,7 +15,17 @@ tailnet addresses (`taillightd status`), and *offered routes* are `advertise_rou
 Each of these is a rule of taillightd's own table. Leaving one out has the effect given.
 
 1. **Forwarding on**: `net.ipv4.ip_forward=1` and `net.ipv6.conf.all.forwarding=1`. Without them,
-   taillightd offers nothing.
+   taillightd offers nothing. The package no longer turns them on at boot (earlier packages brought
+   `/usr/lib/sysctl.d/99-taillightd.conf`), so put them in a file of your own, for example
+   `/etc/sysctl.d/99-forwarding.conf`:
+
+   ```
+   net.ipv4.ip_forward = 1
+   net.ipv6.conf.all.forwarding = 1
+   ```
+
+   With IPv6 forwarding on, Linux ignores router advertisements on interfaces with `accept_ra = 1`;
+   if the host gets its IPv6 default route that way, add `net.ipv6.conf.<interface>.accept_ra = 2`.
 2. **Masquerade** what comes from the tunnel and leaves through another interface. Without it,
    replies to clients never come back.
 3. **Forward from the tunnel** to the internet, and the replies back into it. Nothing else may

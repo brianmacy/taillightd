@@ -132,8 +132,10 @@ to go down and up) and `peer_api` (port, `resolv_conf`). `taillightd check <file
 ### Supervision
 
 - Linux: systemd, `dist/taillightd.service`: `Restart=always`, `RestartSec=1`, state in
-  `/var/lib/taillightd`, capabilities limited to `CAP_NET_ADMIN`/`CAP_NET_RAW`, and
-  `dist/99-taillightd.conf` for the sysctls. Logs go to the journal (no ANSI colours).
+  `/var/lib/taillightd`, capabilities limited to `CAP_NET_ADMIN`/`CAP_NET_RAW`. The daemon turns the
+  forwarding sysctls on itself, after its rules (no sysctl.d file: one turned forwarding on at boot,
+  before the rules, and kept #21's `accept_ra` fix from applying). Logs go to the journal (no ANSI
+  colours).
 - macOS, if ever: a launchd daemon, as Porthole's `rdd`.
 - SIGTERM: remove the nftables table, stop the node (3 s limit), then the runtime (1 s limit:
   some of the node's blocking tasks never end, and without the limit the process hung after

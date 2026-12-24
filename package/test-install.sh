@@ -4,6 +4,11 @@
 set -euo pipefail
 DEB=$(realpath "$1")
 sudo apt-get install -y "$DEB"
+# It brings no sysctl.d file: forwarding is the daemon's to turn on, after its rules (#21).
+if dpkg -L taillightd | grep -q sysctl.d; then
+    echo "the package brings a sysctl.d file" >&2
+    exit 1
+fi
 systemd-analyze verify taillightd.service taillightd-ssh.service
 sudo taillightd check /etc/taillightd/taillightd.yaml
 sudo systemctl start taillightd
