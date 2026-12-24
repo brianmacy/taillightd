@@ -38,8 +38,9 @@ pub async fn tun_to_tailnet(
     let mut big = Vec::new();
     let mut buffers = Room(sender);
     loop {
-        // Each batch is handed over, with its packets, to be sealed where they are.
-        let mut batch = Vec::with_capacity(BATCH);
+        // Each batch is handed over, with its packets, to be sealed where they are. Reading stops
+        // at BATCH packets, and the last read may add a whole cut packet's segments.
+        let mut batch = Vec::with_capacity(BATCH + crate::offload::MOST_SEGMENTS);
         tun.read_batch(
             &mut buffers,
             &mut batch,

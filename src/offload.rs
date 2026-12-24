@@ -11,6 +11,9 @@ use std::mem::MaybeUninit;
 pub const VNET_HDR_LEN: usize = 10;
 /// The largest IP packet, and so the largest one that the kernel reads or that is joined here.
 pub const MAX_PACKET: usize = 65535;
+/// The most segments that one packet from the kernel is cut into, for a segment size of 536
+/// bytes, the least that TCP assumes. A smaller one still works, with more.
+pub const MOST_SEGMENTS: usize = MAX_PACKET.div_ceil(536);
 
 const NEEDS_CSUM: u8 = 1;
 const GSO_NONE: u8 = 0;
@@ -160,6 +163,7 @@ fn store_checksum(packet: &mut [u8], at: usize, acc: u64, offset: usize) {
     packet[at..at + 2].copy_from_slice(&sum.to_be_bytes());
 }
 
+/// Finishes a checksum that the kernel started: the field holds the pseudo-header's sum.
 #[cfg(test)]
 fn finish_checksum(packet: &mut [u8], start: usize, offset: usize) -> Result<(), Malformed> {
     if start + offset + 2 > packet.len() {
@@ -536,6 +540,7 @@ fn finish<P: AsRef<[u8]> + AsMut<[u8]>>(out: &mut Writes<P>, group: Group) {
     };
 }
 
+/// The sum of TCP's pseudo-header for the TCP segment at `l4` to the end of `packet`.
 fn pseudo_header(packet: &[u8], l4: usize) -> u64 {
     pseudo_header_of(packet, packet.len() - l4)
 }
@@ -557,8 +562,6 @@ fn ipv4_checksum(packet: &mut [u8]) {
     packet[10..12].copy_from_slice(&checksum.to_be_bytes());
 }
 
-/// RFC 1071's sum, of big-endian 16-bit words, not yet folded. It is taken four bytes at a
-/// time: folded, the sum of 32-bit words is the same.
 /// Copies `from` into `to`, of the same length, and adds its 16-bit words to `acc` as [`sum`]
 /// does: one pass over the bytes instead of two. `to` need not hold bytes yet.
 pub fn copy_and_sum(to: &mut [MaybeUninit<u8>], from: &[u8], mut acc: u64) -> u64 {
@@ -575,6 +578,8 @@ pub fn copy_and_sum(to: &mut [MaybeUninit<u8>], from: &[u8], mut acc: u64) -> u6
     sum(acc, rest)
 }
 
+/// RFC 1071's sum, of big-endian 16-bit words, not yet folded. It is taken four bytes at a
+/// time: folded, the sum of 32-bit words is the same.
 fn sum(mut acc: u64, data: &[u8]) -> u64 {
     let (words, rest) = data.as_chunks::<4>();
     for word in words {
