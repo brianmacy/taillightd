@@ -20,6 +20,10 @@ if sudo nsenter -t "$pid" -m sh -c 'touch /run/taillightd-probe' 2>/dev/null; th
     echo "the service may write anywhere in /run" >&2
     exit 1
 fi
+# It may set accept_ra as it turns IPv6 forwarding on (#21): the sandbox leaves those sysctls writable.
+for f in /proc/sys/net/ipv6/conf/default/accept_ra /proc/sys/net/ipv6/conf/all/forwarding; do
+    sudo nsenter -t "$pid" -m sh -c "v=\$(cat $f) && echo \"\$v\" > $f"
+done
 # A second one refuses to start beside it.
 if sudo taillightd run 2>/tmp/second; then
     echo "a second taillightd ran" >&2

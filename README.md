@@ -78,8 +78,9 @@ Settings are in `/etc/taillightd/taillightd.yaml`.
 
 systemd starts it again when it ends, and also when it hangs: it has to say it makes progress every 30 s
 (`WatchdogSec`), which it does only while it keeps checking its uplink. The programs it runs (`ip`, `nft`,
-`iptables`) get 10 s each. While it forwards IPv6, interfaces that take router advertisements are set to
-`accept_ra = 2`, so that one that gets its IPv6 route that way keeps it.
+`iptables`) get 10 s each. When it turns IPv6 forwarding on, interfaces that take router advertisements are set to
+`accept_ra = 2`, so that one that gets its IPv6 route that way keeps it. A host that already forwards
+IPv6 keeps its `accept_ra` as it is.
 
 Other Linux systems with systemd: unpack the tar archive over `/`, install nftables and iproute2, and run
 `systemd-tmpfiles --create taillightd.conf` once.

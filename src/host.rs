@@ -128,16 +128,19 @@ pub fn forwarding_off() -> Vec<&'static str> {
         .collect()
 }
 
-const FORWARDING: [&str; 2] = [
-    "/proc/sys/net/ipv4/ip_forward",
-    "/proc/sys/net/ipv6/conf/all/forwarding",
-];
+const IPV6_FORWARDING: &str = "/proc/sys/net/ipv6/conf/all/forwarding";
+
+const FORWARDING: [&str; 2] = ["/proc/sys/net/ipv4/ip_forward", IPV6_FORWARDING];
 
 /// Turn on forwarding, which an exit node needs. Go only warns when it is off; this machine
 /// has no other job, so the daemon turns it on.
 pub fn enable_forwarding() -> anyhow::Result<()> {
-    keep_router_advertisements(IPV6_CONF)?;
-    for path in forwarding_off() {
+    let off = forwarding_off();
+    // A host that already forwards IPv6 was set up by someone, with accept_ra as they want it there.
+    if off.contains(&IPV6_FORWARDING) {
+        keep_router_advertisements(IPV6_CONF)?;
+    }
+    for path in off {
         std::fs::write(path, "1").map_err(|e| forwarding_error(path, e))?;
     }
     Ok(())
@@ -147,8 +150,9 @@ const IPV6_CONF: &str = "/proc/sys/net/ipv6/conf";
 
 /// Once IPv6 forwarding is on, Linux takes no router advertisements on an interface whose
 /// `accept_ra` is 1, and drops the default routes they gave: a host that gets its IPv6 route that
-/// way would lose it while offering `::/0`. So interfaces that take them (and `default`, for
-/// those that come later) are set to 2, which takes them while forwarding. Those set to 0 stay.
+/// way would lose it while offering `::/0`. So, as forwarding is turned on, interfaces that take
+/// them (and `default`, for those that come later) are set to 2, which takes them while
+/// forwarding. Those set to 0 stay.
 fn keep_router_advertisements(conf: &str) -> anyhow::Result<()> {
     let entries = std::fs::read_dir(conf).with_context(|| format!("reading {conf}"))?;
     for entry in entries {
@@ -319,6 +323,26 @@ mod tests {
         }
     }
 
+    /// What decides whether `dev` takes router advertisements, for a failure's message.
+    #[cfg(target_os = "linux")]
+    fn state_of(dev: &str) -> String {
+        let out = |args: &[&str]| {
+            let out = std::process::Command::new("ip")
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let sysctl = |path: String| std::fs::read_to_string(path).unwrap_or_default();
+        format!(
+            "addresses {:?}, routes {:?}, accept_ra {:?}, forwarding {:?}",
+            out(&["-6", "addr", "show", "dev", dev]),
+            out(&["-6", "route", "show", "dev", dev]),
+            sysctl(format!("{IPV6_CONF}/{dev}/accept_ra")).trim(),
+            sysctl(format!("{IPV6_CONF}/{dev}/forwarding")).trim(),
+        )
+    }
+
     #[cfg(target_os = "linux")]
     /// Needs root: see the next test.
     #[test]
@@ -361,7 +385,8 @@ mod tests {
         while !default_route().contains("via fe80::1") {
             assert!(
                 start.elapsed() < Duration::from_secs(10),
-                "no route from the advertisements"
+                "no route from the advertisements: {}",
+                state_of("tlra0")
             );
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -373,13 +398,39 @@ mod tests {
         router.join().unwrap();
         assert!(
             route.contains("via fe80::1 dev tlra0"),
-            "default route after 7 s: {route:?}"
+            "default route after 7 s: {route:?}; {}",
+            state_of("tlra0")
         );
         let accept_ra = std::fs::read_to_string("/proc/sys/net/ipv6/conf/tlra0/accept_ra").unwrap();
         assert_eq!(accept_ra.trim(), "2");
     }
 
     #[cfg(target_os = "linux")]
+    /// Needs root: see the next test.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root, and its own process and network namespace"]
+    fn already_forwarding_in_this_namespace() {
+        if !crate::testing::own_process() {
+            return;
+        }
+        let accept_ra = "/proc/sys/net/ipv6/conf/tlra0/accept_ra";
+        ip("link add tlra0 type veth peer name tlra1");
+        std::fs::write(IPV6_FORWARDING, "1").unwrap();
+        std::fs::write(accept_ra, "1").unwrap();
+        enable_forwarding().unwrap();
+        assert_eq!(std::fs::read_to_string(accept_ra).unwrap().trim(), "1");
+    }
+
+    /// A host that already forwards IPv6 keeps its `accept_ra`: there, 1 ignores advertisements,
+    /// and 2 would take default routes that its owner chose not to.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root"]
+    fn a_host_that_forwards_keeps_its_accept_ra() {
+        crate::testing::in_own_namespace("host::tests::already_forwarding_in_this_namespace");
+    }
+
     /// A host that gets its IPv6 default route from router advertisements keeps it once the
     /// exit node turns forwarding on.
     #[test]
