@@ -99,7 +99,9 @@ def main():
                 if go:
                     spread_go = max(spread, max(go) - min(go))
                     gap = worse(statistics.median(v), statistics.median(go), more)
-                    if gap > spread_go:
+                    # Or every round worse than Go's worst, by more than noise.
+                    apart = min(go) - max(v) if more else min(v) - max(go)
+                    if gap > spread_go or (min(len(v), len(go)) >= ENOUGH and apart > FLOOR[metric]):
                         notes.append(f'{node} behind Go')
                     elif metric in DECIDING and gap > 0 and min(len(v), len(go)) < ENOUGH:
                         notes.append(f'{node} worse within the spread: more rounds')

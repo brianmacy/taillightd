@@ -4,7 +4,7 @@
 # Then verdict.py says for each case whether a build is behind Go or behind its accepted numbers.
 #
 #   compare.sh ROUNDS [OUT]
-#   NODES      "go name=/path/to/taillightd ..." (go is Go's tailscaled; default: go only)
+#   NODES      "go name=/path/to/taillightd[@settings.yaml] ..." (go is Go's tailscaled; default: go only)
 #   CASES      which loads: 1c-up 1c-down 1c-both 4c-up 4c-down 4c-both (default: all)
 #   EXIT_CPUS  the exit node's cores (default 0-3); clients and iperf3 run on CLIENT_CPUS
 #   BASELINE   the accepted numbers (default bench/baseline.yaml); CHECK: the build to judge
@@ -35,7 +35,9 @@ cl() { ip netns exec "$1" /bench/bin/tailscale --socket=/run/ts-$1.sock "${@:2}"
 ipof() {
   $HS nodes list -o json | python3 -c "import json,sys; print(*[n['ip_addresses'][0] for n in json.load(sys.stdin) if n['given_name']==sys.argv[1]])" "$1"
 }
-binary() { echo "${1#*=}"; }
+binary() { b=${1#*=}; echo "${b%@*}"; }
+# A node's settings, after an @ (name=path@settings.yaml), or the bench's.
+settings() { case $1 in *@*) echo "${1#*@}" ;; *) echo /bench/cfg/taillightd.yaml ;; esac; }
 # This headscale's policy approves nothing by itself: approve the exit node's routes once it offers them.
 approve() { # hostname
   n=0
@@ -51,7 +53,7 @@ for n in json.load(sys.stdin):
 start() { # node
   case $1 in
     go) sh /bench/scripts/go-exit-up.sh > /dev/null 2>&1 ;;
-    *) TL_BIN=$(binary "$1") sh /bench/scripts/rs-up.sh > /dev/null || exit 1 ;;
+    *) TL_BIN=$(binary "$1") TL_CFG=$(settings "$1") sh /bench/scripts/rs-up.sh > /dev/null || exit 1 ;;
   esac
 }
 name() { echo "${1%%=*}"; }
@@ -214,11 +216,14 @@ for r in $(seq 1 "$ROUNDS"); do
     ip netns exec client ping -c 200 -i 0.02 $T > /tmp/ping 2>&1
     read -r p50 p99 lost <<< "$(ping_stats /tmp/ping)"
     echo "$r $(name "$node") idle ping_p50=$p50 ping_p99=$p99 ping_lost=$lost" | tee -a "$OUT"
-    if [ "$r" = 1 ]; then
-      echo "# $(name "$node") paths: $(paths "$node")" | tee -a "$OUT"
-      echo "# $(name "$node") offloads: $(offloads "$node")" | tee -a "$OUT"
-    fi
-    for c in $CASES; do run_case "$r" "$node" "$c" | tee -a "$OUT"; done
+    [ "$r" = 1 ] && echo "# $(name "$node") offloads: $(offloads "$node")" | tee -a "$OUT"
+    for c in $CASES; do
+      run_case "$r" "$node" "$c" | tee -a "$OUT"
+      # Go's clients go direct only once traffic flows: their paths after the first load.
+      if [ "$r" = 1 ] && [ "$c" = "${CASES%% *}" ]; then
+        echo "# $(name "$node") paths: $(paths "$node")" | tee -a "$OUT"
+      fi
+    done
     stop "$node"
   done
 done
