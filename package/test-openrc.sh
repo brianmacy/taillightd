@@ -1,7 +1,9 @@
 #!/bin/sh
 # Install the tar archive on Alpine, start the services with OpenRC, and see it ask for a sign-in. Nobody signs
 # in, so nothing joins a tailnet. For throwaway Alpine containers, run as root with --init and the rights to
-# make a TUN device and firewall rules. Usage: test-openrc.sh ARCHIVE
+# make a TUN device and firewall rules. The init matters: without one that reaps orphans, a service's
+# supervise-daemon stays a zombie once it has stopped its program, and `rc-service ... stop` waits for it
+# forever. Usage: test-openrc.sh ARCHIVE
 set -eu
 ARCHIVE=$(realpath "$1")
 # Its own step, so that a mirror it can't reach says so.
