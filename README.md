@@ -48,9 +48,9 @@ With the fork's `.34`: as fast as Go's `tailscaled` in the bench, or faster, wit
 9.9 download with one client, 12.5 and 12.0 with four, against Go's 8.7, 9.1, 11.5 and 11.4, at about four fifths of
 Go's CPU per GB, with no packet dropped (ADR 0001, eighth pass). At equal load (10 Gbit/s in all) its ping is lower
 than Go's; at full load with four clients its ping is longer than Go's: by 1-5 ms at the 99th percentile, and the
-median by up to 0.8 ms with four clients uploading or both ways; and without load its ping's tail is longer
-than Go's (about 6.9 ms against 4.9 at the 99th percentile). Measured on arm64 Linux with Linux clients only:
-not yet on amd64, with macOS clients or on a real network.
+median by up to 0.8 ms with four clients uploading or both ways. Without load its ping is Go's after a rest (99th
+percentile 6.9 ms against 7.3), while in the first seconds after a start its tail may be longer than Go's. Measured
+on arm64 Linux with Linux clients only: not yet on amd64, with macOS clients or on a real network.
 
 ## Install
 

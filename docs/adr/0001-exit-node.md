@@ -398,9 +398,18 @@ paths direct. Five rounds, taking turns with Go's exit node; medians, and in bra
   4.4 MiB). A limit of 2 MiB or 1 MiB for "from overlay"
   alone left speed and drops as they were but did not shorten download's tail (p99 13.2 and 14.7 ms against
   12.6 with 4 MiB and Go's 10.4), so the limit stays.
-- **Open: the idle tail.** Without load our ping's tail is longer than Go's. Over all bench runs since `.33`
-  (71 of ours, builds and rounds mixed, against 44 of Go's), the second-highest of 200 pings has a median of
-  6.90 ms (quartiles 5.45-8.71) against Go's 4.94 (4.46-6.35); the median ping is 1.32 ms against 1.25.
+- **Ping without load: the first seconds, and after a rest.** Two measurements, of two things:
+  - In the first seconds after a start: `compare.sh`'s 200 pings, taken about 2 s after the node is ready.
+    Over all bench runs since `.33` (71 of ours, builds and rounds mixed, against 44 of Go's), the second-highest
+    of them has a median of 6.90 ms (quartiles 5.45-8.71) against Go's 4.94 (4.46-6.35); the median ping is
+    1.32 ms against 1.25. So our tail may be longer than Go's in the first seconds.
+  - After a minute of rest (`bench/idle.sh`, three rounds each of 3,000 pings, `.34` against Go): level with
+    Go. p99 6.85 ms against 7.28, p50 1.25 against 1.25. Inside the exit node, from the encrypted packet on its
+    LAN to the plain one on its TUN device and back (tcpdump), p99 is 3.13 ms against Go's 3.66; about two
+    thirds of the tail is outside it, in the clients and the VM, for both.
+  - Not the cause: the uplink check, whose rounds come next to 10% of the slow pings against 7% by chance, and
+    the timer as such: with `uplink.interval_secs: 600` p99 is 6.42 ms. Not timed: the programs that each
+    round of the rules starts, as this kernel has no process connector for `bench/forks.py`.
 - Reordering, without loss: one client downloading, the sender counts 113-147 reordering events a run, against
   Go's 52-70; with one TUN queue instead of two, 94-165. Its resends are Go's.
 - Not measured: amd64, macOS and other clients, a real network, many peers.

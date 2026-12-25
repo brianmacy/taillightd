@@ -10,6 +10,8 @@
 #   BASELINE   the accepted numbers (default bench/baseline.yaml); CHECK: the build to judge
 #   RATE       a cap on each client's iperf3 stream, such as 2.5G (default none)
 #   FAMILY     4: the LAN carries IPv4 only, so that every build's clients reach it the same way
+#   IDLE_REST  seconds of rest before the idle pings, so that they don't measure the start (default 60)
+#   IDLE_PINGS how many idle pings, 20 ms apart (default 1000)
 #
 # Each run prints one line per case: throughput, retransmits, ping under the load, the exit
 # node's CPU seconds per GB, and packets dropped on the exit node and the clients. drops_exit counts
@@ -114,11 +116,12 @@ print(*(sum(int(n) for n in re.findall(r'\b' + k + r'=(\d+)', line))
         for k in ('to_underlay', 'to_overlay', 'from_underlay', 'without_session', 'refused', 'dropped', 'queue_full')))
 "
 }
-ping_stats() { # file
-  python3 - "$1" <<'PY'
+ping_stats() { # file [count sent, 200 by default]
+  python3 - "$1" "${2:-200}" <<'PY'
 import re, sys
 r = sorted(float(x) for x in re.findall(r'time=([\d.]+)', open(sys.argv[1]).read()))
-print(f"{r[len(r)//2]:.2f} {r[min(len(r)-1, int(len(r)*0.99))]:.2f} {200-len(r)}" if r else "- - 200")
+sent = int(sys.argv[2])
+print(f"{r[len(r)//2]:.2f} {r[min(len(r)-1, int(len(r)*0.99))]:.2f} {sent-len(r)}" if r else f"- - {sent}")
 PY
 }
 ready() {
@@ -212,9 +215,10 @@ for r in $(seq 1 "$ROUNDS"); do
     for ns in $CLIENTS; do cl "$ns" ping --until-direct -c 60 "$ip" > /dev/null 2>&1; done
     n=0; while paths "$node" | grep -q relayed && [ $n -lt 60 ]; do sleep 0.5; n=$((n + 1)); done
     if ! ready; then echo "$r $(name "$node") no way out" | tee -a "$OUT"; stop "$node"; continue; fi
-    sleep 2
-    ip netns exec client ping -c 200 -i 0.02 $T > /tmp/ping 2>&1
-    read -r p50 p99 lost <<< "$(ping_stats /tmp/ping)"
+    # Idle: after a rest, as the first seconds after a start are another thing (ADR 0001, eighth pass).
+    sleep "${IDLE_REST:-60}"
+    ip netns exec client ping -c "${IDLE_PINGS:-1000}" -i 0.02 $T > /tmp/ping 2>&1
+    read -r p50 p99 lost <<< "$(ping_stats /tmp/ping "${IDLE_PINGS:-1000}")"
     echo "$r $(name "$node") idle ping_p50=$p50 ping_p99=$p99 ping_lost=$lost" | tee -a "$OUT"
     [ "$r" = 1 ] && echo "# $(name "$node") offloads: $(offloads "$node")" | tee -a "$OUT"
     for c in $CASES; do
