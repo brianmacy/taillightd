@@ -177,7 +177,7 @@ cargo build --release
 ```
 
 `package/build.sh` makes the static program, the package and the archive, on Linux with `musl-tools`.
-taillightd depends on the tailscale-rs fork by its release tag, `0.8.0+brianmacy.34`. The feature `insecure-bench-control` is only for the bench's
+taillightd depends on the tailscale-rs fork by its release tag, `0.8.0+brianmacy.35`: `.34`, measured above, and a fix so that a client whose access is taken away no longer keeps its connections through the exit node (brianmacy/tailscale-rs#28). The feature `insecure-bench-control` is only for the bench's
 plain-HTTP headscale.
 
 ## Bench
