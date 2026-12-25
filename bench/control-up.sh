@@ -5,7 +5,8 @@
 set -eu
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq iproute2 nftables iptables iperf3 iputils-ping python3 curl openssl procps kmod > /dev/null
+apt-get install -y -qq iproute2 nftables iptables iperf3 iputils-ping python3 curl openssl procps kmod \
+  ethtool strace util-linux bc linux-perf > /dev/null
 sh /bench/scripts/topo.sh
 # The exit node's namespace forwards, as a container runtime's --sysctl sets it. /proc/sys stays
 # read-only otherwise, as in a container, so taillightd does not turn it on itself.
@@ -15,7 +16,8 @@ mount -o remount,ro /proc/sys
 ip -n inet addr add 203.0.113.80/32 dev lo
 ip -n inet addr add 2001:db8:80::80/128 dev lo nodad
 ip -n inet route add 2001:db8:18::/64 dev eth0 2>/dev/null || true
-ip netns exec inet iperf3 -s -D
+# One iperf3 server per client: 5201, 5202, ...
+for n in $(seq 1 "${CLIENTS:-1}"); do ip netns exec inet ${CLIENT_CPUS:+taskset -c $CLIENT_CPUS} iperf3 -s -D -p $((5200 + n)); done
 # What the exit node's uplink check opens.
 ip netns exec inet python3 -m http.server 80 --bind :: > /dev/null 2>&1 &
 

@@ -201,6 +201,17 @@ container exec tl-bench sh /bench/scripts/rs-up.sh
 exit node's namespace as a container runtime does. Then `client-up.sh`, approve the routes with
 `headscale nodes approve-routes`, and `tailscale set --exit-node=100.64.0.1` in the client namespace.
 
+`bench/compare.sh` compares exit nodes: Go's and taillightd builds in turn, round after round, each pinned to the
+same cores, with one client and with four, uploading, downloading and both. For each case `verdict.py` says
+whether a build is behind Go, or behind the accepted numbers in `bench/baseline.yaml`, by more than the rounds'
+spread: in speed, ping (median, p99, lost), CPU per GB, packets dropped and TCP's resends. Every change to the
+packet path has to pass it. In a VM from `container.sh` with `CPUS=8 MEMORY=8g CLIENTS=4 CLIENT_CPUS=4-7`:
+
+```bash
+NODES="go new=/bench/tl/taillightd" bench/compare.sh 3
+python3 bench/verdict.py /tmp/compare.txt bench/baseline.yaml --accept new   # once it has passed
+```
+
 ## Checks
 
 ```bash

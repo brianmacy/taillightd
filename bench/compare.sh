@@ -1,0 +1,218 @@
+#!/bin/bash
+# Inside the bench VM (container.sh with CPUS=8 CLIENTS=4 CLIENT_CPUS=4-7): Go's tailscaled and
+# taillightd builds as the exit node, in turn, round after round, each pinned to the same cores.
+# Then verdict.py says for each case whether a build is behind Go or behind its accepted numbers.
+#
+#   compare.sh ROUNDS [OUT]
+#   NODES      "go name=/path/to/taillightd ..." (go is Go's tailscaled; default: go only)
+#   CASES      which loads: 1c-up 1c-down 1c-both 4c-up 4c-down 4c-both (default: all)
+#   EXIT_CPUS  the exit node's cores (default 0-3); clients and iperf3 run on CLIENT_CPUS
+#   BASELINE   the accepted numbers (default bench/baseline.yaml); CHECK: the build to judge
+#   RATE       a cap on each client's iperf3 stream, such as 2.5G (default none)
+#   FAMILY     4: the LAN carries IPv4 only, so that every build's clients reach it the same way
+#
+# Each run prints one line per case: throughput, retransmits, ping under the load, the exit
+# node's CPU seconds per GB, and packets dropped on the exit node and the clients. drops_exit counts
+# the exit namespace's UDP errors and interface drops and, for a taillightd that reports on SIGUSR1,
+# what it and its tailscale-rs device dropped (drops_tl, also apart). The TCP counters of all the
+# senders and receivers tell lost packets from reordered ones: reorder (SACK, timestamp and Reno
+# reordering seen), dsack (retransmits the receiver already had: spurious), ofo (segments that
+# arrived out of order).
+set -u
+ROUNDS=${1:-3}
+OUT=${2:-/tmp/compare.txt}
+NODES=${NODES:-go}
+CASES=${CASES:-1c-up 1c-down 1c-both 4c-up 4c-down 4c-both}
+export EXIT_CPUS=${EXIT_CPUS:-0-3}
+HERE=$(cd "$(dirname "$0")" && pwd)
+HS="/bench/bin/headscale -c /bench/hs/config.yaml"
+X="ip netns exec exitns"
+T=203.0.113.80
+CLIENTS=$(ip netns list | awk '/^client/ {print $1}' | sort)
+cl() { ip netns exec "$1" /bench/bin/tailscale --socket=/run/ts-$1.sock "${@:2}"; }
+
+ipof() {
+  $HS nodes list -o json | python3 -c "import json,sys; print(*[n['ip_addresses'][0] for n in json.load(sys.stdin) if n['given_name']==sys.argv[1]])" "$1"
+}
+binary() { echo "${1#*=}"; }
+# This headscale's policy approves nothing by itself: approve the exit node's routes once it offers them.
+approve() { # hostname
+  n=0
+  until id=$($HS nodes list -o json | python3 -c "
+import json, sys
+for n in json.load(sys.stdin):
+    if n['given_name'] == sys.argv[1] and '0.0.0.0/0' in (n.get('available_routes') or []):
+        print(n['id'])" "$1") && [ -n "$id" ]; do
+    n=$((n + 1)); [ $n -gt 60 ] && return 1; sleep 0.5
+  done
+  $HS nodes approve-routes -i "$id" -r 0.0.0.0/0,::/0 > /dev/null
+}
+start() { # node
+  case $1 in
+    go) sh /bench/scripts/go-exit-up.sh > /dev/null 2>&1 ;;
+    *) TL_BIN=$(binary "$1") sh /bench/scripts/rs-up.sh > /dev/null || exit 1 ;;
+  esac
+}
+name() { echo "${1%%=*}"; }
+host() { case $1 in go) echo exit-go ;; *) echo exit-rs ;; esac; }
+tun() { case $1 in go) echo tailscale0 ;; *) echo taillight0 ;; esac; }
+# Zombies of earlier runs share the name: only a live one counts.
+pid() {
+  case $1 in
+    go) for p in $(pgrep -x tailscaled); do grep -q ts-exit.sock /proc/$p/cmdline && echo $p; done | head -1 ;;
+    *) for p in $(pgrep -x taillightd); do grep -q "^State:.*Z" /proc/$p/status || echo $p; done | head -1 ;;
+  esac
+}
+stop() {
+  case $1 in go) sh /bench/scripts/stop.sh go-exit ;; *) sh /bench/scripts/stop.sh rs ;; esac
+  n=0; while [ -n "$(pid "$1")" ] && [ $n -lt 50 ]; do sleep 0.2; n=$((n + 1)); done
+}
+ticks() { awk '{print $14 + $15}' /proc/$1/stat; }
+# UDP errors in a namespace, and the drops of its interfaces.
+drops() {
+  ip netns exec "$1" awk '/^Udp: [0-9]/ {print $4 + $6 + $7}' /proc/net/snmp |
+    awk -v d="$(ip netns exec "$1" sh -c 'cat /sys/class/net/*/statistics/rx_dropped /sys/class/net/*/statistics/tx_dropped' | paste -sd+ | bc)" '{print $1 + d}'
+}
+alldrops() { s=0; for ns in $CLIENTS; do s=$((s + $(drops "$ns"))); done; echo $s; }
+# The TCP counters of every namespace with an end of the loads in it.
+tcpstats() {
+  for ns in $CLIENTS inet; do ip netns exec "$ns" cat /proc/net/netstat; done | python3 -c "
+import sys
+lines, sums = sys.stdin.read().split(chr(10)), {}
+for names, values in zip(lines[0::2], lines[1::2]):
+    if names.startswith('TcpExt:'):
+        for k, v in zip(names.split()[1:], values.split()[1:]):
+            sums[k] = sums.get(k, 0) + int(v)
+print(sums['TCPSACKReorder'] + sums['TCPTSReorder'] + sums['TCPRenoReorder'], sums['TCPDSACKRecv'], sums['TCPOFOQueue'])
+"
+}
+# What taillightd and its device dropped, from the report it logs on SIGUSR1; nothing for a build
+# without it, which SIGUSR1 would end.
+tlstats() { # node
+  case $1 in go) echo 0 0 0 0 0 0 0; return ;; esac
+  LC_ALL=C grep -q 'listening for SIGUSR1' "$(binary "$1")" || { echo 0 0 0 0 0 0 0; return; }
+  kill -USR1 "$(pid "$1")"; sleep 0.5
+  grep 'taillightd: packets ' /var/log/taillightd.log | tail -1 | sed 's/\x1b\[[0-9;]*m//g' | python3 -c "
+import re, sys
+line = sys.stdin.read()
+print(*(sum(int(n) for n in re.findall(r'\b' + k + r'=(\d+)', line))
+        for k in ('to_underlay', 'to_overlay', 'from_underlay', 'without_session', 'refused', 'dropped', 'queue_full')))
+"
+}
+ping_stats() { # file
+  python3 - "$1" <<'PY'
+import re, sys
+r = sorted(float(x) for x in re.findall(r'time=([\d.]+)', open(sys.argv[1]).read()))
+print(f"{r[len(r)//2]:.2f} {r[min(len(r)-1, int(len(r)*0.99))]:.2f} {200-len(r)}" if r else "- - 200")
+PY
+}
+ready() {
+  for ns in $CLIENTS; do
+    n=0; until ip netns exec "$ns" ping -c1 -W1 $T > /dev/null 2>&1; do
+      n=$((n + 1)); [ $n -gt 80 ] && return 1; sleep 0.5
+    done
+  done
+}
+
+# Which way each client reaches the exit node: an address (direct) or DERP.
+paths() { # node
+  for ns in $CLIENTS; do
+    cl "$ns" status --json | python3 -c "
+import json, sys
+s = json.load(sys.stdin)
+p = [p for p in s.get('Peer', {}).values() if p.get('HostName') == sys.argv[1]]
+print(sys.argv[2], 'direct ' + p[0]['CurAddr'] if p and p[0].get('CurAddr') else 'relayed (' + (p[0].get('Relay', '?') if p else 'no peer') + ')')
+" "$(host "$1")" "$ns"
+  done | paste -sd' '
+}
+# What the exit node's TUN device offloads, and whether its UDP socket batches (GSO, GRO), seen in
+# a second of its system calls under load.
+offloads() { # node
+  p=$(pid "$1")
+  feats=$($X ethtool -k "$(tun "$1")" 2>/dev/null | awk -F': ' '{sub(/^[ \t]+/, "")} /^(tx-tcp-segmentation|tx-tcp6-segmentation|tx-udp-segmentation|generic-receive-offload|rx-udp-gro-forwarding):/ {printf "%s=%s ", $1, $2}')
+  ip netns exec client iperf3 -c $T -p 5201 -t 3 --bidir > /dev/null 2>&1 &
+  sleep 1
+  timeout -s INT 1 strace -f -qq -e trace=sendmsg,sendmmsg,recvmsg,recvmmsg,setsockopt -p "$p" -o /tmp/sys.txt > /dev/null 2>&1
+  wait
+  # strace names these cmsg types only by number: 0x67 is UDP_SEGMENT, 0x68 UDP_GRO.
+  gso=$(grep -cE 'UDP_SEGMENT|SOL_UDP, cmsg_type=0x67' /tmp/sys.txt); gro=$(grep -cE 'UDP_GRO|SOL_UDP, cmsg_type=0x68' /tmp/sys.txt)
+  echo "${feats}udp-gso-calls=$gso udp-gro-calls=$gro"
+}
+
+run_case() { # round node case
+  local r=$1 node=$2 c=$3 n flag p t0 t1 e0 e1 d0 d1 l0 l1 tcp0 tcp1
+  n=${c%%c-*}; case ${c#*-} in up) flag= ;; down) flag=-R ;; both) flag=--bidir ;; esac
+  p=$(pid "$node")
+  l0=$(tlstats "$node"); tcp0=$(tcpstats)
+  t0=$(ticks "$p"); e0=$(drops exitns); d0=$(alldrops)
+  i=0
+  for ns in $(echo "$CLIENTS" | head -"$n"); do
+    i=$((i + 1))
+    ip netns exec "$ns" iperf3 -c $T -p $((5200 + i)) -t 6 -O 1 $flag ${RATE:+-b $RATE} -J > /tmp/ip-$i.json 2> /dev/null &
+  done
+  sleep 1.5
+  ip netns exec client ping -c 200 -i 0.02 $T > /tmp/ping 2>&1
+  wait
+  t1=$(ticks "$p"); e1=$(drops exitns); d1=$(alldrops)
+  l1=$(tlstats "$node"); tcp1=$(tcpstats)
+  python3 - "$r" "$(name "$node")" "$c" "$((t1 - t0))" "$((e1 - e0))" "$((d1 - d0))" "$(ping_stats /tmp/ping)" "$n" "$l0" "$l1" "$tcp0" "$tcp1" <<'PY'
+import json, sys
+r, node, case, ticks, edrop, cdrop, ping, n, l0, l1, tcp0, tcp1 = sys.argv[1:]
+kinds = ('to_underlay', 'to_overlay', 'from_underlay', 'without_session', 'refused', 'offload', 'queue_full')
+tl = [int(b) - int(a) for a, b in zip(l0.split(), l1.split())]
+tdrop = sum(tl)
+where = ','.join(f'{k}:{v}' for k, v in zip(kinds, tl) if v) or '-'
+
+reorder, dsack, ofo = (int(b) - int(a) for a, b in zip(tcp0.split(), tcp1.split()))
+gbps = byts = retr = 0
+for i in range(1, int(n) + 1):
+    end = json.load(open(f'/tmp/ip-{i}.json')).get('end', {})
+    for k in ('sum_received', 'sum_received_bidir_reverse'):
+        if k in end:
+            gbps += end[k]['bits_per_second'] / 1e9
+            byts += end[k]['bytes']
+    for k in ('sum_sent', 'sum_sent_bidir_reverse'):
+        retr += end.get(k, {}).get('retransmits', 0)
+p50, p99, lost = ping.split()
+cpu = int(ticks) / 100 / (byts / 1e9) if byts else 0
+print(f"{r} {node} {case} gbps={gbps:.2f} retr={retr} ping_p50={p50} ping_p99={p99} ping_lost={lost} "
+      f"cpu_s_per_gb={cpu:.3f} drops_exit={int(edrop) + int(tdrop)} drops_tl={tdrop} drops_clients={cdrop} "
+      f"reorder={reorder} dsack={dsack} ofo={ofo} tl_where={where}")
+PY
+}
+
+if [ "${FAMILY:-}" = 4 ]; then
+  mount -o remount,rw /proc/sys
+  for ns in exitns $CLIENTS; do ip netns exec "$ns" sysctl -qw net.ipv6.conf.eth-lan.disable_ipv6=1; done
+  mount -o remount,ro /proc/sys
+fi
+: > "$OUT"
+for r in $(seq 1 "$ROUNDS"); do
+  for node in $NODES; do
+    start "$node"
+    approve "$(host "$node")"
+    ip=$(ipof "$(host "$node")")
+    for ns in $CLIENTS; do until cl "$ns" set --exit-node="$ip" 2> /dev/null; do sleep 0.5; done; done
+    # Measure only once every client reaches the exit node directly, not through DERP.
+    for ns in $CLIENTS; do cl "$ns" ping --until-direct -c 60 "$ip" > /dev/null 2>&1; done
+    n=0; while paths "$node" | grep -q relayed && [ $n -lt 60 ]; do sleep 0.5; n=$((n + 1)); done
+    if ! ready; then echo "$r $(name "$node") no way out" | tee -a "$OUT"; stop "$node"; continue; fi
+    sleep 2
+    ip netns exec client ping -c 200 -i 0.02 $T > /tmp/ping 2>&1
+    read -r p50 p99 lost <<< "$(ping_stats /tmp/ping)"
+    echo "$r $(name "$node") idle ping_p50=$p50 ping_p99=$p99 ping_lost=$lost" | tee -a "$OUT"
+    if [ "$r" = 1 ]; then
+      echo "# $(name "$node") paths: $(paths "$node")" | tee -a "$OUT"
+      echo "# $(name "$node") offloads: $(offloads "$node")" | tee -a "$OUT"
+    fi
+    for c in $CASES; do run_case "$r" "$node" "$c" | tee -a "$OUT"; done
+    stop "$node"
+  done
+done
+for ns in $CLIENTS; do cl "$ns" set --exit-node= > /dev/null; done
+if [ "${FAMILY:-}" = 4 ]; then
+  mount -o remount,rw /proc/sys
+  for ns in exitns $CLIENTS; do ip netns exec "$ns" sysctl -qw net.ipv6.conf.eth-lan.disable_ipv6=0; done
+  mount -o remount,ro /proc/sys
+fi
+python3 "$HERE/verdict.py" "$OUT" "${BASELINE:-$HERE/baseline.yaml}" ${CHECK:+--check "$CHECK"}
