@@ -133,8 +133,12 @@ pub async fn write_queue<P: AsRef<[u8]> + AsMut<[u8]>>(
     }
 }
 
-/// Writes `batch`, emptying it.
-async fn write_batch<P: AsRef<[u8]> + AsMut<[u8]>>(
+/// The most packets joined and written before other tasks get a turn: a large batch, such as a
+/// sender's many tiny segments, holds up no one for long.
+const WRITE_TURN: usize = 1024;
+
+/// Writes `batch`, emptying it, `WRITE_TURN` packets at a time.
+pub async fn write_batch<P: AsRef<[u8]> + AsMut<[u8]>>(
     number: usize,
     tun: &Tun,
     batch: &mut Vec<P>,
@@ -144,18 +148,25 @@ async fn write_batch<P: AsRef<[u8]> + AsMut<[u8]>>(
     counters.queues[number]
         .written
         .fetch_add(batch.len() as u64, Relaxed);
-    tun.prepare(batch.drain(..), writes, &counters.offload);
-    for (hdr, parts) in writes.iter() {
-        // A packet the kernel refuses (no route, a bad header) is dropped, as a router
-        // would; the next one may well pass.
-        if let Err(e) = tun.write(hdr, parts).await
-            && counters.write_errors.fetch_add(1, Relaxed) == 0
-        {
-            tracing::warn!(error = %e, "the kernel refused a packet; counting the rest");
+    let mut packets = batch.drain(..);
+    loop {
+        tun.prepare(packets.by_ref().take(WRITE_TURN), writes, &counters.offload);
+        for (hdr, parts) in writes.iter() {
+            // A packet the kernel refuses (no route, a bad header) is dropped, as a router
+            // would; the next one may well pass.
+            if let Err(e) = tun.write(hdr, parts).await
+                && counters.write_errors.fetch_add(1, Relaxed) == 0
+            {
+                tracing::warn!(error = %e, "the kernel refused a packet; counting the rest");
+            }
         }
+        // The packets go back to the tunnel's pool.
+        writes.clear();
+        if packets.len() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
     }
-    // The packets go back to the tunnel's pool.
-    writes.clear();
 }
 
 /// The packets waiting for one queue's writer.

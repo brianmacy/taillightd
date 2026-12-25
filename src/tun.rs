@@ -101,6 +101,14 @@ impl Tun {
         Self::open_with(name, false, queues)
     }
 
+    /// A stand-in for the device in tests: `file`, which must be non-blocking.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn from_file(file: File, offload: bool) -> io::Result<Self> {
+        // SAFETY: as in `open_with`: the `File` owns its descriptor until the `AsyncFd` drops it.
+        let fd = unsafe { AsyncFd::register(file) }.map_err(|e| e.into_parts().1)?;
+        Ok(Self { fd, offload })
+    }
+
     fn open_with(name: &str, offload: bool, queues: bool) -> anyhow::Result<Self> {
         let file = OpenOptions::new()
             .read(true)
@@ -317,6 +325,47 @@ mod tests {
         assert_eq!(packet.as_ref(), &sent[..1280], "read no more than the MTU");
         assert_eq!(packet.as_ref().as_ptr(), at);
         assert!(packet.headroom() >= 16 && packet.capacity() - packet.len() >= 31);
+    }
+
+    /// A large batch is written a turn at a time: a task that waits meanwhile runs before the
+    /// batch is all written. A pipe stands in for the TUN device; it holds the whole batch.
+    #[test]
+    fn a_large_batch_lets_others_run_while_it_is_written() {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for both.
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
+            0
+        );
+        // SAFETY: both are new, and each is owned by one `File` from here.
+        let (read, write) = unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ran = rt.block_on(async {
+            let tun = Tun::from_file(write, false).unwrap();
+            let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = ran.clone();
+            let other = tokio::spawn(async move {
+                loop {
+                    counted.fetch_add(1, Relaxed);
+                    tokio::task::yield_now().await;
+                }
+            });
+            // 3000 packets of 20 bytes: three turns, and 60,000 bytes, which the pipe holds.
+            let mut batch: Vec<Vec<u8>> = (0..3000).map(|_| vec![0x45; 20]).collect();
+            let counters = crate::forward::Counters::default();
+            let mut writes = crate::offload::Writes::new();
+            crate::forward::write_batch(0, &tun, &mut batch, &mut writes, &counters).await;
+            let ran = ran.load(Relaxed);
+            other.abort();
+            ran
+        });
+        assert!(ran >= 2, "the other task ran {ran} times");
+        let mut written = Vec::new();
+        (&read).read_to_end(&mut written).unwrap();
+        assert_eq!(written.len(), 3000 * 20);
     }
 
     const BYTES: usize = 16 << 20;

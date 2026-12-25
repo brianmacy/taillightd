@@ -5,6 +5,7 @@
 //! segments of a flow in one batch from the tailnet are joined ([`coalesce`]) and written at once.
 //! Nothing waits for more packets to join: what one batch holds is all that is joined.
 
+use std::hash::BuildHasher;
 use std::mem::MaybeUninit;
 
 /// `struct virtio_net_hdr`, which the kernel puts before each packet: its size.
@@ -248,9 +249,18 @@ pub struct Writes<P> {
     packets: Vec<P>,
     /// For each packet, the next one of the same write, or [`END`].
     next: Vec<usize>,
-    /// The groups that [`coalesce`] is joining, kept for the room.
-    open: Vec<Group>,
+    /// The groups that [`coalesce`] is joining, in [`BUCKETS`] buckets of [`WAYS`] by their flow;
+    /// kept for the room.
+    open: Vec<Option<Group>>,
+    /// The slots of `open` that were filled in this batch.
+    used: Vec<usize>,
 }
+
+/// Groups are found by a keyed hash of their flow, among at most `WAYS` in its bucket: the work
+/// for each packet does not grow with the number of flows, however a sender picks them. A full
+/// bucket finishes its oldest group early, which joins less but is always right.
+const BUCKETS: usize = 128;
+const WAYS: usize = 8;
 
 struct Write {
     hdr: VnetHdr,
@@ -268,6 +278,7 @@ impl<P: AsRef<[u8]>> Writes<P> {
             packets: Vec::new(),
             next: Vec::new(),
             open: Vec::new(),
+            used: Vec::new(),
         }
     }
 
@@ -342,27 +353,28 @@ pub fn coalesce<P: AsRef<[u8]> + AsMut<[u8]>>(
     out: &mut Writes<P>,
 ) {
     let mut open = std::mem::take(&mut out.open);
+    if open.is_empty() {
+        open.resize_with(BUCKETS * WAYS, || None);
+    }
+    let mut used = std::mem::take(&mut out.used);
     for packet in packets {
         let bytes = packet.as_ref();
         let Some(segment) = Segment::of(bytes) else {
             // A packet of a flow that is being joined could overtake it; the flow's next segment
             // starts a new packet instead.
             if let Some(flow) = Segment::flow_of(bytes)
-                && let Some(index) = open
-                    .iter()
-                    .position(|group| same_flow(out.first(group.write), group.l4, bytes, flow))
+                && let Some(slot) = find(&open, out, bytes, flow)
+                && let Some(group) = open[slot].take()
             {
-                finish(out, open.swap_remove(index));
+                finish(out, group);
             }
             out.push(packet);
             continue;
         };
         let pushed = bytes[segment.l4 + 13] & PSH != 0;
-        let joined = open
-            .iter()
-            .position(|group| same_flow(out.first(group.write), group.l4, bytes, segment.l4));
-        if let Some(index) = joined {
-            let group = &mut open[index];
+        if let Some(slot) = find(&open, out, bytes, segment.l4)
+            && let Some(group) = &mut open[slot]
+        {
             if group.takes(out.first(group.write), bytes, &segment) {
                 let at = out.packets.len();
                 out.next[group.last] = at;
@@ -374,11 +386,13 @@ pub fn coalesce<P: AsRef<[u8]> + AsMut<[u8]>>(
                 group.next_seq = segment.seq.wrapping_add(segment.len as u32);
                 group.pushed |= pushed;
                 if pushed || segment.len < group.segment_len || group.count == MOST_PARTS {
-                    finish(out, open.swap_remove(index));
+                    let group = open[slot].take().unwrap();
+                    finish(out, group);
                 }
                 continue;
             }
-            finish(out, open.swap_remove(index));
+            let group = open[slot].take().unwrap();
+            finish(out, group);
         }
         let group = Group {
             write: out.len(),
@@ -391,15 +405,72 @@ pub fn coalesce<P: AsRef<[u8]> + AsMut<[u8]>>(
             count: 1,
             pushed,
         };
-        out.push(packet);
         if !pushed {
-            open.push(group);
+            let slot = place(&mut open, out, bytes, segment.l4);
+            open[slot] = Some(group);
+            used.push(slot);
+        }
+        out.push(packet);
+    }
+    for slot in used.drain(..) {
+        if let Some(group) = open[slot].take() {
+            finish(out, group);
         }
     }
-    for group in open.drain(..) {
+    out.open = open;
+    out.used = used;
+}
+
+/// The slot of the group that `packet`'s flow is joining, if there is one.
+fn find<P: AsRef<[u8]>>(
+    open: &[Option<Group>],
+    out: &Writes<P>,
+    packet: &[u8],
+    l4: usize,
+) -> Option<usize> {
+    let first = bucket(packet, l4) * WAYS;
+    (first..first + WAYS).find(|&slot| {
+        open[slot]
+            .as_ref()
+            .is_some_and(|group| same_flow(out.first(group.write), group.l4, packet, l4))
+    })
+}
+
+/// A free slot for a new group of `packet`'s flow, which has none: in a full bucket, the oldest
+/// group's, finished first.
+fn place<P: AsRef<[u8]> + AsMut<[u8]>>(
+    open: &mut [Option<Group>],
+    out: &mut Writes<P>,
+    packet: &[u8],
+    l4: usize,
+) -> usize {
+    let first = bucket(packet, l4) * WAYS;
+    let slots = first..first + WAYS;
+    if let Some(free) = slots.clone().find(|&slot| open[slot].is_none()) {
+        return free;
+    }
+    let oldest = slots
+        .min_by_key(|&slot| open[slot].as_ref().map_or(0, |group| group.write))
+        .unwrap();
+    if let Some(group) = open[oldest].take() {
         finish(out, group);
     }
-    out.open = open;
+    oldest
+}
+
+/// The bucket of `packet`'s flow: its addresses and ports, hashed with a key of this process's
+/// own, so that a sender cannot choose flows that share one.
+fn bucket(packet: &[u8], l4: usize) -> usize {
+    static KEY: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if tests::ONE_BUCKET.get() {
+        return 0;
+    }
+    let addresses = if l4 == 20 { 12..20 } else { 8..40 };
+    let hash = KEY
+        .get_or_init(std::hash::RandomState::new)
+        .hash_one((&packet[addresses], &packet[l4..l4 + 4]));
+    (hash % BUCKETS as u64) as usize
 }
 
 /// A data segment of TCP that may be joined to others: no IP options or fragments, only ACK and
@@ -501,6 +572,8 @@ impl Group {
 
 /// Whether `packet`'s addresses and ports are those of the packet `first`.
 fn same_flow(first: &[u8], l4: usize, packet: &[u8], packet_l4: usize) -> bool {
+    #[cfg(test)]
+    tests::COMPARED.set(tests::COMPARED.get() + 1);
     let addresses = if l4 == 20 { 12..20 } else { 8..40 };
     l4 == packet_l4
         && first[0] >> 4 == packet[0] >> 4
@@ -607,6 +680,90 @@ mod tests {
     use super::*;
 
     use crate::testing::Fresh;
+
+    thread_local! {
+        /// How often two flows were compared.
+        pub static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Every flow in one bucket, as if a sender could choose them so.
+        pub static ONE_BUCKET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// A segment of `payload` of flow `n` (its source port and the last byte of its address).
+    fn of_flow(n: u32, seq: u32, payload: &[u8]) -> Vec<u8> {
+        let mut p = segment(false, seq, payload, ACK);
+        p[15] = (n >> 16) as u8;
+        p[20..22].copy_from_slice(&(n as u16).to_be_bytes());
+        ipv4_checksum(&mut p);
+        checksum_again(&mut p);
+        p
+    }
+
+    /// The comparisons that joining `packets` takes, and what it writes.
+    fn compared(packets: Vec<Vec<u8>>) -> (usize, Vec<(VnetHdr, Vec<u8>)>) {
+        COMPARED.set(0);
+        let out = joined(packets);
+        (COMPARED.get(), out)
+    }
+
+    /// Each packet is compared with at most `WAYS` groups, for many flows and for flows that all
+    /// land in one bucket: a batch of tiny segments, each of another flow, costs no more per
+    /// packet than one of a few flows.
+    #[test]
+    fn flows_are_found_with_work_that_does_not_grow_with_them() {
+        for one in [false, true] {
+            ONE_BUCKET.set(one);
+            for flows in [64, 1000, 12_400] {
+                let packets: Vec<_> = (0..flows).map(|n| of_flow(n, 1, b"x")).collect();
+                let (comparisons, out) = compared(packets);
+                assert_eq!(out.len(), flows as usize, "a packet lost or joined");
+                assert!(
+                    comparisons <= WAYS * flows as usize,
+                    "{comparisons} comparisons for {flows} flows, one bucket {one}"
+                );
+            }
+        }
+        ONE_BUCKET.set(false);
+    }
+
+    /// A few hundred ordinary flows, their segments interleaved, are joined as fully as one.
+    #[test]
+    fn hundreds_of_flows_are_joined_fully() {
+        let flows = 300;
+        let packets: Vec<_> = (0..4)
+            .flat_map(|i| (0..flows).map(move |n| of_flow(n, 1 + i * 100, &data(100))))
+            .collect();
+        let out = joined(packets);
+        // Now and then a bucket fills and a flow's segments go in two packets.
+        assert!(out.len() < flows as usize * 11 / 10, "{} writes", out.len());
+        assert!(out.iter().all(|(_, p)| tcp_checksum_ok(p) || p.len() > 152));
+        let segments: usize = out.iter().map(|(_, p)| (p.len() - 52) / 100).sum();
+        assert_eq!(segments, 4 * flows as usize);
+    }
+
+    /// Flows that share a full bucket lose nothing and keep their order: the oldest group is
+    /// finished early.
+    #[test]
+    fn a_full_bucket_finishes_its_oldest_and_loses_nothing() {
+        ONE_BUCKET.set(true);
+        let flows = WAYS as u32 + 1;
+        let packets: Vec<_> = (0..2)
+            .flat_map(|i| (0..flows).map(move |n| of_flow(n, 1 + i * 100, &data(100))))
+            .collect();
+        let out = joined(packets);
+        ONE_BUCKET.set(false);
+        let segments: usize = out.iter().map(|(_, p)| (p.len() - 52) / 100).sum();
+        assert_eq!(segments, 2 * flows as usize);
+        // Each flow's segments are written in their order, whole.
+        let mut next = std::collections::HashMap::new();
+        for (_, p) in &out {
+            assert!(tcp_checksum_ok(p) || p.len() > 152);
+            let flow = u16::from_be_bytes([p[20], p[21]]);
+            let seq = u32::from_be_bytes(p[24..28].try_into().unwrap());
+            let expected = next.entry(flow).or_insert(1);
+            assert_eq!(seq, *expected, "flow {flow} out of order");
+            *expected += (p.len() - 52) as u32;
+        }
+    }
 
     /// What `coalesce` writes, each write's parts put together as the kernel gets them.
     fn joined(packets: Vec<Vec<u8>>) -> Vec<(VnetHdr, Vec<u8>)> {
