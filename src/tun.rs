@@ -477,6 +477,19 @@ mod tests {
         }
     }
 
+    /// A flow's addresses and ports, hashed: the same for all of its packets.
+    fn flow_of(packet: &[u8]) -> usize {
+        use std::hash::{Hash, Hasher};
+        let (addresses, l4) = if packet[0] >> 4 == 4 {
+            (&packet[12..20], usize::from(packet[0] & 0x0f) * 4)
+        } else {
+            (&packet[8..40], 40)
+        };
+        let mut hasher = std::hash::DefaultHasher::new();
+        (addresses, &packet[l4..l4 + 4]).hash(&mut hasher);
+        hasher.finish() as usize
+    }
+
     const FLOWS: usize = 16;
     const FLOW_BYTES: usize = 2 << 20;
 
@@ -541,11 +554,26 @@ mod tests {
             let write = count_wire(there, queue.clone(), counters.clone(), usize::MAX);
             wires.push(rt.spawn(write));
         } else {
-            let (mut spread, writers) = crate::forward::Spread::new(here.len());
-            for (number, (queue, writes)) in here.iter().zip(writers).enumerate() {
-                let write =
-                    crate::forward::write_queue(number, queue.clone(), writes, counters.clone());
-                wires.push(rt.spawn(write));
+            // The device hands each flow to one receiver; here a hash of its addresses and ports
+            // stands in for it, and each queue's writer writes what its channel brings.
+            let mut channels = Vec::new();
+            for (number, queue) in here.iter().enumerate() {
+                let (send, mut receive) = tokio::sync::mpsc::unbounded_channel::<Vec<Vec<u8>>>();
+                channels.push(send);
+                let (queue, counters) = (queue.clone(), counters.clone());
+                wires.push(rt.spawn(async move {
+                    let mut writes = crate::offload::Writes::new();
+                    while let Some(mut batch) = receive.recv().await {
+                        crate::forward::write_batch(
+                            number,
+                            &queue,
+                            &mut batch,
+                            &mut writes,
+                            &counters,
+                        )
+                        .await;
+                    }
+                }));
             }
             let spreading = counters.clone();
             wires.push(rt.spawn(async move {
@@ -562,8 +590,15 @@ mod tests {
                         )
                         .await
                         .unwrap();
-                    let batch = std::mem::take(&mut batch);
-                    spread.send(batch, &spreading);
+                    let mut each: Vec<Vec<Vec<u8>>> = channels.iter().map(|_| Vec::new()).collect();
+                    for packet in batch.drain(..) {
+                        each[flow_of(&packet) % channels.len()].push(packet);
+                    }
+                    for (channel, packets) in channels.iter().zip(each) {
+                        if !packets.is_empty() {
+                            channel.send(packets).unwrap();
+                        }
+                    }
                 }
             }));
         }
@@ -585,8 +620,6 @@ mod tests {
         ends.into_iter().for_each(|end| end.join().unwrap());
         peer.join().unwrap();
         wires.iter().for_each(|wire| wire.abort());
-        let lost = counters.queue_full.load(Relaxed);
-        assert_eq!(lost, 0, "packets lost to full queues");
         let each = |f: fn(&crate::forward::QueueCounters) -> &AtomicU64| {
             counters.queues[..queues]
                 .iter()

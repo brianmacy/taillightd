@@ -122,11 +122,14 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
 - Both directions were pumped on one task: spreading them over two tasks was slower in the bench
   (see below), while each packet still cost copies and allocations. With those gone, each
   direction has its own task, and the TUN device has several queues (`tun.queues`). The kernel
-  reads a flow's packets from the queue that last wrote one of that flow, so packets from the
-  tailnet are spread over the queues by a hash of their flow, each queue with a writer task of its
-  own; the replies then come back on that queue, read on its own task. A writer that falls behind
-  loses its packets, counted, rather than holding up the others. To be measured in the one
-  comparison with Go.
+  reads a flow's packets from the queue that last wrote one of that flow, so the tailscale-rs
+  device hands each flow from the tailnet to one of as many receivers as there are queues
+  (`Device::packet_tunnel_queues`, by a keyed hash of its addresses and ports), and each queue's
+  task writes what its receiver brings; the replies then come back on that queue, read on its own
+  task. A receiver that is behind makes the device wait rather than drop, as Go's TUN writes do,
+  and the UDP socket's buffer holds what arrives meanwhile. taillightd's own spreading over the
+  queues dropped at a full queue instead: 40,000-70,000 packets a run with four clients
+  uploading, each a TCP resend, where Go lost none (`bench/compare.sh`).
 
 ### Configuration
 

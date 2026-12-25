@@ -470,17 +470,19 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
         }
     };
 
-    let tunnel = device.packet_tunnel().await?;
+    let queues = tun.len();
+    // One receiver for each queue: the device hands it the packets of the flows it chose for it.
+    let tunnel = device
+        .packet_tunnel_queues(std::num::NonZeroUsize::new(queues).context("no TUN queue")?)
+        .await?;
     let counters = daemon.counters.clone();
     daemon.problem(None);
     let mtu = usize::from(config.tun.mtu);
     let offload = tun[0].offload();
-    let queues = tun.len();
     // Each queue's packets to the tailnet on a task of its own, and those from it on another, so
-    // that neither direction waits on the other and the flows that the kernel spreads among the
-    // queues are cut on several cores.
+    // that neither direction waits on the other and the flows are cut and joined on several cores.
     let mut directions = tokio::task::JoinSet::new();
-    for (number, queue) in tun.iter().enumerate() {
+    for ((number, queue), receiver) in tun.iter().enumerate().zip(tunnel.receivers) {
         let up = forward::tun_to_tailnet(
             number,
             queue.clone(),
@@ -489,9 +491,9 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
             counters.clone(),
         );
         directions.spawn(async move { up.await.context("tun to tailnet") });
+        let down = forward::tailnet_to_tun(number, queue.clone(), receiver, counters.clone());
+        directions.spawn(async move { down.await.context("tailnet to tun") });
     }
-    let down = forward::tailnet_to_tun(tun, tunnel.receiver, counters.clone());
-    directions.spawn(async move { down.await.context("tailnet to tun") });
     // Every minute, and at once on SIGUSR1, which the bench sends around each of its loads.
     let mut asked = signal(SignalKind::user_defined1()).context("listening for SIGUSR1")?;
     let report = async {
@@ -521,7 +523,6 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
                 cut = counters.offload.cut.load(Relaxed),
                 joined = counters.offload.joined.load(Relaxed),
                 dropped = counters.offload.dropped.load(Relaxed),
-                queue_full = counters.queue_full.load(Relaxed),
                 read = ?counters.queues[..queues].iter().map(|q| q.read.load(Relaxed)).collect::<Vec<_>>(),
                 written = ?counters.queues[..queues].iter().map(|q| q.written.load(Relaxed)).collect::<Vec<_>>(),
                 "packets"
