@@ -256,8 +256,9 @@ pub struct Writes<P> {
     used: Vec<usize>,
 }
 
-/// Groups are found by a keyed hash of their flow, among at most `WAYS` in its bucket: the work
-/// for each packet does not grow with the number of flows, however a sender picks them. A full
+/// Groups are found by a keyed hash of their flow, among at most `WAYS` in its bucket, after the
+/// group that the last packet joined: the work for each packet does not grow with the number of
+/// flows, however a sender picks them. A full
 /// bucket finishes its oldest group early, which joins less but is always right.
 const BUCKETS: usize = 128;
 const WAYS: usize = 8;
@@ -357,13 +358,16 @@ pub fn coalesce<P: AsRef<[u8]> + AsMut<[u8]>>(
         open.resize_with(BUCKETS * WAYS, || None);
     }
     let mut used = std::mem::take(&mut out.used);
+    // The slot of the group that the last packet went to: a run of one flow's segments finds it
+    // there, without hashing.
+    let mut last = None;
     for packet in packets {
         let bytes = packet.as_ref();
         let Some(segment) = Segment::of(bytes) else {
             // A packet of a flow that is being joined could overtake it; the flow's next segment
             // starts a new packet instead.
             if let Some(flow) = Segment::flow_of(bytes)
-                && let Some(slot) = find(&open, out, bytes, flow)
+                && let (Some(slot), _) = find(&open, out, bytes, flow, last)
                 && let Some(group) = open[slot].take()
             {
                 finish(out, group);
@@ -372,9 +376,11 @@ pub fn coalesce<P: AsRef<[u8]> + AsMut<[u8]>>(
             continue;
         };
         let pushed = bytes[segment.l4 + 13] & PSH != 0;
-        if let Some(slot) = find(&open, out, bytes, segment.l4)
+        let (found, bucket) = find(&open, out, bytes, segment.l4, last);
+        if let Some(slot) = found
             && let Some(group) = &mut open[slot]
         {
+            last = Some(slot);
             if group.takes(out.first(group.write), bytes, &segment) {
                 let at = out.packets.len();
                 out.next[group.last] = at;
@@ -406,9 +412,10 @@ pub fn coalesce<P: AsRef<[u8]> + AsMut<[u8]>>(
             pushed,
         };
         if !pushed {
-            let slot = place(&mut open, out, bytes, segment.l4);
+            let slot = place(&mut open, out, bytes, segment.l4, bucket);
             open[slot] = Some(group);
             used.push(slot);
+            last = Some(slot);
         }
         out.push(packet);
     }
@@ -421,30 +428,43 @@ pub fn coalesce<P: AsRef<[u8]> + AsMut<[u8]>>(
     out.used = used;
 }
 
-/// The slot of the group that `packet`'s flow is joining, if there is one.
+/// The slot of the group that `packet`'s flow is joining, if there is one: `last` first, then its
+/// bucket, which is also returned once it has been hashed. At most `WAYS + 1` flows are compared.
 fn find<P: AsRef<[u8]>>(
     open: &[Option<Group>],
     out: &Writes<P>,
     packet: &[u8],
     l4: usize,
-) -> Option<usize> {
-    let first = bucket(packet, l4) * WAYS;
-    (first..first + WAYS).find(|&slot| {
+    last: Option<usize>,
+) -> (Option<usize>, Option<usize>) {
+    let joining = |slot: usize| {
         open[slot]
             .as_ref()
             .is_some_and(|group| same_flow(out.first(group.write), group.l4, packet, l4))
-    })
+    };
+    if let Some(slot) = last
+        && joining(slot)
+    {
+        return (Some(slot), None);
+    }
+    let bucket = bucket(packet, l4);
+    let first = bucket * WAYS;
+    (
+        (first..first + WAYS).find(|&slot| joining(slot)),
+        Some(bucket),
+    )
 }
 
-/// A free slot for a new group of `packet`'s flow, which has none: in a full bucket, the oldest
-/// group's, finished first.
+/// A free slot for a new group of `packet`'s flow, which has none, in its bucket (hashed here if
+/// `bucket` is not known yet): in a full bucket, the oldest group's, finished first.
 fn place<P: AsRef<[u8]> + AsMut<[u8]>>(
     open: &mut [Option<Group>],
     out: &mut Writes<P>,
     packet: &[u8],
     l4: usize,
+    bucket: Option<usize>,
 ) -> usize {
-    let first = bucket(packet, l4) * WAYS;
+    let first = bucket.unwrap_or_else(|| self::bucket(packet, l4)) * WAYS;
     let slots = first..first + WAYS;
     if let Some(free) = slots.clone().find(|&slot| open[slot].is_none()) {
         return free;
@@ -463,8 +483,11 @@ fn place<P: AsRef<[u8]> + AsMut<[u8]>>(
 fn bucket(packet: &[u8], l4: usize) -> usize {
     static KEY: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
     #[cfg(test)]
-    if tests::ONE_BUCKET.get() {
-        return 0;
+    {
+        tests::HASHED.set(tests::HASHED.get() + 1);
+        if tests::ONE_BUCKET.get() {
+            return 0;
+        }
     }
     let addresses = if l4 == 20 { 12..20 } else { 8..40 };
     let hash = KEY
@@ -575,10 +598,11 @@ fn same_flow(first: &[u8], l4: usize, packet: &[u8], packet_l4: usize) -> bool {
     #[cfg(test)]
     tests::COMPARED.set(tests::COMPARED.get() + 1);
     let addresses = if l4 == 20 { 12..20 } else { 8..40 };
+    // The ports first: they tell most flows apart, in one word.
     l4 == packet_l4
+        && first[l4..l4 + 4] == packet[l4..l4 + 4]
         && first[0] >> 4 == packet[0] >> 4
         && first[addresses.clone()] == packet[addresses]
-        && first[l4..l4 + 4] == packet[l4..l4 + 4]
 }
 
 /// Gives a joined packet its lengths, and the header that tells the kernel how to cut it again.
@@ -684,6 +708,8 @@ mod tests {
     thread_local! {
         /// How often two flows were compared.
         pub static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// How often a flow was hashed.
+        pub static HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// Every flow in one bucket, as if a sender could choose them so.
         pub static ONE_BUCKET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -705,8 +731,8 @@ mod tests {
         (COMPARED.get(), out)
     }
 
-    /// Each packet is compared with at most `WAYS` groups, for many flows and for flows that all
-    /// land in one bucket: a batch of tiny segments, each of another flow, costs no more per
+    /// Each packet is compared with at most `WAYS + 1` groups (the last one's, then its bucket),
+    /// for many flows and for flows that all land in one bucket: a batch of tiny segments, each of another flow, costs no more per
     /// packet than one of a few flows.
     #[test]
     fn flows_are_found_with_work_that_does_not_grow_with_them() {
@@ -717,12 +743,27 @@ mod tests {
                 let (comparisons, out) = compared(packets);
                 assert_eq!(out.len(), flows as usize, "a packet lost or joined");
                 assert!(
-                    comparisons <= WAYS * flows as usize,
+                    comparisons <= (WAYS + 1) * flows as usize,
                     "{comparisons} comparisons for {flows} flows, one bucket {one}"
                 );
             }
         }
         ONE_BUCKET.set(false);
+    }
+
+    /// A run of one flow's segments finds its group without hashing, in one comparison each.
+    #[test]
+    fn a_run_of_one_flow_is_joined_without_hashing() {
+        let packets: Vec<_> = (0..40)
+            .map(|i| of_flow(7, 1 + i * 100, &data(100)))
+            .collect();
+        HASHED.set(0);
+        let (comparisons, out) = compared(packets);
+        assert_eq!(out.len(), 1);
+        // The first segment is hashed once, to be looked for and placed; the others are found in
+        // the last slot.
+        assert_eq!(HASHED.get(), 1);
+        assert_eq!(comparisons, 39);
     }
 
     /// A few hundred ordinary flows, their segments interleaved, are joined as fully as one.
