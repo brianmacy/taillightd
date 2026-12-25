@@ -216,6 +216,14 @@ NODES="go new=/bench/tl/taillightd" bench/compare.sh 3
 python3 bench/verdict.py /tmp/compare.txt bench/baseline.yaml --accept new   # once it has passed
 ```
 
+`bench/idle.sh` looks at ping without load, in the same turns: the first 200 pings after a start, 3,000 after a
+minute of rest, the time each spends inside the exit node (tcpdump on its LAN and TUN interfaces, both ways),
+its wake-ups per second, and whether the slow pings come with a period or beside the node's own checks:
+
+```bash
+NODES="go new=/bench/tl/taillightd" FAMILY=4 bench/idle.sh 3   # idle.py sums it up
+```
+
 taillightd logs what it forwarded and dropped every minute, and at once on `SIGUSR1`: its own counters and those
 of its tailscale-rs device, by where the packets were lost. The bench reads them around each load.
 

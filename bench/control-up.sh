@@ -6,7 +6,7 @@ set -eu
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq iproute2 nftables iptables iperf3 iputils-ping python3 curl openssl procps kmod \
-  ethtool strace util-linux bc linux-perf > /dev/null
+  ethtool strace util-linux bc linux-perf tcpdump > /dev/null
 sh /bench/scripts/topo.sh
 # The exit node's namespace forwards, as a container runtime's --sysctl sets it. /proc/sys stays
 # read-only otherwise, as in a container, so taillightd does not turn it on itself.
