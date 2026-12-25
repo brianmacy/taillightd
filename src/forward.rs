@@ -126,6 +126,8 @@ pub async fn write_batch<P: AsRef<[u8]> + AsMut<[u8]>>(
     }
 }
 
+/// The tunnel's buffers, with room in front of the packet for its header and behind it for its
+/// tag, so that it is sealed where it was read.
 struct Room(PacketSender);
 
 impl Buffers for Room {
