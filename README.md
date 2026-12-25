@@ -17,7 +17,8 @@ tailnet. What it does:
 - Offers the exit routes only while it can forward and reach the internet, and withdraws them when
   its uplink fails, so that clients choose another exit node.
 - Keeps clients out of the machine's own networks and addresses, unless you offer them. Its nftables table
-  is put back at once when another firewall throws it out, as `systemctl reload nftables` does.
+  is put back at once when another firewall throws it out, as `systemctl reload nftables` does, and follows
+  the machine's addresses at once as the kernel reports them; while nothing changes it runs no program.
   Loopback, link-local (a cloud's metadata service), multicast and broadcast addresses stay out of
   reach even when an offered route takes them in.
 - Drops packets from other interfaces that claim a tailnet address or are sent to the node's own, as Go

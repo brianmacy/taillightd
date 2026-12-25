@@ -80,6 +80,14 @@ uplink:
   up_after: 1
   hold_down_secs: 60
 
+# How the firewall rules follow the host. The kernel reports each change to its addresses and links,
+# and `nft monitor` each change to the ruleset; a round follows each burst of reports, once none has
+# come for settle_ms. Where nothing reports, as with iptables-legacy or while a report was lost, a
+# slow check every check_secs finds the change.
+changes:
+  settle_ms: 200
+  check_secs: 300
+
 # The peer API, as Go's: Go clients that use this node as their exit node send it all their DNS
 # queries, so that names resolve as they do where the traffic leaves. Clients find the port in
 # the netmap, and the tailnet's rules must let them reach the internet. Leave out to have none;

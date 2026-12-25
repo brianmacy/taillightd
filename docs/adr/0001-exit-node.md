@@ -88,12 +88,23 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
   - **MSS clamping** of forwarded SYNs to the route's MTU, both ways (Go's `ClampMSSToPMTU`,
     which Go uses in its Kubernetes egress; cheap insurance against PMTU black holes);
   - **masquerade** of everything that leaves through another interface.
-- The table is checked whenever the ruleset changes (`nft monitor`) and every `uplink.interval_secs`,
-  and put back when something took it away or changed it, as a reload of `nftables.service` does
+- The table is checked whenever the ruleset changes (`nft monitor`) or the host's addresses or links
+  do (the kernel's reports over rtnetlink, `changes.settle_ms` after the first of a burst), and put
+  back when something took it away or changed it, as a reload of `nftables.service` does
   with `flush ruleset`. If it can't be put back, the node stops (and systemd starts it again, offering
   nothing until it can forward): without the table, clients would reach the host's networks. The
   table comes first in each round, also when the host's networks can't be listed; when they change
   and the new table can't be installed, the node goes on only if the old one is still there as it was.
+- **No polling.** While nothing changes, keeping the rules starts no program: each round ran `nft`,
+  `iptables` and `ip6tables`, and before that `ip`, about 70,000 programs a day at a 5 s interval.
+  The host's addresses come from the kernel over netlink, subscribed first and listed after, so that
+  no change falls in between; all of them, of links that are down too, without the TUN device's and
+  the tailnet's. A slow round every `changes.check_secs` (300) only where nothing would report: with
+  iptables-legacy, whose rules `nft monitor` doesn't see, or while `nft monitor` or the subscription
+  is gone. Lost reports (`ENOBUFS`) or a subscription that ended lead to a full round at once; it is
+  taken up again after a growing wait (1 s, doubling, up to `changes.check_secs`), with a warning.
+  Reading and subscribing needs no capability. Next: the ruleset's reports over netlink too, in
+  place of `nft monitor`.
 - Forwarding sysctls are turned on if they are off (Go only warns; this machine has no other job).
 - **Offer only what works** (fail-over): Taillight drops a candidate exit node that does not
   offer both default routes, and Go clients can't choose one. So:
@@ -425,9 +436,9 @@ paths direct. Five rounds, taking turns with Go's exit node; medians, and in bra
 | 4 | Recovery after the exit node restarts | the restart pause | **built**: fork branch `unknown-session-handshake` (11a85de, off `.19`), not in Go: when a known peer keeps sending for a session the node lost, the node starts a handshake with it after 250 ms, at most once per peer every 5 s. taillightd also keeps a fixed `udp_port`. Gap with both: 2.1–2.9 s in 12 of 13 runs, 7.3 s in one (third and fourth pass). For clients on the same LAN, the fork's `disco-introductions` (for `.21`) learns their addresses from disco pings (fifth pass). Left: the 2 s start, for which the TUN and table could come up before control answers |
 | 5 | Throughput (a third of Go's) | busy exit nodes | **built**: segmentation offload on the TUN device in taillightd (sixth pass, #17), batched UDP with GSO/GRO, crypto on several cores and receivers by flow in the fork (`.34`): faster than Go in every case, with less CPU and no drops (eighth pass). Left: at full load with four clients the ping's tail is 1-5 ms longer than Go's |
 | 6 | The node's runtime does not end on its own after `Device::shutdown` | clean restarts | worked around with `shutdown_timeout`; upstream PR 470 ("don't panic on runtime shutdown") is related; look at it in the fork |
-| 7 | The host's LANs were read once at start | guest Wi-Fi on hosts whose addresses change | **built**: read again every `uplink.interval_secs`, and the table is replaced when they changed |
+| 7 | The host's LANs were read once at start | guest Wi-Fi on hosts whose addresses change | **built**: followed as the kernel reports each change of addresses and links, and the table is replaced when they changed |
 | 9 | The peer API's DNS answered every name; Go refuses names in the netmap's `DNS.ExitNodeFilteredSet` | Go parity | **built**: fork branch `exit-dns-filter` (aa1508e, on `peerapi-dns`): `StateUpdate::exit_node_filtered_set` and `Device::exit_node_dns_allows` (Go's matching: exact names, dot-prefixed suffixes, everything refused before the first netmap); taillightd answers a filtered name with `REFUSED` and the question, as Go. Tests in `ts_control`, `ts_runtime` (end to end through a node) and `src/doh.rs`. Not done: Go also lets the node's own untagged user in without the rule check; an exit node is normally tagged |
-| 8 | Docker, ufw or another iptables firewall with a `drop` policy | hosts that run more than this | **built** (`src/pass.rs`): where such a firewall filters, rules at the top of its `FORWARD` and `INPUT` let through what comes from the tunnel, the replies to it, WireGuard's port and the peer API's port; nothing else, where Go accepts all from the tunnel. Checked again every `uplink.interval_secs`, since a firewall that is loaded again throws them out. Not handled: firewalld, whose own table drops on its own; put the tunnel into its `trusted` zone |
+| 8 | Docker, ufw or another iptables firewall with a `drop` policy | hosts that run more than this | **built** (`src/pass.rs`): where such a firewall filters, rules at the top of its `FORWARD` and `INPUT` let through what comes from the tunnel, the replies to it, WireGuard's port and the peer API's port; nothing else, where Go accepts all from the tunnel. Checked again whenever the ruleset changes (and every `changes.check_secs` with iptables-legacy), since a firewall that is loaded again throws them out. Not handled: firewalld, whose own table drops on its own; put the tunnel into its `trusted` zone |
 
 Not gaps: the packet filter already applies the tailnet's rules to forwarded packets;
 `.16` already lets ICMPv6 "packet too big" and fragments in; IPv6 forwarding and NAT work

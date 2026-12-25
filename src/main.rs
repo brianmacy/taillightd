@@ -605,6 +605,9 @@ fn passes(config: &Config) -> pass::Passes {
 
 /// Keeps the rules right while the machine changes: its networks (another address from DHCP, a new
 /// Docker network), and another firewall that is loaded again without ours or changes our table.
+/// A round follows each burst of the kernel's reports of addresses and links and of `nft monitor`'s
+/// of the ruleset, and none comes while nothing changes (ADR 0001, polling); a slow round only where
+/// one of them can't tell: iptables-legacy, or while a report source is gone.
 /// Ends if our table is gone or changed and can't be put back: without it clients would reach the
 /// host's networks, so the node stops forwarding, and systemd starts it again.
 async fn keep_rules(
@@ -612,43 +615,97 @@ async fn keep_rules(
     kept: Option<(firewall::Rules, String)>,
     daemon: &Daemon,
 ) -> anyhow::Result<()> {
+    use tokio::time::{Instant, sleep_until};
     // The host's own firewall keeps them.
     let Some((mut rules, mut installed)) = kept else {
         return std::future::pending().await;
     };
     let passes = passes(config);
-    let mut every = tokio::time::interval(config.uplink.interval());
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Without `nft monitor`, the rounds still find it, only later.
-    let mut changes = match firewall::Changes::watch() {
+    let settle = config.changes.settle();
+    let check = config.changes.check();
+    // iptables-legacy's rules change apart from nf_tables, unseen by `nft monitor`.
+    let legacy = pass::legacy().await;
+    if legacy {
+        tracing::info!(every = ?check, "iptables-legacy: checking its rules in slow rounds");
+    }
+    let mut slow = tokio::time::interval_at(Instant::now() + check, check);
+    slow.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ruleset = match firewall::Changes::watch() {
         Ok(changes) => Some(changes),
         Err(e) => {
             tracing::warn!(
                 error = format!("{e:#}"),
-                "not told of changes to the ruleset"
+                every = ?check,
+                "not told of changes to the ruleset: checking it in slow rounds"
             );
             None
         }
     };
+    // Subscribed to again after a growing wait while it fails.
+    const FIRST_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+    let mut wait = FIRST_WAIT;
+    let mut networks: Option<host::Networks> = None;
+    let mut subscribe = Instant::now();
     let mut failing = false;
     loop {
-        let changed = async {
-            match &mut changes {
-                Some(watching) => watching.next().await,
+        let unsubscribed = networks.is_none();
+        let slow_needed = legacy || ruleset.is_none() || unsubscribed;
+        let ruleset_changed = async {
+            match &mut ruleset {
+                Some(watching) => watching.next(settle).await,
+                None => std::future::pending().await,
+            }
+        };
+        let networks_changed = async {
+            match &mut networks {
+                Some(watching) => watching.next(settle).await,
                 None => std::future::pending().await,
             }
         };
         tokio::select! {
-            _ = every.tick() => {}
-            seen = changed => {
+            _ = slow.tick(), if slow_needed => {}
+            seen = ruleset_changed => {
                 if seen.is_none() {
-                    tracing::warn!("nft monitor ended: checking the rules in rounds only");
-                    changes = None;
+                    tracing::warn!(every = ?check, "nft monitor ended: checking the rules in slow rounds");
+                    ruleset = None;
+                }
+            }
+            seen = networks_changed => match seen {
+                Some(host::Report::Changed) => {}
+                Some(host::Report::Lost) => {
+                    tracing::warn!("reports of the host's networks were lost: looking at them all");
+                }
+                None => {
+                    tracing::warn!(
+                        again_in = ?wait,
+                        "the kernel's reports of the host's networks ended: looking at them in slow \
+                         rounds until subscribed again"
+                    );
+                    networks = None;
+                    subscribe = Instant::now() + wait;
+                }
+            },
+            () = sleep_until(subscribe), if unsubscribed => {
+                match host::Networks::watch(&config.tun.name) {
+                    // A change may have come while it was gone.
+                    Ok(watching) => {
+                        networks = Some(watching);
+                        wait = FIRST_WAIT;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = format!("{e:#}"), again_in = ?wait, "not told of changes to the host's networks");
+                        subscribe = Instant::now() + wait;
+                        wait = (wait * 2).min(check);
+                        continue;
+                    }
                 }
             }
         }
         let result = async {
-            let lan = host::lan_subnets(&config.tun.name).await;
+            let lan = match &networks {
+                Some(watching) => watching.subnets().await,
+                None => host::lan_subnets(&config.tun.name).await,
+            };
             if rules.keep(&mut installed, lan).await? {
                 tracing::warn!("something took our nftables table away or changed it: put back");
             }
@@ -668,7 +725,7 @@ async fn keep_rules(
                 daemon.problem(None);
             }
             Ok(()) => {}
-            // Once, not every few seconds.
+            // Once, not each round.
             Err(e) if !failing => {
                 failing = true;
                 let problem = format!("the firewall rules may be out of date: {e:#}");
@@ -829,6 +886,72 @@ mod tests {
                 "{directives}"
             );
         }
+    }
+
+    /// Idle, keeping the rules starts no program; a new address is in them at once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root, and a minute"]
+    fn idle_rules_start_no_program() {
+        crate::testing::in_own_namespace("tests::idle_rules_in_this_namespace");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "run by idle_rules_start_no_program, in a namespace of its own"]
+    async fn idle_rules_in_this_namespace() {
+        if !crate::testing::own_process() {
+            return;
+        }
+        let table = || {
+            let out = std::process::Command::new("nft")
+                .args(["list", "table", "inet", "taillightd"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let config = Config::parse(include_str!("../config/taillightd.example.yaml")).unwrap();
+        let kept = set_up_firewall(
+            &config,
+            "100.64.0.9".parse().unwrap(),
+            "fd7a:115c:a1e0::9".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let daemon = Daemon::new(&config, "egress-1".into());
+        let checks = async {
+            // Its first round, and `nft monitor`'s start.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let before = host::programs_started();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!(
+                host::programs_started() - before,
+                0,
+                "programs started over an idle minute"
+            );
+            assert!(!table().contains("198.51.100.99"));
+            let ok = std::process::Command::new("ip")
+                .args(["addr", "add", "198.51.100.99/32", "dev", "lo"])
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            let start = std::time::Instant::now();
+            while !table().contains("198.51.100.99") {
+                assert!(
+                    start.elapsed() < Duration::from_secs(3),
+                    "the new address is not in the rules: {}",
+                    table()
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            result = keep_rules(&config, kept, &daemon) => panic!("keep_rules ended: {result:?}"),
+            () = checks => {}
+        }
+        firewall::remove().await.unwrap();
+        pass::remove().await.unwrap();
     }
 
     #[test]

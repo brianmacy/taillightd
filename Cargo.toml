@@ -33,6 +33,12 @@ ts_tls_util = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+
 # Only for the bench's private headscale, which serves plain HTTP. Never in a release build.
 ts_control = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.35", optional = true }
 
+# The host's addresses and links, from the kernel: the same crate as the fork's network monitor.
+[target.'cfg(target_os = "linux")'.dependencies]
+futures-channel = "0.3"
+futures-util = { version = "0.3", default-features = false }
+rtnetlink = "0.24"
+
 # musl's own allocator is slow, above all with several threads.
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = { version = "0.1", default-features = false }

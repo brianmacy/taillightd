@@ -258,10 +258,11 @@ impl Changes {
         })
     }
 
-    /// Waits for a change, then for the rest of its burst. `None` once `nft monitor` has ended.
-    pub async fn next(&mut self) -> Option<()> {
+    /// Waits for a change, then `settle` longer for the rest of its burst. `None` once `nft monitor`
+    /// has ended.
+    pub async fn next(&mut self, settle: Duration) -> Option<()> {
         self.changed.recv().await?;
-        let quiet = Instant::now() + Duration::from_millis(200);
+        let quiet = Instant::now() + settle;
         while let Ok(Some(())) = tokio::time::timeout_at(quiet, self.changed.recv()).await {}
         Some(())
     }
@@ -409,10 +410,13 @@ mod tests {
         // `nft monitor` may need a moment before it listens.
         tokio::time::sleep(Duration::from_millis(500)).await;
         nft(&format!("delete table inet {TABLE}\n")).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), changes.next())
-            .await
-            .expect("told of the change")
-            .expect("nft monitor still runs");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            changes.next(Duration::from_millis(200)),
+        )
+        .await
+        .expect("told of the change")
+        .expect("nft monitor still runs");
         assert_eq!(listing().await.unwrap(), None);
         assert!(rules.ensure(&mut installed).await.unwrap());
         assert_eq!(listing().await.unwrap().as_ref(), Some(&installed));

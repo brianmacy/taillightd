@@ -42,6 +42,8 @@ pub struct Config {
     #[serde(default)]
     pub uplink: Uplink,
     #[serde(default)]
+    pub changes: Changes,
+    #[serde(default)]
     pub peer_api: Option<PeerApi>,
     /// SSH under the tailnet's rules; off without it.
     #[serde(default)]
@@ -232,6 +234,47 @@ impl Default for Uplink {
     }
 }
 
+/// How the rules follow the host. The kernel reports changes to its addresses and links, and `nft
+/// monitor` to the ruleset; a round of the rules follows each burst of them. A slow check backs them up
+/// where nothing reports: iptables-legacy, or while a report is lost.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Changes {
+    /// How long a burst of reports may go on before its round, which then sees all of them.
+    #[serde(default = "Changes::default_settle")]
+    pub settle_ms: u64,
+    /// Between slow checks, where one is needed.
+    #[serde(default = "Changes::default_check")]
+    pub check_secs: u64,
+}
+
+impl Changes {
+    fn default_settle() -> u64 {
+        200
+    }
+
+    fn default_check() -> u64 {
+        300
+    }
+
+    pub fn settle(&self) -> Duration {
+        Duration::from_millis(self.settle_ms)
+    }
+
+    pub fn check(&self) -> Duration {
+        Duration::from_secs(self.check_secs)
+    }
+}
+
+impl Default for Changes {
+    fn default() -> Self {
+        Self {
+            settle_ms: Self::default_settle(),
+            check_secs: Self::default_check(),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tun {
@@ -336,6 +379,14 @@ impl Config {
         }
         if uplink.timeout_secs > uplink.interval_secs {
             bail!("uplink.timeout_secs must not be longer than uplink.interval_secs");
+        }
+        if self.changes.check_secs == 0 {
+            bail!("changes.check_secs must be above 0");
+        }
+        if self.changes.settle_ms > 10_000 {
+            bail!(
+                "changes.settle_ms must be at most 10000: the rules would follow the host that late"
+            );
         }
         if uplink.down_after == 0 || uplink.up_after == 0 {
             bail!("uplink.down_after and uplink.up_after must be above 0");
@@ -465,6 +516,16 @@ mod tests {
     }
 
     #[test]
+    fn changes_settle_briefly_and_are_checked_slowly() {
+        let config = Config::parse(EXAMPLE).unwrap();
+        assert_eq!(config.changes.settle(), Duration::from_millis(200));
+        assert_eq!(config.changes.check(), Duration::from_secs(300));
+        let text = EXAMPLE.replace("changes:\n  settle_ms: 200\n  check_secs: 300\n", "");
+        assert_ne!(text, EXAMPLE);
+        assert_eq!(Config::parse(&text).unwrap().changes.check_secs, 300);
+    }
+
+    #[test]
     fn mistakes_are_refused() {
         for (from, to) in [
             ("advertise_routes: []", "advertise_routes: [0.0.0.0/0]"),
@@ -478,6 +539,9 @@ mod tests {
             ("timeout_secs: 2", "timeout_secs: 9"),
             ("interval_secs: 5", "interval_secs: 0"),
             ("port: 5252", "port: 0"),
+            ("check_secs: 300", "check_secs: 0"),
+            ("settle_ms: 200", "settle_ms: 60000"),
+            ("settle_ms: 200", "settle_ms: 200\n  every_secs: 5"),
             ("# ssh: {}", "ssh: { port: 5252 }"),
             ("# ssh: {}", "ssh: { port: 0 }"),
             (

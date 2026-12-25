@@ -4,6 +4,7 @@ use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr},
     process::{Output, Stdio},
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
     time::Duration,
 };
 
@@ -21,11 +22,20 @@ pub async fn output(command: &mut Command, input: Option<&[u8]>) -> io::Result<O
     output_within(command, input, PROGRAM_LIMIT).await
 }
 
+/// How many programs [`output`] has started: none while nothing changes (ADR 0001, polling).
+static STARTED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(test, target_os = "linux"))]
+pub fn programs_started() -> u64 {
+    STARTED.load(Relaxed)
+}
+
 async fn output_within(
     command: &mut Command,
     input: Option<&[u8]>,
     limit: Duration,
 ) -> io::Result<Output> {
+    STARTED.fetch_add(1, Relaxed);
     let program = command
         .as_std()
         .get_program()
@@ -205,38 +215,204 @@ fn forwarding_error(path: &str, e: std::io::Error) -> anyhow::Error {
 
 /// The subnets of the host's interfaces, other than the tunnel's: Go's `interfaceRoutes`, which an
 /// exit node's default route must not reach. Single addresses (`/32`, `/128`, as a cloud VM's public
-/// address or one from DHCPv6) are the host's own, which Go keeps from the default route too.
+/// address or one from DHCPv6) are the host's own, which Go keeps from the default route too. Those
+/// of links that are down too, as `ip -o addr show` lists them.
 pub async fn lan_subnets(tun: &str) -> anyhow::Result<Vec<IpNet>> {
-    let out = output(Command::new("ip").args(["-o", "addr", "show"]), None)
-        .await
-        .context("running ip")?;
-    if !out.status.success() {
-        bail!("ip addr: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(parse_subnets(&String::from_utf8_lossy(&out.stdout), tun))
+    netlink::lan_subnets(tun).await
 }
 
-fn parse_subnets(text: &str, tun: &str) -> Vec<IpNet> {
+/// `lan_subnets` of the addresses, each with its link's name.
+#[cfg(any(target_os = "linux", test))]
+fn own_subnets<'a>(addresses: impl IntoIterator<Item = (&'a str, IpNet)>, tun: &str) -> Vec<IpNet> {
     let tailnet: [IpNet; 2] = [TAILNET_V4.parse().unwrap(), TAILNET_V6.parse().unwrap()];
-    let mut nets: Vec<IpNet> = text
-        .lines()
-        .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let _index = words.next()?;
-            let name = words.next()?;
-            let family = words.next()?;
-            let addr = words.next()?;
-            if name == tun || !matches!(family, "inet" | "inet6") {
-                return None;
-            }
-            let net: IpNet = addr.parse().ok()?;
-            let ours = tailnet.iter().any(|t| t.contains(&net.addr()));
-            (!ours).then(|| net.trunc())
-        })
+    let mut nets: Vec<IpNet> = addresses
+        .into_iter()
+        .filter(|(name, net)| *name != tun && !tailnet.iter().any(|t| t.contains(&net.addr())))
+        .map(|(_, net)| net.trunc())
         .collect();
     nets.sort();
     nets.dedup();
     nets
+}
+
+/// What [`Networks::next`] tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "only Linux's netlink reports")
+)]
+pub enum Report {
+    /// An address or a link changed.
+    Changed,
+    /// Reports were lost (`ENOBUFS`: the kernel had more than the socket could hold), so anything
+    /// may have changed.
+    Lost,
+}
+
+pub use netlink::Networks;
+
+#[cfg(target_os = "linux")]
+mod netlink {
+    use std::collections::HashMap;
+
+    use anyhow::Context;
+    use futures_channel::mpsc::UnboundedReceiver;
+    use futures_util::{StreamExt, TryStreamExt};
+    use ipnet::IpNet;
+    use rtnetlink::{
+        Handle, MulticastGroup,
+        packet_core::{NetlinkMessage, NetlinkPayload},
+        packet_route::{RouteNetlinkMessage, address::AddressAttribute, link::LinkAttribute},
+        sys::{AsyncSocket, SocketAddr},
+    };
+    use tokio::{task::JoinHandle, time::Instant};
+
+    use super::Report;
+
+    const GROUPS: [MulticastGroup; 3] = [
+        MulticastGroup::Link,
+        MulticastGroup::Ipv4Ifaddr,
+        MulticastGroup::Ipv6Ifaddr,
+    ];
+
+    pub async fn lan_subnets(tun: &str) -> anyhow::Result<Vec<IpNet>> {
+        let (connection, handle, _) =
+            rtnetlink::new_connection().context("opening a netlink socket")?;
+        let connection = tokio::spawn(connection);
+        let nets = subnets(&handle, tun).await;
+        connection.abort();
+        nets
+    }
+
+    /// The addresses of all links, as `ip -o addr show` lists them, by the links' names. One list
+    /// after the other: while the kernel sends one, it refuses another on the same socket.
+    async fn subnets(handle: &Handle, tun: &str) -> anyhow::Result<Vec<IpNet>> {
+        let mut names = HashMap::new();
+        let mut links = handle.link().get().execute();
+        while let Some(link) = links.try_next().await.context("listing the links")? {
+            let name = link.attributes.into_iter().find_map(|a| match a {
+                LinkAttribute::IfName(name) => Some(name),
+                _ => None,
+            });
+            names.extend(name.map(|name| (link.header.index, name)));
+        }
+        let mut found = Vec::new();
+        let mut addresses = handle.address().get().execute();
+        while let Some(a) = addresses
+            .try_next()
+            .await
+            .context("listing the addresses")?
+        {
+            // A point-to-point link's own address is its local one, the other its peer's.
+            let mut ip = None;
+            for attribute in a.attributes {
+                match attribute {
+                    AddressAttribute::Local(local) => ip = Some(local),
+                    AddressAttribute::Address(address) => ip = ip.or(Some(address)),
+                    _ => {}
+                }
+            }
+            let net = ip.and_then(|ip| IpNet::new(ip, a.header.prefix_len).ok());
+            if let (Some(net), Some(name)) = (net, names.get(&a.header.index)) {
+                found.push((name.clone(), net));
+            }
+        }
+        Ok(super::own_subnets(
+            found.iter().map(|(name, net)| (name.as_str(), *net)),
+            tun,
+        ))
+    }
+
+    /// The host's networks, and the kernel's reports of each change to its addresses and links: so
+    /// that the rules follow at once, with no program run to look (ADR 0001, polling). Subscribed
+    /// before the first list, so that no change falls in between.
+    pub struct Networks {
+        tun: String,
+        handle: Handle,
+        reports: UnboundedReceiver<(NetlinkMessage<RouteNetlinkMessage>, SocketAddr)>,
+        pub(super) connection: JoinHandle<()>,
+    }
+
+    impl Networks {
+        pub fn watch(tun: &str) -> anyhow::Result<Self> {
+            Self::watch_with(tun, None)
+        }
+
+        /// With a receive buffer of `buffer` bytes instead of the kernel's default.
+        pub(super) fn watch_with(tun: &str, buffer: Option<usize>) -> anyhow::Result<Self> {
+            let (mut connection, handle, reports) = rtnetlink::new_multicast_connection(&GROUPS)
+                .context("subscribing to the kernel's reports of addresses and links")?;
+            if let Some(size) = buffer {
+                connection.socket_mut().socket_mut().set_rx_buf_sz(size)?;
+            }
+            Ok(Self {
+                tun: tun.to_owned(),
+                handle,
+                reports,
+                connection: tokio::spawn(connection),
+            })
+        }
+
+        /// The host's networks now: [`super::lan_subnets`].
+        pub async fn subnets(&self) -> anyhow::Result<Vec<IpNet>> {
+            subnets(&self.handle, &self.tun).await
+        }
+
+        /// Waits for a report, then `settle` longer for the rest of its burst. `None` once the
+        /// socket has ended.
+        pub async fn next(&mut self, settle: std::time::Duration) -> Option<Report> {
+            let mut report = kind(self.reports.next().await?);
+            let quiet = Instant::now() + settle;
+            while let Ok(Some(more)) = tokio::time::timeout_at(quiet, self.reports.next()).await {
+                if kind(more) == Report::Lost {
+                    report = Report::Lost;
+                }
+            }
+            Some(report)
+        }
+    }
+
+    impl Drop for Networks {
+        fn drop(&mut self) {
+            self.connection.abort();
+        }
+    }
+
+    fn kind((message, _): (NetlinkMessage<RouteNetlinkMessage>, SocketAddr)) -> Report {
+        match message.payload {
+            NetlinkPayload::Overrun(_) => Report::Lost,
+            _ => Report::Changed,
+        }
+    }
+}
+
+/// Only Linux has these.
+#[cfg(not(target_os = "linux"))]
+mod netlink {
+    use anyhow::bail;
+    use ipnet::IpNet;
+
+    use super::Report;
+
+    pub async fn lan_subnets(_tun: &str) -> anyhow::Result<Vec<IpNet>> {
+        bail!("the host's networks are read on Linux only")
+    }
+
+    pub struct Networks;
+
+    impl Networks {
+        pub fn watch(_tun: &str) -> anyhow::Result<Self> {
+            bail!("the host's networks are watched on Linux only")
+        }
+
+        pub async fn subnets(&self) -> anyhow::Result<Vec<IpNet>> {
+            lan_subnets("").await
+        }
+
+        pub async fn next(&mut self, _settle: std::time::Duration) -> Option<Report> {
+            None
+        }
+    }
 }
 
 async fn ip(args: &[&str]) -> anyhow::Result<()> {
@@ -444,6 +620,132 @@ mod tests {
         crate::testing::in_own_namespace("host::tests::router_advertisements_in_this_namespace");
     }
 
+    /// The host's networks from the kernel are `ip`'s, and each change to them is reported.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root"]
+    fn networks_follow_the_kernel() {
+        crate::testing::in_own_namespace("host::tests::networks_in_this_namespace");
+        crate::testing::in_own_namespace("host::tests::lost_reports_in_this_namespace");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ip_subnets(tun: &str) -> Vec<IpNet> {
+        let out = std::process::Command::new("ip")
+            .args(["-o", "addr", "show"])
+            .output()
+            .unwrap();
+        parse_subnets(&String::from_utf8_lossy(&out.stdout), tun)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn reported(networks: &mut Networks) -> Report {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            networks.next(Duration::from_millis(200)),
+        )
+        .await
+        .expect("a report within 5 s")
+        .expect("still subscribed")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "run by networks_follow_the_kernel, in a namespace of its own"]
+    async fn networks_in_this_namespace() {
+        if !crate::testing::own_process() {
+            return;
+        }
+        ip("link add tlnet0 type veth peer name tlnet1");
+        ip("link add tltun type veth peer name tltun1");
+        ip("addr add 100.64.0.9/32 dev tltun");
+        ip("addr add 192.0.2.77/32 dev tltun");
+        // Down, and still listed.
+        ip("addr add 203.0.113.10/24 dev tlnet0");
+        ip("addr add 2001:db8:1::10/64 dev tlnet0 nodad");
+        let net = |s: &str| s.parse::<IpNet>().unwrap();
+        let lan = lan_subnets("tltun").await.unwrap();
+        assert_eq!(lan, ip_subnets("tltun"));
+        for there in [
+            "127.0.0.0/8",
+            "::1/128",
+            "203.0.113.0/24",
+            "2001:db8:1::/64",
+        ] {
+            assert!(lan.contains(&net(there)), "{there} in {lan:?}");
+        }
+        for not in ["192.0.2.77/32", "100.64.0.9/32"] {
+            assert!(!lan.contains(&net(not)), "{not} in {lan:?}");
+        }
+
+        let mut networks = Networks::watch("tltun").unwrap();
+        ip("addr add 198.51.100.7/32 dev tlnet0");
+        assert_eq!(reported(&mut networks).await, Report::Changed);
+        let lan = networks.subnets().await.unwrap();
+        assert!(lan.contains(&net("198.51.100.7/32")), "{lan:?}");
+        assert_eq!(lan, ip_subnets("tltun"));
+
+        ip("addr del 198.51.100.7/32 dev tlnet0");
+        assert_eq!(reported(&mut networks).await, Report::Changed);
+        let lan = networks.subnets().await.unwrap();
+        assert!(!lan.contains(&net("198.51.100.7/32")), "{lan:?}");
+
+        for state in ["up", "down"] {
+            ip(&format!("link set tlnet0 {state}"));
+            assert_eq!(reported(&mut networks).await, Report::Changed, "{state}");
+            // Up, the link may get more addresses, one report after the other.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            while let Ok(Some(_)) =
+                tokio::time::timeout(Duration::from_millis(300), networks.next(Duration::ZERO))
+                    .await
+            {}
+            assert_eq!(
+                networks.subnets().await.unwrap(),
+                ip_subnets("tltun"),
+                "{state}"
+            );
+        }
+    }
+
+    /// Reports lost to a full buffer say so, and an ended subscription ends the reports.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "run by networks_follow_the_kernel, in a namespace of its own"]
+    async fn lost_reports_in_this_namespace() {
+        if !crate::testing::own_process() {
+            return;
+        }
+        ip("link add tlnet0 type veth peer name tlnet1");
+        // As small a buffer as the kernel takes.
+        let mut networks = Networks::watch_with("tltun", Some(1)).unwrap();
+        // The test's one thread runs `ip` to its end, and the reports meanwhile fill the buffer.
+        let batch: String = (0..300)
+            .map(|i| format!("addr add 10.77.{}.{}/32 dev tlnet0\n", i / 200, i % 200 + 1))
+            .collect();
+        let mut add = std::process::Command::new("ip")
+            .args(["-batch", "-"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut add.stdin.take().unwrap(), batch.as_bytes()).unwrap();
+        assert!(add.wait().unwrap().success());
+        assert_eq!(reported(&mut networks).await, Report::Lost);
+        let lan = networks.subnets().await.unwrap();
+        assert_eq!(
+            lan.iter()
+                .filter(|n| n.to_string().starts_with("10.77."))
+                .count(),
+            300
+        );
+
+        networks.connection.abort();
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            while networks.next(Duration::ZERO).await.is_some() {}
+        })
+        .await;
+        assert!(ended.is_ok(), "reports still come after the socket ended");
+    }
+
     #[tokio::test]
     async fn a_program_that_hangs_is_killed_and_named() {
         let started = std::time::Instant::now();
@@ -523,6 +825,19 @@ mod tests {
             assert!(!is_user_name(bad), "{bad:?}");
         }
         assert!(is_user_name("alice.b-c_1@example.com"));
+    }
+
+    /// `ip -o addr show`'s list, as `lan_subnets` makes it.
+    fn parse_subnets(text: &str, tun: &str) -> Vec<IpNet> {
+        let addresses = text.lines().filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let _index = words.next()?;
+            let name = words.next()?;
+            let family = words.next()?;
+            let net: IpNet = words.next()?.parse().ok()?;
+            matches!(family, "inet" | "inet6").then_some((name, net))
+        });
+        own_subnets(addresses, tun)
     }
 
     #[test]

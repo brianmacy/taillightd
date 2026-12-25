@@ -40,7 +40,8 @@ Each of these is a rule of taillightd's own table. Leaving one out has the effec
    VM's `/32`, a `/128` from DHCPv6), and `10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,
    100.64.0.0/10`, `fd7a:115c:a1e0::/48`. Otherwise an exit-node client reaches the host's LAN, as
    on a guest Wi-Fi that isn't one. Follow the machine's networks as they change (DHCP, a new Docker
-   network); taillightd checks its own table every `uplink.interval_secs`.
+   network); taillightd's table follows them at once, as the kernel reports each change to its
+   addresses and links.
 6. **Into the machine from the tunnel**, accept only what is sent to the node's addresses (and to
    offered routes that are the host's own).
 7. **Anti-spoofing**, before routing (nftables `prerouting` at `raw` priority): drop packets that

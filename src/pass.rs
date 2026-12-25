@@ -84,6 +84,19 @@ impl Passes {
     }
 }
 
+/// Whether iptables or ip6tables keeps its rules apart from nf_tables, where `nft monitor` does not see
+/// them change. Asked once, at the start.
+pub async fn legacy() -> bool {
+    for program in PROGRAMS {
+        if let Ok(out) = crate::host::output(Command::new(program).arg("-V"), None).await
+            && String::from_utf8_lossy(&out.stdout).contains("legacy")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Takes all our rules away.
 pub async fn remove() -> anyhow::Result<()> {
     for program in PROGRAMS {
