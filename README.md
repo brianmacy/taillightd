@@ -212,6 +212,9 @@ NODES="go new=/bench/tl/taillightd" bench/compare.sh 3
 python3 bench/verdict.py /tmp/compare.txt bench/baseline.yaml --accept new   # once it has passed
 ```
 
+taillightd logs what it forwarded and dropped every minute, and at once on `SIGUSR1`: its own counters and those
+of its tailscale-rs device, by where the packets were lost. The bench reads them around each load.
+
 ## Checks
 
 ```bash

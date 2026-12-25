@@ -492,12 +492,29 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
     }
     let down = forward::tailnet_to_tun(tun, tunnel.receiver, counters.clone());
     directions.spawn(async move { down.await.context("tailnet to tun") });
+    // Every minute, and at once on SIGUSR1, which the bench sends around each of its loads.
+    let mut asked = signal(SignalKind::user_defined1()).context("listening for SIGUSR1")?;
     let report = async {
         let mut every = tokio::time::interval(Duration::from_secs(60));
         every.tick().await;
         loop {
-            every.tick().await;
+            tokio::select! {
+                _ = every.tick() => {}
+                _ = asked.recv() => {}
+            }
+            // What the device dropped itself: those packets show nowhere else.
+            let device_dropped = device.dropped_packets().await;
+            if let Err(e) = &device_dropped {
+                tracing::warn!(error = %e, "reading the device's dropped packets");
+            }
+            let device_dropped = device_dropped.ok();
             tracing::info!(
+                to_underlay = device_dropped.as_ref().map(|d| d.to_underlay),
+                to_overlay = device_dropped.as_ref().map(|d| d.to_overlay),
+                from_underlay = device_dropped.as_ref().map(|d| d.from_underlay),
+                without_session = device_dropped.as_ref().map(|d| d.without_session),
+                disco = device_dropped.as_ref().map(|d| d.disco),
+                stun = device_dropped.as_ref().map(|d| d.stun),
                 to_tailnet = counters.to_tailnet.load(Relaxed),
                 from_tailnet = counters.from_tailnet.load(Relaxed),
                 refused = counters.write_errors.load(Relaxed),
