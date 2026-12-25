@@ -13,7 +13,8 @@
 #
 # Each run prints one line per case: throughput, retransmits, ping under the load, the exit
 # node's CPU seconds per GB, and packets dropped on the exit node and the clients. drops_exit counts
-# the exit namespace's UDP errors and interface drops and, for a taillightd that reports on SIGUSR1,
+# the exit namespace's UDP errors (a full receive buffer once, also apart as drops_kernel) and
+# interface drops and, for a taillightd that reports on SIGUSR1,
 # what it and its tailscale-rs device dropped (drops_tl, also apart). The TCP counters of all the
 # senders and receivers tell lost packets from reordered ones: reorder (SACK, timestamp and Reno
 # reordering seen), dsack (retransmits the receiver already had: spurious), ofo (segments that
@@ -69,9 +70,21 @@ stop() {
 }
 ticks() { awk '{print $14 + $15}' /proc/$1/stat; }
 # UDP errors in a namespace, and the drops of its interfaces.
+# UDP over IPv4 and IPv6: InErrors (which counts RcvbufErrors too) and SndbufErrors.
 drops() {
-  ip netns exec "$1" awk '/^Udp: [0-9]/ {print $4 + $6 + $7}' /proc/net/snmp |
+  ip netns exec "$1" sh -c 'cat /proc/net/snmp /proc/net/snmp6' | awk '
+    /^Udp: [0-9]/ {s += $4 + $7}
+    $1 == "Udp6InErrors" || $1 == "Udp6SndbufErrors" {s += $2}
+    END {print s}' |
     awk -v d="$(ip netns exec "$1" sh -c 'cat /sys/class/net/*/statistics/rx_dropped /sys/class/net/*/statistics/tx_dropped' | paste -sd+ | bc)" '{print $1 + d}'
+}
+# What the kernel dropped because a UDP socket's receive buffer was full, IPv4 and IPv6: where
+# packets wait when the exit node can't keep up.
+rcvbuf() {
+  ip netns exec "$1" sh -c 'cat /proc/net/snmp /proc/net/snmp6' | awk '
+    /^Udp: [0-9]/ {s += $6}
+    $1 == "Udp6RcvbufErrors" {s += $2}
+    END {print s}'
 }
 alldrops() { s=0; for ns in $CLIENTS; do s=$((s + $(drops "$ns"))); done; echo $s; }
 # The TCP counters of every namespace with an end of the loads in it.
@@ -140,11 +153,11 @@ offloads() { # node
 }
 
 run_case() { # round node case
-  local r=$1 node=$2 c=$3 n flag p t0 t1 e0 e1 d0 d1 l0 l1 tcp0 tcp1
+  local r=$1 node=$2 c=$3 n flag p t0 t1 e0 e1 d0 d1 l0 l1 tcp0 tcp1 k0 k1
   n=${c%%c-*}; case ${c#*-} in up) flag= ;; down) flag=-R ;; both) flag=--bidir ;; esac
   p=$(pid "$node")
   l0=$(tlstats "$node"); tcp0=$(tcpstats)
-  t0=$(ticks "$p"); e0=$(drops exitns); d0=$(alldrops)
+  t0=$(ticks "$p"); e0=$(drops exitns); d0=$(alldrops); k0=$(rcvbuf exitns)
   i=0
   for ns in $(echo "$CLIENTS" | head -"$n"); do
     i=$((i + 1))
@@ -153,11 +166,11 @@ run_case() { # round node case
   sleep 1.5
   ip netns exec client ping -c 200 -i 0.02 $T > /tmp/ping 2>&1
   wait
-  t1=$(ticks "$p"); e1=$(drops exitns); d1=$(alldrops)
+  t1=$(ticks "$p"); e1=$(drops exitns); d1=$(alldrops); k1=$(rcvbuf exitns)
   l1=$(tlstats "$node"); tcp1=$(tcpstats)
-  python3 - "$r" "$(name "$node")" "$c" "$((t1 - t0))" "$((e1 - e0))" "$((d1 - d0))" "$(ping_stats /tmp/ping)" "$n" "$l0" "$l1" "$tcp0" "$tcp1" <<'PY'
+  python3 - "$r" "$(name "$node")" "$c" "$((t1 - t0))" "$((e1 - e0))" "$((d1 - d0))" "$(ping_stats /tmp/ping)" "$n" "$l0" "$l1" "$tcp0" "$tcp1" "$((k1 - k0))" <<'PY'
 import json, sys
-r, node, case, ticks, edrop, cdrop, ping, n, l0, l1, tcp0, tcp1 = sys.argv[1:]
+r, node, case, ticks, edrop, cdrop, ping, n, l0, l1, tcp0, tcp1, kdrop = sys.argv[1:]
 kinds = ('to_underlay', 'to_overlay', 'from_underlay', 'without_session', 'refused', 'offload', 'queue_full')
 tl = [int(b) - int(a) for a, b in zip(l0.split(), l1.split())]
 tdrop = sum(tl)
@@ -176,7 +189,7 @@ for i in range(1, int(n) + 1):
 p50, p99, lost = ping.split()
 cpu = int(ticks) / 100 / (byts / 1e9) if byts else 0
 print(f"{r} {node} {case} gbps={gbps:.2f} retr={retr} ping_p50={p50} ping_p99={p99} ping_lost={lost} "
-      f"cpu_s_per_gb={cpu:.3f} drops_exit={int(edrop) + int(tdrop)} drops_tl={tdrop} drops_clients={cdrop} "
+      f"cpu_s_per_gb={cpu:.3f} drops_exit={int(edrop) + int(tdrop)} drops_tl={tdrop} drops_kernel={kdrop} drops_clients={cdrop} "
       f"reorder={reorder} dsack={dsack} ofo={ofo} tl_where={where}")
 PY
 }

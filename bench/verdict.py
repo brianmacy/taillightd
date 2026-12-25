@@ -5,7 +5,8 @@ behind Go, or behind the accepted numbers in the baseline, by more than the spre
     verdict.py RESULTS BASELINE [--check NAME] [--accept NAME]
 
 --check NAME judges that build only (default: each build but Go). --accept NAME writes its medians
-into BASELINE as the accepted numbers, once a run has passed. Exits 1 if a build is behind.
+into BASELINE as the accepted numbers, once a run has passed. Exits 1 if a build is behind, 2 if it
+is worse than Go in speed or ping only within the spread of too few rounds: run more.
 """
 
 import re
@@ -18,6 +19,10 @@ from collections import defaultdict
 # and pings lost, CPU per GB, packets the exit node dropped, and TCP's resends.
 METRICS = {'gbps': True, 'ping_p50': False, 'ping_p99': False, 'ping_lost': False,
            'cpu_s_per_gb': False, 'drops_exit': False, 'retr': False}
+# The numbers that decide parity: each round's values are shown, and a build that is worse than Go
+# but within the rounds' spread after fewer than ENOUGH rounds is to be measured again with more.
+DECIDING = ('gbps', 'ping_p50', 'ping_p99')
+ENOUGH = 5
 # Below this, a difference is noise whatever the rounds say: Gbit/s, ms, pings, CPU s per GB, and
 # drops and resends in a run.
 FLOOR = {'gbps': 0.1, 'ping_p50': 0.2, 'ping_p99': 0.5, 'ping_lost': 1, 'cpu_s_per_gb': 0.05,
@@ -70,7 +75,7 @@ def main():
     accepted, tolerance, build = baseline(base)
     nodes = sorted({n for n, _, _ in runs if n != 'go'})
     cases = list(dict.fromkeys(c for _, c, _ in runs))
-    behind = []
+    behind, unsure = [], []
     print(f"{'case':8} {'metric':13} {'go':>16} " + ' '.join(f'{n:>16}' for n in nodes) + '  accepted')
     for case in cases:
         for metric, more in METRICS.items():
@@ -93,18 +98,31 @@ def main():
                 spread = max(max(v) - min(v), FLOOR[metric])
                 if go:
                     spread_go = max(spread, max(go) - min(go))
-                    if worse(statistics.median(v), statistics.median(go), more) > spread_go:
+                    gap = worse(statistics.median(v), statistics.median(go), more)
+                    if gap > spread_go:
                         notes.append(f'{node} behind Go')
+                    elif metric in DECIDING and gap > 0 and min(len(v), len(go)) < ENOUGH:
+                        notes.append(f'{node} worse within the spread: more rounds')
+                        unsure.append(f'{case} {metric}: {node}')
                 if was is not None and worse(statistics.median(v), was, more) > max(spread, abs(was) * tolerance):
                     notes.append(f'{node} behind accepted')
-            behind += [f'{case} {metric}: {n}' for n in notes]
+            behind += [f'{case} {metric}: {n}' for n in notes if 'more rounds' not in n]
             print(line + ('  <- ' + ', '.join(notes) if notes else ''))
+            if metric in DECIDING:
+                print(' ' * 23 + '  '.join(
+                    f"{n}: {' '.join(f'{x:g}' for x in runs[n, case, metric])}"
+                    for n in ['go', *nodes] if runs.get((n, case, metric))))
     if accept:
         write(base, accept, runs, cases, tolerance, accepted)
+    if unsure:
+        print(f'\nworse than Go within the spread, after fewer than {ENOUGH} rounds ({len(unsure)}):')
+        print('\n'.join('  ' + u for u in unsure))
     if behind:
         print(f'\nbehind ({len(behind)}), accepted build: {build or "none"}:')
         print('\n'.join('  ' + b for b in behind))
         sys.exit(1)
+    if unsure:
+        sys.exit(2)
     print('\nnothing behind')
 
 
