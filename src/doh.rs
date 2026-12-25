@@ -372,9 +372,17 @@ mod tests {
     /// A resolver that answers each query with itself, marked as an answer, and `tc` set over
     /// UDP. Over TCP, it answers in full.
     async fn resolver(tc: bool) -> SocketAddr {
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = udp.local_addr().unwrap();
-        let tcp = TcpListener::bind(addr).await.unwrap();
+        // Both on one port: the port that TCP gets may be taken for UDP, so try again then.
+        let (udp, tcp, addr) = 'bound: {
+            for _ in 0..100 {
+                let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = tcp.local_addr().unwrap();
+                if let Ok(udp) = UdpSocket::bind(addr).await {
+                    break 'bound (udp, tcp, addr);
+                }
+            }
+            panic!("no port free for both UDP and TCP");
+        };
         tokio::spawn(async move {
             let mut buf = vec![0; 512];
             while let Ok((len, from)) = udp.recv_from(&mut buf).await {
