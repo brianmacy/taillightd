@@ -272,6 +272,13 @@ impl Daemon {
         self.held.subscribe()
     }
 
+    /// The problem it reports, as `taillightd status` shows it.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn status_problem(&self) -> Option<String> {
+        let now = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        now.problem.clone()
+    }
+
     pub fn uplink(&self, up: bool) {
         self.change(|now| now.uplink = Some(up));
     }

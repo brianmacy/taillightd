@@ -23,6 +23,11 @@ pub fn in_own_process(test: &str) {
 /// As `in_own_process`, in a network namespace of its own, where its rules, sysctls and interfaces
 /// change nothing else of the machine and nothing else of the machine is in the way. Needs root.
 pub fn in_own_namespace(test: &str) {
+    in_own_namespace_with(test, &[]);
+}
+
+/// As `in_own_namespace`, with these environment variables.
+pub fn in_own_namespace_with(test: &str, env: &[(&str, &str)]) {
     let ns = "tltest";
     let sh = |args: &[&str]| {
         let mut ip = std::process::Command::new("ip");
@@ -40,6 +45,7 @@ pub fn in_own_namespace(test: &str) {
         .arg(std::env::current_exe().unwrap())
         .args([test, "--exact", "--ignored", "--nocapture"])
         .env(OWN_PROCESS, "1")
+        .envs(env.iter().copied())
         .output()
         .unwrap();
     _ = sh(&["netns", "del", ns]);

@@ -81,8 +81,9 @@ uplink:
   hold_down_secs: 60
 
 # How the firewall rules follow the host. The kernel reports each change to its addresses and links,
-# and `nft monitor` each change to the ruleset; a round follows each burst of reports, once none has
-# come for settle_ms. Where nothing reports, as with iptables-legacy or while a report was lost, a
+# and `nft monitor` each change to the ruleset; a round follows each burst of reports, settle_ms after
+# its first, and sees all that came meanwhile. A round that fails is tried again after 1 s, doubling up
+# to check_secs. Where nothing reports, as with iptables-legacy or while a report source is gone, a
 # slow check every check_secs finds the change.
 changes:
   settle_ms: 200

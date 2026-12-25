@@ -103,8 +103,13 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
   iptables-legacy, whose rules `nft monitor` doesn't see, or while `nft monitor` or the subscription
   is gone. Lost reports (`ENOBUFS`) or a subscription that ended lead to a full round at once; it is
   taken up again after a growing wait (1 s, doubling, up to `changes.check_secs`), with a warning.
-  Reading and subscribing needs no capability. Next: the ruleset's reports over netlink too, in
-  place of `nft monitor`.
+  A round that fails (a list or a new table, while the old table is still in place) is tried again
+  after 1 s, doubling up to `changes.check_secs`, until one goes through, so that a new network is
+  not left reachable until the next change. A report taken while another one wins is kept for the
+  next round, not lost. A list over netlink that doesn't come within the programs' limit (10 s) fails
+  the round, and its subscription is taken up anew. Reading and subscribing needs no capability.
+  `ip` still runs once at the start, to give the TUN device its addresses and routes, and in no
+  round. Next: the ruleset's reports over netlink too, in place of `nft monitor`.
 - Forwarding sysctls are turned on if they are off (Go only warns; this machine has no other job).
 - **Offer only what works** (fail-over): Taillight drops a candidate exit node that does not
   offer both default routes, and Go clients can't choose one. So:

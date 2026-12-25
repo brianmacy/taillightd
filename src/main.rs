@@ -641,15 +641,60 @@ async fn keep_rules(
             None
         }
     };
-    // Subscribed to again after a growing wait while it fails.
+    // Subscribed to again, and a failed round tried again, after a growing wait.
     const FIRST_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
     let mut wait = FIRST_WAIT;
     let mut networks: Option<host::Networks> = None;
     let mut subscribe = Instant::now();
+    // A round is due: set by whatever saw a change, cleared only by a round that went through.
+    let mut due = false;
+    let mut retry_wait = FIRST_WAIT;
+    let mut retry = None;
     let mut failing = false;
     loop {
+        if due {
+            let result =
+                keep_round(config, &mut rules, &mut installed, &passes, &mut networks).await;
+            if networks.as_ref().is_some_and(host::Networks::stuck) {
+                tracing::warn!(
+                    "the kernel's list of the host's networks didn't come: subscribing again"
+                );
+                networks = None;
+                subscribe = Instant::now();
+            }
+            if let Err(e) = &result
+                && let Some(firewall::Lost(lost)) = e.downcast_ref::<firewall::Lost>()
+            {
+                let problem = format!("our nftables table is gone and can't be put back: {lost:#}");
+                daemon.problem(Some(problem.clone()));
+                anyhow::bail!(problem);
+            }
+            match result {
+                Ok(()) => {
+                    due = false;
+                    retry = None;
+                    retry_wait = FIRST_WAIT;
+                    if failing {
+                        failing = false;
+                        daemon.problem(None);
+                    }
+                }
+                Err(e) => {
+                    // Once, not each round.
+                    if !failing {
+                        failing = true;
+                        let problem = format!("the firewall rules may be out of date: {e:#}");
+                        tracing::error!(problem, again_in = ?retry_wait);
+                        daemon.problem(Some(problem));
+                    }
+                    retry = Some(Instant::now() + retry_wait);
+                    retry_wait = (retry_wait * 2).min(check);
+                }
+            }
+        }
         let unsubscribed = networks.is_none();
         let slow_needed = legacy || ruleset.is_none() || unsubscribed;
+        // Both cancel-safe: a report one of them took is not lost when another branch wins.
         let ruleset_changed = async {
             match &mut ruleset {
                 Some(watching) => watching.next(settle).await,
@@ -662,79 +707,76 @@ async fn keep_rules(
                 None => std::future::pending().await,
             }
         };
+        let retried = async {
+            match retry {
+                Some(at) => sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
-            _ = slow.tick(), if slow_needed => {}
+            _ = slow.tick(), if slow_needed => due = true,
+            () = retried => {}
             seen = ruleset_changed => {
+                due = true;
                 if seen.is_none() {
                     tracing::warn!(every = ?check, "nft monitor ended: checking the rules in slow rounds");
                     ruleset = None;
                 }
             }
-            seen = networks_changed => match seen {
-                Some(host::Report::Changed) => {}
-                Some(host::Report::Lost) => {
-                    tracing::warn!("reports of the host's networks were lost: looking at them all");
+            seen = networks_changed => {
+                due = true;
+                match seen {
+                    Some(host::Report::Changed) => {}
+                    Some(host::Report::Lost) => {
+                        tracing::warn!("reports of the host's networks were lost: looking at them all");
+                    }
+                    None => {
+                        tracing::warn!(
+                            again_in = ?wait,
+                            "the kernel's reports of the host's networks ended: looking at them in slow \
+                             rounds until subscribed again"
+                        );
+                        networks = None;
+                        subscribe = Instant::now() + wait;
+                    }
                 }
-                None => {
-                    tracing::warn!(
-                        again_in = ?wait,
-                        "the kernel's reports of the host's networks ended: looking at them in slow \
-                         rounds until subscribed again"
-                    );
-                    networks = None;
-                    subscribe = Instant::now() + wait;
-                }
-            },
+            }
             () = sleep_until(subscribe), if unsubscribed => {
                 match host::Networks::watch(&config.tun.name) {
                     // A change may have come while it was gone.
                     Ok(watching) => {
                         networks = Some(watching);
                         wait = FIRST_WAIT;
+                        due = true;
                     }
+                    // Nothing new seen: a round only if one was due anyway.
                     Err(e) => {
                         tracing::warn!(error = format!("{e:#}"), again_in = ?wait, "not told of changes to the host's networks");
                         subscribe = Instant::now() + wait;
                         wait = (wait * 2).min(check);
-                        continue;
                     }
                 }
             }
         }
-        let result = async {
-            let lan = match &networks {
-                Some(watching) => watching.subnets().await,
-                None => host::lan_subnets(&config.tun.name).await,
-            };
-            if rules.keep(&mut installed, lan).await? {
-                tracing::warn!("something took our nftables table away or changed it: put back");
-            }
-            passes.apply().await
-        }
-        .await;
-        if let Err(e) = &result
-            && let Some(firewall::Lost(lost)) = e.downcast_ref::<firewall::Lost>()
-        {
-            let problem = format!("our nftables table is gone and can't be put back: {lost:#}");
-            daemon.problem(Some(problem.clone()));
-            anyhow::bail!(problem);
-        }
-        match result {
-            Ok(()) if failing => {
-                failing = false;
-                daemon.problem(None);
-            }
-            Ok(()) => {}
-            // Once, not each round.
-            Err(e) if !failing => {
-                failing = true;
-                let problem = format!("the firewall rules may be out of date: {e:#}");
-                tracing::error!(problem);
-                daemon.problem(Some(problem));
-            }
-            Err(_) => {}
-        }
     }
+}
+
+/// One round: the table first, then the host's networks, then the passes through another firewall.
+async fn keep_round(
+    config: &Config,
+    rules: &mut firewall::Rules,
+    installed: &mut String,
+    passes: &pass::Passes,
+    networks: &mut Option<host::Networks>,
+) -> anyhow::Result<()> {
+    let lan = match networks {
+        Some(watching) => watching.subnets().await,
+        None => host::lan_subnets(&config.tun.name).await,
+    };
+    if rules.keep(installed, lan).await? {
+        tracing::warn!("something took our nftables table away or changed it: put back");
+    }
+    passes.apply().await
 }
 
 /// Listens for the peer API's DNS queries on both tailnet addresses. Clients are told the port
@@ -942,6 +984,114 @@ mod tests {
                     start.elapsed() < Duration::from_secs(3),
                     "the new address is not in the rules: {}",
                     table()
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            result = keep_rules(&config, kept, &daemon) => panic!("keep_rules ended: {result:?}"),
+            () = checks => {}
+        }
+        firewall::remove().await.unwrap();
+        pass::remove().await.unwrap();
+    }
+
+    /// A round that fails, with the old table still in place, is tried again until it goes through,
+    /// with nothing else changing meanwhile.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root"]
+    fn a_failed_round_is_tried_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", "command -v nft"])
+            .output()
+            .unwrap();
+        let real = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        assert!(!real.is_empty(), "no nft");
+        let flag = dir.path().join("fail");
+        // The real nft, but a new table can't be installed while the flag is there.
+        let nft = dir.path().join("nft");
+        std::fs::write(
+            &nft,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = -f ] && [ -e {flag:?} ]; then echo 'nft: failing' >&2; exit 1; fi\nexec {real} \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&nft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap()
+        );
+        crate::testing::in_own_namespace_with(
+            "tests::failed_round_in_this_namespace",
+            &[("PATH", &path), ("TL_NFT_FAIL", flag.to_str().unwrap())],
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "run by a_failed_round_is_tried_again, in a namespace of its own"]
+    async fn failed_round_in_this_namespace() {
+        if !crate::testing::own_process() {
+            return;
+        }
+        let flag = std::env::var("TL_NFT_FAIL").unwrap();
+        let table = || {
+            let out = std::process::Command::new("nft")
+                .args(["list", "table", "inet", "taillightd"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let config = Config::parse(include_str!("../config/taillightd.example.yaml")).unwrap();
+        let kept = set_up_firewall(
+            &config,
+            "100.64.0.9".parse().unwrap(),
+            "fd7a:115c:a1e0::9".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let daemon = Daemon::new(&config, "egress-1".into());
+        let checks = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            std::fs::write(&flag, "").unwrap();
+            let ok = std::process::Command::new("ip")
+                .args(["addr", "add", "198.51.100.98/32", "dev", "lo"])
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(
+                !table().contains("198.51.100.98"),
+                "installed while nft failed"
+            );
+            assert!(
+                daemon
+                    .status_problem()
+                    .is_some_and(|p| p.contains("may be out of date")),
+                "the failed round is not reported"
+            );
+            // Nothing changes from here on, but the round is tried again.
+            std::fs::remove_file(&flag).unwrap();
+            let start = std::time::Instant::now();
+            while !table().contains("198.51.100.98") {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "not tried again: {}",
+                    table()
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let start = std::time::Instant::now();
+            while daemon.status_problem().is_some() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "the problem stays reported"
                 );
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }

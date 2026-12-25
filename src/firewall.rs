@@ -230,6 +230,9 @@ pub struct Changes {
     // Ends `nft monitor` when dropped.
     _monitor: Child,
     changed: mpsc::Receiver<()>,
+    /// Until when the burst in hand settles: kept when `next` is dropped meanwhile, so that the
+    /// change it took is not lost.
+    quiet: Option<Instant>,
 }
 
 impl Changes {
@@ -255,15 +258,22 @@ impl Changes {
         Ok(Self {
             _monitor: monitor,
             changed,
+            quiet: None,
         })
     }
 
     /// Waits for a change, then `settle` longer for the rest of its burst. `None` once `nft monitor`
-    /// has ended.
+    /// has ended. Cancel-safe: dropped, it keeps the change it took for the next call.
     pub async fn next(&mut self, settle: Duration) -> Option<()> {
-        self.changed.recv().await?;
-        let quiet = Instant::now() + settle;
+        let quiet = match self.quiet {
+            Some(quiet) => quiet,
+            None => {
+                self.changed.recv().await?;
+                *self.quiet.insert(Instant::now() + settle)
+            }
+        };
         while let Ok(Some(())) = tokio::time::timeout_at(quiet, self.changed.recv()).await {}
+        self.quiet = None;
         Some(())
     }
 }

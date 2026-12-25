@@ -279,9 +279,19 @@ mod netlink {
         let (connection, handle, _) =
             rtnetlink::new_connection().context("opening a netlink socket")?;
         let connection = tokio::spawn(connection);
-        let nets = subnets(&handle, tun).await;
+        let nets = within_limit(subnets(&handle, tun)).await;
         connection.abort();
         nets
+    }
+
+    /// As a program would be, a list that doesn't come within [`super::PROGRAM_LIMIT`] is given up.
+    async fn within_limit(
+        list: impl Future<Output = anyhow::Result<Vec<IpNet>>>,
+    ) -> anyhow::Result<Vec<IpNet>> {
+        let limit = super::PROGRAM_LIMIT;
+        tokio::time::timeout(limit, list).await.unwrap_or_else(|_| {
+            anyhow::bail!("the kernel didn't list the host's networks within {limit:?}")
+        })
     }
 
     /// The addresses of all links, as `ip -o addr show` lists them, by the links' names. One list
@@ -331,6 +341,12 @@ mod netlink {
         handle: Handle,
         reports: UnboundedReceiver<(NetlinkMessage<RouteNetlinkMessage>, SocketAddr)>,
         pub(super) connection: JoinHandle<()>,
+        /// The burst in hand, kept when `next` is dropped meanwhile: until when it settles, and
+        /// whether reports of it were lost.
+        quiet: Option<Instant>,
+        lost: bool,
+        /// A list over it didn't come in time: no longer to be relied on.
+        stuck: bool,
     }
 
     impl Networks {
@@ -350,25 +366,50 @@ mod netlink {
                 handle,
                 reports,
                 connection: tokio::spawn(connection),
+                quiet: None,
+                lost: false,
+                stuck: false,
             })
         }
 
-        /// The host's networks now: [`super::lan_subnets`].
-        pub async fn subnets(&self) -> anyhow::Result<Vec<IpNet>> {
-            subnets(&self.handle, &self.tun).await
+        /// The host's networks now: [`super::lan_subnets`]. If they don't come in time, the
+        /// subscription is [`stuck`](Self::stuck).
+        pub async fn subnets(&mut self) -> anyhow::Result<Vec<IpNet>> {
+            let limit = super::PROGRAM_LIMIT;
+            match tokio::time::timeout(limit, subnets(&self.handle, &self.tun)).await {
+                Ok(nets) => nets,
+                Err(_) => {
+                    self.stuck = true;
+                    anyhow::bail!("the kernel didn't list the host's networks within {limit:?}")
+                }
+            }
+        }
+
+        /// Whether a list over it failed for want of an answer: then take a new one.
+        pub fn stuck(&self) -> bool {
+            self.stuck
         }
 
         /// Waits for a report, then `settle` longer for the rest of its burst. `None` once the
-        /// socket has ended.
+        /// socket has ended. Cancel-safe: dropped, it keeps the reports it took for the next call.
         pub async fn next(&mut self, settle: std::time::Duration) -> Option<Report> {
-            let mut report = kind(self.reports.next().await?);
-            let quiet = Instant::now() + settle;
-            while let Ok(Some(more)) = tokio::time::timeout_at(quiet, self.reports.next()).await {
-                if kind(more) == Report::Lost {
-                    report = Report::Lost;
+            let quiet = match self.quiet {
+                Some(quiet) => quiet,
+                None => {
+                    let first = self.reports.next().await?;
+                    self.lost = kind(first) == Report::Lost;
+                    *self.quiet.insert(Instant::now() + settle)
                 }
+            };
+            while let Ok(Some(more)) = tokio::time::timeout_at(quiet, self.reports.next()).await {
+                self.lost |= kind(more) == Report::Lost;
             }
-            Some(report)
+            self.quiet = None;
+            Some(if self.lost {
+                Report::Lost
+            } else {
+                Report::Changed
+            })
         }
     }
 
@@ -405,8 +446,12 @@ mod netlink {
             bail!("the host's networks are watched on Linux only")
         }
 
-        pub async fn subnets(&self) -> anyhow::Result<Vec<IpNet>> {
+        pub async fn subnets(&mut self) -> anyhow::Result<Vec<IpNet>> {
             lan_subnets("").await
+        }
+
+        pub fn stuck(&self) -> bool {
+            false
         }
 
         pub async fn next(&mut self, _settle: std::time::Duration) -> Option<Report> {
@@ -684,6 +729,24 @@ mod tests {
         let lan = networks.subnets().await.unwrap();
         assert!(lan.contains(&net("198.51.100.7/32")), "{lan:?}");
         assert_eq!(lan, ip_subnets("tltun"));
+
+        // A report taken by a `next` that is dropped while it settles is kept for the next call.
+        ip("addr add 198.51.100.8/32 dev tlnet0");
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(300),
+            networks.next(Duration::from_secs(1)),
+        )
+        .await;
+        assert!(dropped.is_err(), "settled before the time it was given");
+        let kept = tokio::time::timeout(
+            Duration::from_secs(2),
+            networks.next(Duration::from_secs(1)),
+        )
+        .await
+        .expect("the report taken before is lost");
+        assert_eq!(kept, Some(Report::Changed));
+        ip("addr del 198.51.100.8/32 dev tlnet0");
+        assert_eq!(reported(&mut networks).await, Report::Changed);
 
         ip("addr del 198.51.100.7/32 dev tlnet0");
         assert_eq!(reported(&mut networks).await, Report::Changed);
