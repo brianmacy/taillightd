@@ -44,12 +44,13 @@ tailnet. What it does:
   this node itself isn't signed yet, so that no client can use it: sign it with `tailscale lock sign` on a signing
   device.
 
-As fast as Go's `tailscaled` in the bench, or faster, with less CPU: 9.1 Gbit/s upload and 9.9 download with one
-client, 12.5 and 12.0 with four, against Go's 8.7, 9.1, 11.5 and 11.4, at about four fifths of Go's CPU per GB, with no
-packet dropped (ADR 0001, eighth pass). At equal load (10 Gbit/s in all) its ping is lower than Go's; at full load
-with four clients its ping is longer than Go's: by 1-5 ms at the 99th percentile, and the median by up to 0.8 ms with
-four clients uploading or both ways. Measured on arm64 Linux with
-Linux clients only: not yet on amd64, with macOS clients or on a real network.
+With the fork's `.34`: as fast as Go's `tailscaled` in the bench, or faster, with less CPU: 9.1 Gbit/s upload and
+9.9 download with one client, 12.5 and 12.0 with four, against Go's 8.7, 9.1, 11.5 and 11.4, at about four fifths of
+Go's CPU per GB, with no packet dropped (ADR 0001, eighth pass). At equal load (10 Gbit/s in all) its ping is lower
+than Go's; at full load with four clients its ping is longer than Go's: by 1-5 ms at the 99th percentile, and the
+median by up to 0.8 ms with four clients uploading or both ways; and without load its ping's tail is longer
+than Go's (about 6.9 ms against 4.9 at the 99th percentile). Measured on arm64 Linux with Linux clients only:
+not yet on amd64, with macOS clients or on a real network.
 
 ## Install
 
@@ -176,7 +177,7 @@ cargo build --release
 ```
 
 `package/build.sh` makes the static program, the package and the archive, on Linux with `musl-tools`.
-taillightd depends on the tailscale-rs fork by its release tag, `0.8.0+brianmacy.33`. The feature `insecure-bench-control` is only for the bench's
+taillightd depends on the tailscale-rs fork by its release tag, `0.8.0+brianmacy.34`. The feature `insecure-bench-control` is only for the bench's
 plain-HTTP headscale.
 
 ## Bench
@@ -235,7 +236,22 @@ vulnerability, see [SECURITY.md](SECURITY.md).
 
 As root on a throwaway Linux, `cargo test -- --ignored` also tries the rules with the real nftables and
 iptables, with real packets between network namespaces, and real SSH sessions with OpenSSH's client. In a
-container, `/proc/sys` has to be writable for the namespaces' forwarding. GitHub does that for every change, on a host with Docker, and installs the package there.
+container, `/proc/sys` has to be writable for the namespaces' forwarding.
+
+GitHub runs `.github/workflows/check.yml` for every change, on amd64 and on arm64:
+
+- `package/check-fork-tag.sh`: every tailscale-rs dependency on the fork's newest tag;
+- `cargo fmt --check`, `shellcheck` on the packaging scripts, and the check that releases use a stable Rust;
+- `cargo deny check`, `cargo audit` and `cargo vet --locked`;
+- `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`;
+- the ignored tests above as root, on a host with Docker's iptables rules: nftables and both kinds of
+  iptables, packets between network namespaces, SSH with OpenSSH's client;
+- the packages built (`package/build.sh`), the `.deb` installed, started and removed
+  (`package/test-install.sh`), and the tar archive installed and started with OpenRC on Alpine
+  (`package/test-openrc.sh`);
+- zizmor on the workflows.
+
+`bench/compare.sh` needs a VM with four clients and is not part of it: run it for every change to the packet path.
 
 To release: raise `version` in `Cargo.toml`, and push a tag such as `v0.1.0`. GitHub builds the packages
 into a draft release; publish it by hand. Releases are built with a stable Rust: `package/build.sh` refuses a

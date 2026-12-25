@@ -359,14 +359,15 @@ packets passed by ownership, with room for headers in front.
 
 ### Eighth pass (2026-12-25): receivers by flow, and parity with Go
 
-Fork `18564e8`: the device hands each flow from the tailnet to one of as many receivers as the TUN device has
-queues, and waits for a receiver that is behind instead of dropping (see Architecture). taillightd joins
+Fork `.34` (`c6de400`, measured as `18564e8`, the same code before its version was raised): the device
+hands each flow from the tailnet to one of as many receivers as the TUN device has queues, and waits for a
+receiver that is behind instead of dropping (see Architecture). taillightd joins
 segments in time that does not grow with the number of flows. Measured with `bench/compare.sh` in one Apple
 `container` VM (Kata 6.18, arm64): the exit node pinned to 4 cores, four Go clients (`tailscaled` 1.107.0)
 and `iperf3` on 4 others, the LAN on IPv4 only, so that both exit nodes' clients reach them the same way, all
 paths direct. Five rounds, taking turns with Go's exit node; medians, and in brackets each side of the spread:
 
-| | Go `tailscaled` | taillightd `.33` (`c0e7613`) | taillightd, fork `18564e8` |
+| | Go `tailscaled` | taillightd `.33` (`c0e7613`) | taillightd, fork `.34` |
 |---|---|---|---|
 | idle ping p50 / p99, ms | 1.26 / 4.79 | 1.71 / 6.57 | 1.35 / 8.55 (6.42-9.30) |
 | 1 client up, Gbit/s | 8.69 | 4.04 | 9.10 |
@@ -392,12 +393,14 @@ paths direct. Five rounds, taking turns with Go's exit node; medians, and in bra
   256 KiB instead of 512, the receivers' 512 KiB instead of 1 MiB) bring upload's p99 to Go's but cost speed
   (11.0 against 11.4 Gbit/s), and do nothing for download; lanes of 128 KiB cost a quarter of the speed. Sampled
   every 10 ms under load, the bytes wait here: downloading, in the fork's queue "from overlay" (median 146 KiB,
-  90th percentile 1 MiB, at times its whole 4 MiB) and its queue "to underlay" (up to 2.3 MiB); uploading, in the lanes (median 512 KiB, up to 1.8 MiB) and
-  in the UDP socket's receive buffer (median 490 KiB, up to 4.4 MiB). A limit of 2 MiB or 1 MiB for "from overlay"
+  90th percentile 1 MiB, at times its whole 4 MiB) and its queue "to underlay" (up to 2.3 MiB); uploading, in
+  the lanes (median 512 KiB, up to 1.8 MiB) and in the UDP socket's receive buffer (median 490 KiB, up to
+  4.4 MiB). A limit of 2 MiB or 1 MiB for "from overlay"
   alone left speed and drops as they were but did not shorten download's tail (p99 13.2 and 14.7 ms against
   12.6 with 4 MiB and Go's 10.4), so the limit stays.
-- The idle p99 is the second-highest of 200 pings and moves by several milliseconds from run to run: in an
-  earlier run of five rounds it was 4.11 ms, against Go's 4.94.
+- **Open: the idle tail.** Without load our ping's tail is longer than Go's. Over all bench runs since `.33`
+  (71 of ours, builds and rounds mixed, against 44 of Go's), the second-highest of 200 pings has a median of
+  6.90 ms (quartiles 5.45-8.71) against Go's 4.94 (4.46-6.35); the median ping is 1.32 ms against 1.25.
 - Reordering, without loss: one client downloading, the sender counts 113-147 reordering events a run, against
   Go's 52-70; with one TUN queue instead of two, 94-165. Its resends are Go's.
 - Not measured: amd64, macOS and other clients, a real network, many peers.
@@ -411,7 +414,7 @@ paths direct. Five rounds, taking turns with Go's exit node; medians, and in bra
 | 2b | Changing the offered routes while running | withdrawing the exit routes when the uplink fails | **built**: branch `runtime-routes` (5af80ca, on `advertise-routes`), `Device::set_advertised_routes`; the routes are shared with the control actor, so a withdrawal outlives reconnects; test in `ts_runtime` |
 | 3 | Peer API with DoH at `/dns-query`, `Hostinfo.Services` (`peerapi4`, `peerapi6`, `peerapi-dns-proxy`), the filter letting peer-API traffic through, and a filter query for Go's access check (`CheckTCP(peer, 0.0.0.0, 53)`) | **Go clients' DNS.** From reading Go: a client whose exit node reports capability ≥ 26 sends all DNS to that node's DoH URL (`exitNodeCanProxyDNS`). Without a peer API that URL is broken. Taillight sends plain DNS through the exit node, which works now | **built**: fork branch `peerapi-dns-19` (on `.19`, `runtime-routes-19` and ts-app's `peerapi-taildrop`, whose `Device::set_peerapi_port` sets the port): the `peerapi-dns-proxy` service, the exemption (new TCP connections to the node's own addresses at that port only) and `Device::allows_tcp`; tests in `ts_control`, `ts_dataplane` and an end-to-end `ts_runtime` test (a peer whose rules open only port 53 reaches the peer API and nothing else). The DoH server is in taillightd (`src/doh.rs`). Measured with Go's client (second pass) |
 | 4 | Recovery after the exit node restarts | the restart pause | **built**: fork branch `unknown-session-handshake` (11a85de, off `.19`), not in Go: when a known peer keeps sending for a session the node lost, the node starts a handshake with it after 250 ms, at most once per peer every 5 s. taillightd also keeps a fixed `udp_port`. Gap with both: 2.1–2.9 s in 12 of 13 runs, 7.3 s in one (third and fourth pass). For clients on the same LAN, the fork's `disco-introductions` (for `.21`) learns their addresses from disco pings (fifth pass). Left: the 2 s start, for which the TUN and table could come up before control answers |
-| 5 | Throughput (a third of Go's) | busy exit nodes | **built**: segmentation offload on the TUN device in taillightd (sixth pass, #17), batched UDP with GSO/GRO, crypto on several cores and receivers by flow in the fork (`18564e8`): faster than Go in every case, with less CPU and no drops (eighth pass). Left: at full load with four clients the ping's tail is 1-5 ms longer than Go's |
+| 5 | Throughput (a third of Go's) | busy exit nodes | **built**: segmentation offload on the TUN device in taillightd (sixth pass, #17), batched UDP with GSO/GRO, crypto on several cores and receivers by flow in the fork (`.34`): faster than Go in every case, with less CPU and no drops (eighth pass). Left: at full load with four clients the ping's tail is 1-5 ms longer than Go's |
 | 6 | The node's runtime does not end on its own after `Device::shutdown` | clean restarts | worked around with `shutdown_timeout`; upstream PR 470 ("don't panic on runtime shutdown") is related; look at it in the fork |
 | 7 | The host's LANs were read once at start | guest Wi-Fi on hosts whose addresses change | **built**: read again every `uplink.interval_secs`, and the table is replaced when they changed |
 | 9 | The peer API's DNS answered every name; Go refuses names in the netmap's `DNS.ExitNodeFilteredSet` | Go parity | **built**: fork branch `exit-dns-filter` (aa1508e, on `peerapi-dns`): `StateUpdate::exit_node_filtered_set` and `Device::exit_node_dns_allows` (Go's matching: exact names, dot-prefixed suffixes, everything refused before the first netmap); taillightd answers a filtered name with `REFUSED` and the question, as Go. Tests in `ts_control`, `ts_runtime` (end to end through a node) and `src/doh.rs`. Not done: Go also lets the node's own untagged user in without the rule check; an exit node is normally tagged |
