@@ -390,8 +390,12 @@ paths direct. Five rounds, taking turns with Go's exit node; medians, and in bra
   while we carry about 1 Gbit/s more. Its spread overlaps Go's in this run; in an earlier run of five rounds,
   4 clients uploading, it was worse than Go's worst in every round. Shorter queues in the fork (each peer's lane
   256 KiB instead of 512, the receivers' 512 KiB instead of 1 MiB) bring upload's p99 to Go's but cost speed
-  (11.0 against 11.4 Gbit/s), and do nothing for download; lanes of 128 KiB cost a quarter of the speed. Where
-  the time is spent is being measured.
+  (11.0 against 11.4 Gbit/s), and do nothing for download; lanes of 128 KiB cost a quarter of the speed. Sampled
+  every 10 ms under load, the bytes wait here: downloading, in the fork's queue "from overlay" (median 146 KiB,
+  90th percentile 1 MiB, at times its whole 4 MiB) and its queue "to underlay" (up to 2.3 MiB); uploading, in the lanes (median 512 KiB, up to 1.8 MiB) and
+  in the UDP socket's receive buffer (median 490 KiB, up to 4.4 MiB). A limit of 2 MiB or 1 MiB for "from overlay"
+  alone left speed and drops as they were but did not shorten download's tail (p99 13.2 and 14.7 ms against
+  12.6 with 4 MiB and Go's 10.4), so the limit stays.
 - The idle p99 is the second-highest of 200 pings and moves by several milliseconds from run to run: in an
   earlier run of five rounds it was 4.11 ms, against Go's 4.94.
 - Reordering, without loss: one client downloading, the sender counts 113-147 reordering events a run, against

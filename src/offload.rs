@@ -732,8 +732,8 @@ mod tests {
     }
 
     /// Each packet is compared with at most `WAYS + 1` groups (the last one's, then its bucket),
-    /// for many flows and for flows that all land in one bucket: a batch of tiny segments, each of another flow, costs no more per
-    /// packet than one of a few flows.
+    /// for many flows and for flows that all land in one bucket: a batch of tiny segments, each of
+    /// another flow, costs no more per packet than one of a few flows.
     #[test]
     fn flows_are_found_with_work_that_does_not_grow_with_them() {
         for one in [false, true] {
