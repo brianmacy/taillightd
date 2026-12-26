@@ -100,8 +100,9 @@ changes:
 # Go clients then ask their own resolvers.
 peer_api:
   port: 5252
-  # The name servers it asks. Changes to the file (DHCP, another network) are followed; a server
-  # that doesn't answer is asked last for a while, and `taillightd status` says when none answers.
+  # The name servers it asks, the first three as glibc does. Changes to the file (DHCP, another
+  # network) are followed; a server that doesn't answer is asked last for a while, and
+  # `taillightd status` says when none answers.
   resolv_conf: /etc/resolv.conf
 
 # Logging in from the tailnet with SSH, as `tailscale set --ssh`: without passwords or keys, as

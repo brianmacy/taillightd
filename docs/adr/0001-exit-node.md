@@ -130,9 +130,8 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
   they do where the traffic leaves, which matters for services that pick a server by the
   resolver's location. taillightd serves it on both tailnet addresses (`peer_api.port`) with
   the machine's resolvers (`resolv.conf`, followed when it changes; UDP, TCP when cut short,
-  the next resolver asked as well after 200 ms or at once on a failure, the first useful answer
-  taken, 2 s for each and 5 s in all; one that didn't answer is asked last for 30 s, and the
-  status says when none answers), and answers peers that the tailnet's rules let reach the internet (Go's check,
+  2 s for each and 5 s in all; the status says when none answers; see *Which resolver's answer*
+  below), and answers peers that the tailnet's rules let reach the internet (Go's check,
   `CheckTCP(peer, 0.0.0.0 or 2000::, 53)`, through `Device::allows_tcp`). The fork reports the
   services and lets new connections to the port past the rules, as Go's `tstun`
   (change set `peerapi-dns`, built on ts-app's `peerapi-taildrop`, whose
@@ -185,6 +184,31 @@ to go down and up) and `peer_api` (port, `resolv_conf`). `taillightd check <file
 - **`su --login` starts the sessions**, not code of ours: PAM, groups, limits and login shells are the machine's.
   Users are looked up with `getent`, as a static program can't load the system's modules for that.
 - **Not built:** forwarding, the client's environment, session recording (such rules are refused).
+
+### Which resolver's answer
+
+Go's exit node asks only the first `nameserver` of `resolv.conf` (`stubResolverForOS`, with a
+TODO for more), looks at the file on every query by its time and size, and holds a `SERVFAIL` or
+`REFUSED` while another resolver might still answer. A dead first resolver leaves its clients
+without DNS.
+
+taillightd asks up to three, as glibc does (`MAXNS`), and keeps glibc's meaning of their order: a
+later resolver stands in for an earlier one that fails, and doesn't overrule it. A host may name an
+internal resolver first and a public one second; the public one says `NXDOMAIN` for every internal
+name. So:
+
+- The first is asked, the next one as well after 200 ms, or at once when one fails.
+- Records are taken from whichever resolver gives them first: a slow first resolver costs 200 ms,
+  not its 2 s.
+- That a name has nothing (`NXDOMAIN`, or no records of the type) is taken only once every resolver
+  before it has failed or given up.
+- `SERVFAIL`, `NOTIMP` and `REFUSED` are given only if no other answer comes.
+- A resolver that hasn't answered when the query is answered goes on to its own 2 s. Any answer,
+  however late and even a failure, leaves it where it is; an error or a timeout puts it last for
+  30 s. A dead first resolver then costs 200 ms for the queries of its first 2 s, not for every
+  query, and a slow one keeps its place.
+- What the resolvers are asked at once is bounded (768: 256 connections, three resolvers), so
+  queries to a silent one don't pile up tasks.
 
 ## Measurements
 

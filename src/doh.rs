@@ -21,7 +21,6 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::Semaphore,
-    task::JoinSet,
     time::{sleep, timeout},
 };
 
@@ -38,6 +37,11 @@ const RESOLVER_TIMEOUT: Duration = Duration::from_secs(2);
 const STAGGER: Duration = Duration::from_millis(200);
 /// How long a resolver that didn't answer in time is asked last.
 const SET_BACK: Duration = Duration::from_secs(30);
+/// How many name servers of `resolv.conf` are asked: glibc's `MAXNS`.
+const MAX_NS: usize = 3;
+/// How many resolvers can be being asked at once: each query in each connection asks each of them
+/// at most once.
+const ASKING: usize = Limits::DEFAULT.connections * MAX_NS;
 /// How often at most `resolv.conf` is looked at for a change: once a second, and only when asked.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// A DNS message's header.
@@ -85,7 +89,7 @@ pub fn internet(peer: IpAddr) -> IpAddr {
     }
 }
 
-/// The name servers in a `resolv.conf`, on `port` (53).
+/// The name servers in a `resolv.conf`, on `port` (53): the first `MAX_NS`, as glibc takes.
 pub fn resolvers_in(path: &Path, port: u16) -> anyhow::Result<Vec<SocketAddr>> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -95,6 +99,7 @@ pub fn resolvers_in(path: &Path, port: u16) -> anyhow::Result<Vec<SocketAddr>> {
         // A zone (`fe80::1%eth0`) can't be written as a `SocketAddr` without its index.
         .filter_map(|rest| rest.trim().parse::<IpAddr>().ok())
         .map(|ip| SocketAddr::new(ip, port))
+        .take(MAX_NS)
         .collect();
     if resolvers.is_empty() {
         bail!("{} names no name server", path.display());
@@ -108,6 +113,9 @@ pub struct Resolvers {
     path: PathBuf,
     port: u16,
     state: Mutex<State>,
+    /// Places for resolvers being asked, by queries or after them: bounded however many queries
+    /// come while a resolver is silent.
+    asking: Arc<Semaphore>,
     /// Told what keeps clients from DNS, or that nothing does, when that changes.
     report: Box<dyn Fn(Option<String>) + Send + Sync>,
 }
@@ -121,7 +129,7 @@ struct State {
     set_back: HashMap<SocketAddr, std::time::Instant>,
     /// Why the file can't be read, if it can't: the last resolvers it named are asked meanwhile.
     unreadable: Option<String>,
-    /// Why no resolver answered the last query, if none did.
+    /// Why no resolver answered the last query at all, if none did.
     unanswered: Option<String>,
     reported: Option<String>,
 }
@@ -155,8 +163,34 @@ impl Resolvers {
                 unanswered: None,
                 reported: None,
             }),
+            asking: Arc::new(Semaphore::new(ASKING)),
             report: Box::new(report),
         }
+    }
+
+    /// Asks `resolver`, the `i`th of a query's, in a task of its own that tells `tx` what it said
+    /// and goes on to its own timeout even when the query no longer waits for it.
+    async fn ask(
+        self: &Arc<Self>,
+        i: usize,
+        resolver: SocketAddr,
+        query: &Arc<[u8]>,
+        tx: &tokio::sync::mpsc::Sender<(usize, Said)>,
+    ) -> anyhow::Result<()> {
+        let place = self.asking.clone().acquire_owned().await?;
+        let (resolvers, query, tx) = (self.clone(), query.clone(), tx.clone());
+        tokio::spawn(async move {
+            let result = ask(&query, resolver).await;
+            match &result {
+                Ok(_) => resolvers.answered(resolver),
+                Err(_) => resolvers.set_back(resolver),
+            }
+            drop(place);
+            // There is room for every resolver's answer. Once the query has been answered nobody
+            // waits for this one any more, and that is all a failed send means.
+            let _ = tx.try_send((i, Said::of(result)));
+        });
+        Ok(())
     }
 
     pub fn named(&self) -> Vec<SocketAddr> {
@@ -208,12 +242,13 @@ impl Resolvers {
         first
     }
 
-    /// `resolver` didn't answer in time: it is asked last for a while.
+    /// `resolver` gave no answer, in time or at all: it is asked last for a while.
     fn set_back(&self, resolver: SocketAddr) {
         let until = std::time::Instant::now() + SET_BACK;
         self.lock().set_back.insert(resolver, until);
     }
 
+    /// `resolver` answered, if only that it failed.
     fn answered(&self, resolver: SocketAddr) {
         let mut state = self.lock();
         state.set_back.remove(&resolver);
@@ -317,7 +352,7 @@ pub async fn serve<A: Access>(
 async fn answer<A: Access>(
     request: Request<Incoming>,
     peer: IpAddr,
-    resolvers: &Resolvers,
+    resolvers: &Arc<Resolvers>,
     access: &A,
     limits: Limits,
 ) -> Response<Full<Bytes>> {
@@ -455,58 +490,110 @@ async fn query_of(request: Request<Incoming>) -> Result<Vec<u8>, &'static str> {
     Ok(query)
 }
 
-/// Asks the resolvers in order, the next one too each time one hasn't answered within `STAGGER`
-/// (at once when one fails), and gives the first answer that is of use. Those asked before it that
-/// haven't answered yet are asked last for a while. An answer that says the resolver failed
-/// (`SERVFAIL`, `REFUSED`) is given only if no other comes.
-pub async fn resolve(query: &[u8], resolvers: &Resolvers) -> anyhow::Result<Vec<u8>> {
-    let query: Arc<[u8]> = query.into();
-    let mut order = resolvers.in_order().into_iter();
-    let mut asking = JoinSet::new();
-    let mut pending = Vec::new();
-    let (mut last, mut failed_answer) = (None, None);
-    let mut ask_next = |asking: &mut JoinSet<_>, pending: &mut Vec<SocketAddr>| {
-        let resolver = order.next()?;
-        let query = query.clone();
-        pending.push(resolver);
-        asking.spawn(async move { (resolver, ask(&query, resolver).await) });
-        Some(())
-    };
-    let mut more = ask_next(&mut asking, &mut pending).is_some();
-    loop {
-        let stagger = sleep(STAGGER);
-        tokio::select! {
-            joined = asking.join_next() => {
-                let Some(joined) = joined else { break };
-                let (resolver, result) = joined.context("a resolver's task")?;
-                pending.retain(|asked| *asked != resolver);
-                match result {
-                    Ok(answer) if !failure(&answer) => {
-                        for slow in pending {
-                            resolvers.set_back(slow);
-                        }
-                        resolvers.answered(resolver);
-                        return Ok(answer);
-                    }
-                    Ok(answer) => failed_answer = Some(answer),
-                    Err(e) => {
-                        resolvers.set_back(resolver);
-                        last = Some(e.context(resolver));
-                    }
-                }
-                if more {
-                    more = ask_next(&mut asking, &mut pending).is_some();
-                }
-            }
-            () = stagger, if more => more = ask_next(&mut asking, &mut pending).is_some(),
+/// What a resolver said to one query.
+enum Said {
+    /// Records for the name.
+    Found(Vec<u8>),
+    /// That the name, or the type for it, has none (`NXDOMAIN`, or `NOERROR` without answers).
+    Nothing(Vec<u8>),
+    /// That it couldn't or wouldn't answer (`SERVFAIL`, `NOTIMP`, `REFUSED`): another may.
+    Failed(Vec<u8>),
+    /// No answer at all: an error or a timeout.
+    Error(anyhow::Error),
+}
+
+impl Said {
+    fn of(result: anyhow::Result<Vec<u8>>) -> Self {
+        let Ok(answer) = result else {
+            return Self::Error(result.unwrap_err());
+        };
+        let rcode = answer.get(3).map(|flags| flags & 0x0f);
+        let answers = answer
+            .get(6..8)
+            .map(|count| u16::from_be_bytes([count[0], count[1]]));
+        match (rcode, answers) {
+            (Some(2 | 4 | 5), _) => Self::Failed(answer),
+            (Some(0), Some(1..)) => Self::Found(answer),
+            _ => Self::Nothing(answer),
         }
     }
-    if let Some(answer) = failed_answer {
-        return Ok(answer);
+}
+
+/// Asks the resolvers in order, the next one too each time one hasn't answered within `STAGGER`
+/// (at once when one fails). Records are taken from whichever resolver gives them first; that a
+/// name has none is taken only once every resolver before it in the order has failed, as a
+/// resolver later in `resolv.conf` may not know names that an earlier one does (an internal one
+/// first, a public one second). An answer that says the resolver failed is given only if no other
+/// comes.
+///
+/// A resolver still being asked when the answer is given goes on to its own `RESOLVER_TIMEOUT`,
+/// apart from the query: an answer however late leaves it where it is in the order, and only an
+/// error or a timeout sets it back.
+pub async fn resolve(query: &[u8], resolvers: &Arc<Resolvers>) -> anyhow::Result<Vec<u8>> {
+    let query: Arc<[u8]> = query.into();
+    let order = resolvers.in_order();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(order.len().max(1));
+    let mut said: Vec<Option<Said>> = order.iter().map(|_| None).collect();
+    let mut asked = 0;
+    loop {
+        if let Some(found) = decided(&said, &order) {
+            if let Err(e) = &found {
+                resolvers.unanswered(format!("{e:#}"));
+            }
+            return found;
+        }
+        let failed = asked > 0 && said[..asked].iter().all(Option::is_some);
+        if asked < order.len() && (asked == 0 || failed) {
+            resolvers.ask(asked, order[asked], &query, &tx).await?;
+            asked += 1;
+            continue;
+        }
+        tokio::select! {
+            got = rx.recv() => {
+                // `tx` is held here, so the channel stays open.
+                let (i, what) = got.context("a resolver's answer")?;
+                said[i] = Some(what);
+            }
+            () = sleep(STAGGER), if asked < order.len() => {
+                resolvers.ask(asked, order[asked], &query, &tx).await?;
+                asked += 1;
+            }
+        }
     }
-    let error = last.unwrap_or_else(|| anyhow::anyhow!("no resolvers"));
-    resolvers.unanswered(format!("{error:#}"));
-    Err(error)
+}
+
+/// The answer to give, once there is one: the first records found; else, once every resolver has
+/// said something, the first that said the name has none, the first failure, or the last error.
+fn decided(said: &[Option<Said>], order: &[SocketAddr]) -> Option<anyhow::Result<Vec<u8>>> {
+    for (i, what) in said.iter().enumerate() {
+        match what {
+            // Records from one asked after it needn't wait for this one.
+            None => {
+                return said[i + 1..].iter().find_map(|what| match what {
+                    Some(Said::Found(answer)) => Some(Ok(answer.clone())),
+                    _ => None,
+                });
+            }
+            Some(Said::Found(answer) | Said::Nothing(answer)) => return Some(Ok(answer.clone())),
+            Some(Said::Failed(_) | Said::Error(_)) => {}
+        }
+    }
+    let failure = said.iter().find_map(|what| match what {
+        Some(Said::Failed(answer)) => Some(answer.clone()),
+        _ => None,
+    });
+    if let Some(answer) = failure {
+        return Some(Ok(answer));
+    }
+    let error = said
+        .iter()
+        .zip(order)
+        .rev()
+        .find_map(|(what, resolver)| match what {
+            Some(Said::Error(e)) => Some(anyhow::anyhow!("{resolver}: {e:#}")),
+            _ => None,
+        });
+    Some(Err(error.unwrap_or_else(|| anyhow::anyhow!("no resolvers"))))
 }
 
 /// One resolver, over UDP, and again over TCP if the answer was cut short.
@@ -520,13 +607,6 @@ async fn ask(query: &[u8], resolver: SocketAddr) -> anyhow::Result<Vec<u8>> {
         Ok(result) => result,
         Err(_) => Err(anyhow::anyhow!("timed out")),
     }
-}
-
-/// `SERVFAIL` or `REFUSED`: the resolver couldn't or wouldn't answer, and another may.
-fn failure(answer: &[u8]) -> bool {
-    answer
-        .get(3)
-        .is_some_and(|flags| matches!(flags & 0x0f, 2 | 5))
 }
 
 /// The TC bit: the answer did not fit in a datagram.
@@ -602,6 +682,8 @@ mod tests {
                     .unwrap();
                 let mut answer = buf[..len].to_vec();
                 answer[2] |= 0x80 | if tc { 0x02 } else { 0 };
+                // An answer, as far as the header says.
+                answer[7] = 1;
                 udp.send_to(&answer, from).await.unwrap();
             }
         });
@@ -611,6 +693,7 @@ mod tests {
                 let mut answer = vec![0; usize::from(len)];
                 stream.read_exact(&mut answer).await.unwrap();
                 answer[2] |= 0x80;
+                answer[7] = 1;
                 answer.extend(b"full");
                 let len = u16::try_from(answer.len()).unwrap();
                 stream.write_all(&len.to_be_bytes()).await.unwrap();
@@ -643,37 +726,116 @@ mod tests {
             "{:?}",
             asked.elapsed()
         );
-        // It is asked last now, so the next query doesn't wait for it at all.
+        // It may just be slow: until its own time is up it stays first.
+        assert_eq!(resolvers.in_order(), [silent, good]);
+        sleep(RESOLVER_TIMEOUT + Duration::from_millis(100)).await;
+        // Then it is asked last, so the next query doesn't wait for it at all.
         assert_eq!(resolvers.in_order(), [good, silent]);
         let asked = std::time::Instant::now();
         resolve(&query(), &resolvers).await.unwrap();
         assert!(asked.elapsed() < STAGGER, "{:?}", asked.elapsed());
     }
 
+    #[tokio::test]
+    async fn a_slow_resolver_stays_first() {
+        let slow = answering(Duration::from_millis(300), 0, 1).await;
+        let resolvers = fixed(&[slow, resolver(false).await]);
+        resolve(&query(), &resolvers).await.unwrap();
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(resolvers.in_order()[0], slow);
+    }
+
+    #[tokio::test]
+    async fn that_a_name_has_nothing_waits_for_the_resolvers_before() {
+        const NXDOMAIN: u8 = 3;
+        let slow = answering(Duration::from_millis(300), 0, 1).await;
+        let public = answering(Duration::ZERO, NXDOMAIN, 0).await;
+        let asked = std::time::Instant::now();
+        let answer = resolve(&query(), &fixed(&[slow, public])).await.unwrap();
+        assert_eq!(answer[3] & 0x0f, 0);
+        assert!(asked.elapsed() >= Duration::from_millis(300));
+
+        // Once the one before has given up, it is the answer.
+        let (_silent, silent) = silent().await;
+        let asked = std::time::Instant::now();
+        let answer = resolve(&query(), &fixed(&[silent, public])).await.unwrap();
+        assert_eq!(answer[3] & 0x0f, NXDOMAIN);
+        assert!(asked.elapsed() >= RESOLVER_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn queries_to_a_silent_resolver_ask_it_a_bounded_number_of_times() {
+        let (silent, addr) = silent().await;
+        let mut resolvers = Resolvers::of(
+            Path::new("/nonexistent/resolv.conf"),
+            53,
+            vec![addr],
+            |_| {},
+        );
+        resolvers.asking = Arc::new(Semaphore::new(4));
+        let resolvers = Arc::new(resolvers);
+        for _ in 0..20 {
+            let resolvers = resolvers.clone();
+            // As a query in `answer`, which gives up in time: these give up sooner.
+            tokio::spawn(async move {
+                timeout(Duration::from_millis(300), resolve(&query(), &resolvers)).await
+            });
+        }
+        let mut asked = 0;
+        let mut buf = [0; 512];
+        while timeout(Duration::from_millis(500), silent.recv(&mut buf))
+            .await
+            .is_ok()
+        {
+            asked += 1;
+        }
+        assert_eq!(asked, 4);
+        assert_eq!(resolvers.asking.available_permits(), 0);
+        // The queries have given up; once the resolver's own time is up, the places are free again.
+        sleep(RESOLVER_TIMEOUT).await;
+        assert_eq!(resolvers.asking.available_permits(), 4);
+        assert!(
+            timeout(Duration::from_millis(100), silent.recv(&mut buf))
+                .await
+                .is_err()
+        );
+    }
+
     /// Resolvers that `resolv.conf` doesn't name, which follow no file.
-    fn fixed(named: &[SocketAddr]) -> Resolvers {
-        Resolvers::of(
+    fn fixed(named: &[SocketAddr]) -> Arc<Resolvers> {
+        Arc::new(Resolvers::of(
             Path::new("/nonexistent/resolv.conf"),
             53,
             named.to_vec(),
             |_| {},
-        )
+        ))
     }
 
-    /// A resolver that answers every query with `SERVFAIL`.
-    async fn failing() -> SocketAddr {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    /// A resolver that answers every query after `after`, with `rcode` and `answers` records as far
+    /// as the header says.
+    async fn answering(after: Duration, rcode: u8, answers: u8) -> SocketAddr {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let addr = socket.local_addr().unwrap();
         tokio::spawn(async move {
             let mut buf = vec![0; 512];
             while let Ok((len, from)) = socket.recv_from(&mut buf).await {
                 let mut answer = buf[..len].to_vec();
                 answer[2] |= 0x80;
-                answer[3] = (answer[3] & 0xf0) | 2;
-                socket.send_to(&answer, from).await.unwrap();
+                answer[3] = (answer[3] & 0xf0) | rcode;
+                answer[7] = answers;
+                let socket = socket.clone();
+                tokio::spawn(async move {
+                    sleep(after).await;
+                    socket.send_to(&answer, from).await.unwrap();
+                });
             }
         });
         addr
+    }
+
+    /// A resolver that answers every query with `SERVFAIL`.
+    async fn failing() -> SocketAddr {
+        answering(Duration::ZERO, 2, 0).await
     }
 
     /// A port that nobody listens on: a query there fails at once.
@@ -701,16 +863,18 @@ mod tests {
     #[tokio::test]
     async fn no_resolver_answering_is_reported_until_one_does() {
         let reports = Arc::new(Mutex::new(Vec::new()));
-        let (dead, good) = (refusing().await, resolver(false).await);
+        let dead = refusing().await;
         let path = std::env::temp_dir().join(format!("taillightd-report-{}", std::process::id()));
         let told = reports.clone();
-        let resolvers = Resolvers::of(&path, 53, vec![dead], move |problem| {
+        let resolvers = Arc::new(Resolvers::of(&path, 53, vec![dead], move |problem| {
             told.lock().unwrap().push(problem);
-        });
+        }));
         assert!(resolve(&query(), &resolvers).await.is_err());
         assert!(resolve(&query(), &resolvers).await.is_err());
-        resolvers.lock().named = vec![dead, good];
-        resolve(&query(), &resolvers).await.unwrap();
+        // A resolver that says it failed did answer.
+        resolvers.lock().named = vec![dead, failing().await];
+        let answer = resolve(&query(), &resolvers).await.unwrap();
+        assert_eq!(answer[3] & 0x0f, 2);
         let reports = reports.lock().unwrap();
         assert_eq!(reports.len(), 2, "{reports:?}");
         assert!(
@@ -730,7 +894,7 @@ mod tests {
         let path = dir.join("resolv.conf");
         // Documentation's address: nothing answers there.
         std::fs::write(&path, "nameserver 192.0.2.1\n").unwrap();
-        let resolvers = Resolvers::new(&path, good.port(), |_| {}).unwrap();
+        let resolvers = Arc::new(Resolvers::new(&path, good.port(), |_| {}).unwrap());
         std::fs::write(&path, "nameserver 127.0.0.1\nnameserver 192.0.2.1\n").unwrap();
         sleep(LOOK_EVERY).await;
         let asked = std::time::Instant::now();
@@ -810,7 +974,7 @@ mod tests {
     async fn http(access: bool, request: Vec<u8>) -> Vec<u8> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let resolvers = Arc::new(fixed(&[resolver(false).await]));
+        let resolvers = fixed(&[resolver(false).await]);
         tokio::spawn(serve(
             listener,
             resolvers,
@@ -828,7 +992,7 @@ mod tests {
     async fn server(limits: Limits) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let resolvers = Arc::new(fixed(&[resolver(false).await]));
+        let resolvers = fixed(&[resolver(false).await]);
         tokio::spawn(serve(listener, resolvers, Arc::new(Allow(true)), limits));
         addr
     }
@@ -916,7 +1080,7 @@ mod tests {
         }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let task_addr = listener.local_addr().unwrap();
-        let resolvers = Arc::new(fixed(&[resolver(false).await]));
+        let resolvers = fixed(&[resolver(false).await]);
         let limits = Limits {
             read_timeout: Duration::from_secs(60),
             ..SHORT
@@ -956,7 +1120,8 @@ mod tests {
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(query());
         let response = http(true, get(&format!("/dns-query?dns={encoded}"))).await;
         assert!(response.starts_with(b"HTTP/1.1 200"));
-        assert!(response.ends_with(&query()[3..]));
+        // The fake resolver's answer: the question, with one record as far as the header says.
+        assert!(response.ends_with(&query()[8..]));
 
         let mut post = format!(
             "POST /dns-query HTTP/1.1\r\nHost: peer\r\nConnection: close\r\n\
