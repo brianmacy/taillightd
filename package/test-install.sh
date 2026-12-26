@@ -47,9 +47,13 @@ sudo systemctl stop taillightd
 sudo sh -c 'taillightd run >/tmp/by-hand 2>&1' &
 for _ in {1..30}; do sudo taillightd status >/dev/null 2>&1 && break; sleep 1; done
 sudo systemctl start taillightd || true
-sleep 3
+# Long enough for more starts than the five after which systemd gives up on a service by default.
+sleep 8
+[[ $(systemctl show -p Result --value taillightd) != start-limit-hit ]]
 sudo taillightd status >/dev/null
-[[ -S /run/taillightd/control.sock && -e /run/taillightd/taillightd.lock ]]
+# Only root may look into that folder.
+sudo test -S /run/taillightd/control.sock
+sudo test -e /run/taillightd/taillightd.lock
 sudo pkill -f 'taillightd run$'
 for _ in {1..10}; do pgrep -f 'taillightd run$' >/dev/null || break; sleep 1; done
 sudo systemctl restart taillightd
