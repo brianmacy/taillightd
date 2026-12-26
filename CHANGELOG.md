@@ -13,6 +13,10 @@
   The `forwarding` log line says whether the kernel offloads UDP. (#17)
 - **Fixed:** a TCP packet with IPv6 extension headers no longer lets its flow's later segments,
   joined into one write, overtake it. (#17)
+- SSH: port forwarding where the policy allows it (`ssh -L`, `-W` and `-R`), with sockets opened
+  as the local user in a process of its own that has become the user; `-R` on loopback only. The
+  client's environment variables that the rule's `acceptEnv` names are passed on, never the
+  dangerous ones. Recording is still refused. (#26)
 - Changes to the ruleset come from nf_tables' own notifications over netlink, read with
   netlink-packet-netfilter; no `nft monitor` runs beside the daemon any more. (#27)
 - **Changed:** only the first three `nameserver` lines of `resolv.conf` are asked, as glibc does;

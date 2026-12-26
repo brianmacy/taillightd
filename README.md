@@ -180,11 +180,20 @@ sudo systemctl restart taillightd && sudo systemctl enable --now taillightd-ssh
   hasn't logged in, been allowed (a check done) and started a session within a minute, or when its login is
   refused later, so nobody can keep the others out.
 - It offers shells, commands, `scp` and `sftp` (which needs `openssh-sftp-server`; it finds the server where Debian,
-  Alpine, Fedora, Arch and Gentoo keep it, or where `sftp_server` says). It refuses port, agent and X11
-  forwarding, does not pass on the client's environment variables, and refuses rules that want sessions recorded,
-  as it can't do that.
-- It needs util-linux's `su`, which starts the sessions through PAM, and `getent`. Alpine's BusyBox `su` will not do:
-  there, install `util-linux-login` and `musl-utils`.
+  Alpine, Fedora, Arch and Gentoo keep it, or where `sftp_server` says).
+- Port forwarding works where the rule's action allows it, as in Go: `ssh -L` and `-W` with
+  `allowLocalPortForwarding`, `ssh -R` with `allowRemotePortForwarding`. The sockets are opened as the local
+  user, in a process that has become that user, so the kernel checks the user's rights (a port below the
+  unprivileged start, 1024 by default, can't be listened on). `-R` listens on loopback only, and on 127.0.0.1
+  when no address is given. Up to 64 forwarded connections and 16 listening ports at once per connection;
+  they end when the login is refused. Unix-socket, agent and X11 forwarding are refused.
+- The client's environment variables (`SendEnv`, `SetEnv`) go through only where the rule's `acceptEnv` names
+  them (`*` and `?` match), and never those that steer the dynamic linker, glibc or the resolver (`LD_*`,
+  `GLIBC_TUNABLES`, `GCONV_PATH`, `RES_OPTIONS` and the like), as in Go. `su` sets `HOME`, `SHELL`, `USER`,
+  `LOGNAME` and `PATH` itself.
+- It refuses rules that want sessions recorded, as it can't do that.
+- It needs util-linux's `su`, which starts the sessions through PAM, `getent` and `id`. Alpine's BusyBox `su` will
+  not do: there, install `util-linux-login` and `musl-utils`.
 - It runs in a service of its own, without taillightd's sandbox, as people do everything in a shell.
 
 ## Build

@@ -137,6 +137,47 @@ pub async fn uid_of(name: &str) -> anyhow::Result<Option<u32>> {
         .flatten())
 }
 
+/// A local user's uid, group and groups, for a forwarding child to become, if there is a user of
+/// exactly this name. As [`uid_of`], from `getent`; the groups from `id -G`, which both glibc's
+/// and busybox's systems have.
+pub async fn user(name: &str) -> anyhow::Result<Option<crate::ssh_socket::User>> {
+    if !is_user_name(name) {
+        return Ok(None);
+    }
+    let out = output(Command::new("getent").args(["passwd", name]), None)
+        .await
+        .context("running getent")?;
+    let line = String::from_utf8_lossy(&out.stdout);
+    let Some((uid, gid)) = out
+        .status
+        .success()
+        .then(|| parse_ids(&line, name))
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    let out = output(Command::new("id").args(["-G", "--", name]), None)
+        .await
+        .context("running id")?;
+    if !out.status.success() {
+        bail!("id -G {name} failed");
+    }
+    let groups = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .context("reading id -G")?;
+    Ok(Some(crate::ssh_socket::User { uid, gid, groups }))
+}
+
+/// The uid and group from a line as in `/etc/passwd`, if it is of `name`.
+fn parse_ids(line: &str, name: &str) -> Option<(u32, u32)> {
+    let mut fields = line.trim().split(':');
+    (fields.next()? == name).then_some(())?;
+    let uid = fields.nth(1)?.parse().ok()?;
+    Some((uid, fields.next()?.parse().ok()?))
+}
+
 /// Names that no program takes for an option or for several words.
 fn is_user_name(name: &str) -> bool {
     let plain = |c: char| c.is_ascii_alphanumeric() || "._@-".contains(c);
@@ -953,6 +994,11 @@ mod tests {
             Some(0)
         );
         assert_eq!(parse_uid("root:x:0:0:root:/root:/bin/bash\n", "0"), None);
+        assert_eq!(
+            parse_ids("alice:x:1000:100:Alice:/home/alice:/bin/sh\n", "alice"),
+            Some((1000, 100))
+        );
+        assert_eq!(parse_ids("alice:x:1000:100::/:/bin/sh", "bob"), None);
         for bad in ["", "-c", "a b", "a;b", "a:b", "a\nb"] {
             assert!(!is_user_name(bad), "{bad:?}");
         }

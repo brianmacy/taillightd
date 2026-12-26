@@ -16,7 +16,8 @@ use std::{
 
 use anyhow::{Context, bail};
 use russh::{
-    Channel, ChannelId, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, MethodKind, MethodSet, Sig,
+    Channel, ChannelId, ChannelMsg, ChannelOpenFailure, ChannelReadHalf, ChannelWriteHalf,
+    MethodKind, MethodSet, Sig,
     keys::{Algorithm, PrivateKey, ssh_key::LineEnding},
     server::{Auth, ChannelOpenHandle, Handle, Handler, Msg, Session},
 };
@@ -33,7 +34,10 @@ use tokio::{
 use crate::{
     config::{Config, SFTP_SERVERS, Ssh},
     control::{self, Client, Request, Verdict},
+    host,
     peers::Peers,
+    policy,
+    ssh_socket::{self, Op},
 };
 
 const OPENSSH_HOST_KEY: &str = "/etc/ssh/ssh_host_ed25519_key";
@@ -44,6 +48,10 @@ const CONNECTIONS: usize = 64;
 const PER_PEER: usize = 8;
 /// Sessions at once in one connection, OpenSSH's `MaxSessions`.
 const SESSIONS: usize = 10;
+/// Forwarded connections at once in one connection, both ways.
+const FORWARDED: usize = 64;
+/// Ports listened on for one connection (`ssh -R`).
+const LISTENING: usize = 16;
 /// How long a client may take to log in and start its first session, a check included.
 const LOGIN: Duration = Duration::from_secs(60);
 /// How long a connection whose login was refused has to end by itself, with the sessions' last words.
@@ -251,6 +259,8 @@ async fn connection(
         login,
         started,
         channels: JoinSet::new(),
+        forwarded: Arc::new(Semaphore::new(FORWARDED)),
+        listening: HashMap::new(),
     };
     let mut running = std::pin::pin!(async {
         // Not spawned: the connection ends with this.
@@ -304,6 +314,10 @@ struct Grant {
     local_user: String,
     message: String,
     limit: Option<Duration>,
+    /// The patterns of the client's variables that the session gets.
+    accept_env: Vec<String>,
+    local_forwarding: bool,
+    remote_forwarding: bool,
 }
 
 impl From<Verdict> for Login {
@@ -314,10 +328,16 @@ impl From<Verdict> for Login {
                 local_user,
                 message,
                 session_secs,
+                accept_env,
+                local_forwarding,
+                remote_forwarding,
             } => Self::Allowed(Grant {
                 local_user,
                 message,
                 limit: (session_secs > 0).then(|| Duration::from_secs(session_secs)),
+                accept_env,
+                local_forwarding,
+                remote_forwarding,
             }),
             Verdict::No { reason } => Self::Refused(reason),
             // Only for watches.
@@ -334,8 +354,46 @@ struct Connection {
     login: watch::Sender<Option<Login>>,
     /// Whether the client has started a session.
     started: watch::Sender<bool>,
-    /// Ends with the connection: the sessions, and what watches the login.
+    /// Ends with the connection: the sessions, what watches the login, the forwarded
+    /// connections and the ports listened on.
     channels: JoinSet<()>,
+    /// Places for forwarded connections, both ways.
+    forwarded: Arc<Semaphore>,
+    /// The ports listened on for the client, by the address and port it asked for.
+    listening: HashMap<(String, u32), tokio::task::AbortHandle>,
+}
+
+/// The grant once the login is decided, if it is allowed.
+async fn granted(login: &mut watch::Receiver<Option<Login>>) -> Option<Grant> {
+    let decided =
+        |login: &Option<Login>| matches!(login, Some(Login::Allowed(_) | Login::Refused(_)));
+    match login.wait_for(decided).await.ok()?.as_ref()? {
+        Login::Allowed(grant) => Some(grant.clone()),
+        _ => None,
+    }
+}
+
+/// Carries a forwarded connection until either end closes it, or the login is no longer allowed.
+async fn carry(
+    channel: Channel<Msg>,
+    stream: TcpStream,
+    mut login: watch::Receiver<Option<Login>>,
+) {
+    let mut channel = channel.into_stream();
+    let mut stream = stream;
+    let refused = login.wait_for(|login| matches!(login, Some(Login::Refused(_))));
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut channel, &mut stream) => {}
+        _ = refused => {}
+    }
+}
+
+/// The local user's socket for `op`, opened as that user.
+async fn opened_as(local_user: &str, op: &Op) -> anyhow::Result<(std::os::fd::OwnedFd, String)> {
+    let user = host::user(local_user)
+        .await?
+        .with_context(|| format!("there is no user {local_user:?} here"))?;
+    ssh_socket::open_as(&user, op).await
 }
 
 impl Handler for Connection {
@@ -400,6 +458,159 @@ impl Handler for Connection {
         });
         Ok(())
     }
+
+    /// `ssh -L`: a connection from here to elsewhere, made as the local user, if the policy allows
+    /// local forwarding.
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        while self.channels.try_join_next().is_some() {}
+        let (Ok(place), Ok(port)) = (
+            self.forwarded.clone().try_acquire_owned(),
+            u16::try_from(port_to_connect),
+        ) else {
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        };
+        // `ssh -N` starts no session: a forwarded connection counts as one.
+        self.started.send_replace(true);
+        let mut login = self.login.subscribe();
+        let (host, peer) = (host_to_connect.to_owned(), self.peer);
+        self.channels.spawn(async move {
+            let _place = place;
+            let Some(grant) = granted(&mut login).await.filter(|g| g.local_forwarding) else {
+                reply
+                    .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+                return;
+            };
+            let op = Op::Dial { host, port };
+            let stream = opened_as(&grant.local_user, &op).await.and_then(|(fd, _)| {
+                let stream = std::net::TcpStream::from(fd);
+                stream.set_nonblocking(true)?;
+                Ok(TcpStream::from_std(stream)?)
+            });
+            match stream {
+                Ok(stream) => {
+                    reply.accept().await;
+                    carry(channel, stream, login).await;
+                }
+                Err(e) => {
+                    tracing::info!(%peer, ?op, error = format!("{e:#}"), "SSH forwarding refused");
+                    reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// `ssh -R`: a port here that the local user listens on, on loopback only, if the policy
+    /// allows remote forwarding. A login that waits for a check holds the request until it is
+    /// decided, as long as a login may take.
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        while self.channels.try_join_next().is_some() {}
+        self.listening.retain(|_, task| !task.is_finished());
+        let (Some(bind), Ok(asked)) = (ssh_socket::loopback(address), u16::try_from(*port)) else {
+            return Ok(false);
+        };
+        if self.listening.len() >= LISTENING {
+            return Ok(false);
+        }
+        self.started.send_replace(true);
+        let mut login = self.login.subscribe();
+        let decided = timeout(self.settings.login, granted(&mut login)).await;
+        let Ok(Some(grant)) = decided.map(|g| g.filter(|g| g.remote_forwarding)) else {
+            return Ok(false);
+        };
+        let op = Op::Listen {
+            address: bind.to_owned(),
+            port: asked,
+        };
+        let listener = opened_as(&grant.local_user, &op).await.and_then(|(fd, _)| {
+            let listener = std::net::TcpListener::from(fd);
+            listener.set_nonblocking(true)?;
+            Ok(TcpListener::from_std(listener)?)
+        });
+        let listener = match listener {
+            Ok(listener) => listener,
+            Err(e) => {
+                tracing::info!(peer = %self.peer, ?op, error = format!("{e:#}"), "SSH forwarding refused");
+                return Ok(false);
+            }
+        };
+        let bound = u32::from(listener.local_addr()?.port());
+        *port = bound;
+        let (handle, places, address) =
+            (session.handle(), self.forwarded.clone(), address.to_owned());
+        let key = (
+            address.clone(),
+            if asked == 0 { bound } else { u32::from(asked) },
+        );
+        let task = self.channels.spawn(async move {
+            let mut carried = JoinSet::new();
+            let refused = login.clone();
+            let accepting = async {
+                loop {
+                    let Ok((stream, from)) = listener.accept().await else {
+                        return;
+                    };
+                    while carried.try_join_next().is_some() {}
+                    // Too many already: this one is closed.
+                    let Ok(place) = places.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let channel = handle
+                        .channel_open_forwarded_tcpip(
+                            address.clone(),
+                            bound,
+                            from.ip().to_string(),
+                            u32::from(from.port()),
+                        )
+                        .await;
+                    let Ok(channel) = channel else { continue };
+                    let login = refused.clone();
+                    carried.spawn(async move {
+                        let _place = place;
+                        carry(channel, stream, login).await;
+                    });
+                }
+            };
+            let mut ended = login;
+            tokio::select! {
+                () = accepting => {}
+                _ = ended.wait_for(|login| matches!(login, Some(Login::Refused(_)))) => {}
+            }
+        });
+        self.listening.insert(key, task);
+        Ok(true)
+    }
+
+    async fn cancel_tcpip_forward(
+        &mut self,
+        address: &str,
+        port: u32,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        Ok(match self.listening.remove(&(address.to_owned(), port)) {
+            Some(task) => {
+                task.abort();
+                true
+            }
+            None => false,
+        })
+    }
 }
 
 /// Follows the daemon's decision, then watches that the login stays allowed. Returns why it is not.
@@ -456,6 +667,9 @@ async fn watch(socket: &Path, request: &Request, without_daemon: Duration) -> St
     }
 }
 
+/// The most variables kept from one client's session: OpenSSH's own server keeps 1000.
+const MOST_VARIABLES: usize = 1000;
+
 /// The terminal that a client asked for.
 #[derive(Debug, Clone)]
 struct Terminal {
@@ -504,12 +718,13 @@ struct SessionTask {
 impl SessionTask {
     async fn run(mut self, channel: Channel<Msg>) -> anyhow::Result<()> {
         let (mut requests, out) = channel.split();
-        let Some((program, terminal)) = self.wanted(&mut requests).await? else {
+        let mut sent_env = Vec::new();
+        let Some((program, terminal)) = self.wanted(&mut requests, &mut sent_env).await? else {
             return Ok(());
         };
         let status = match self.allowed(&out, terminal.is_some()).await? {
             Ok(grant) => {
-                self.session(requests, &out, program, terminal, grant)
+                self.session(requests, &out, program, terminal, grant, &sent_env)
                     .await?
             }
             Err(reason) => {
@@ -523,10 +738,12 @@ impl SessionTask {
         Ok(())
     }
 
-    /// What the client wants to run. `None` if it goes away before it says so.
+    /// What the client wants to run, and the variables it sent meanwhile (which the policy
+    /// decides about later). `None` if it goes away before it says so.
     async fn wanted(
         &self,
         requests: &mut ChannelReadHalf,
+        sent_env: &mut Vec<(String, String)>,
     ) -> anyhow::Result<Option<(Program, Option<Terminal>)>> {
         let mut terminal = None;
         while let Some(message) = requests.wait().await {
@@ -565,9 +782,21 @@ impl SessionTask {
                     let server = quoted(&server.to_string_lossy());
                     (Program::Command(format!("exec {server}")), want_reply)
                 }
-                // The environment, the agent and X11 are not passed on.
-                ChannelMsg::SetEnv { want_reply, .. }
-                | ChannelMsg::AgentForward { want_reply }
+                // Kept for the policy, which decides once the login is: OpenSSH's client does
+                // not wait for an answer.
+                ChannelMsg::SetEnv {
+                    want_reply,
+                    variable_name,
+                    variable_value,
+                } => {
+                    if sent_env.len() < MOST_VARIABLES {
+                        sent_env.push((variable_name, variable_value));
+                    }
+                    self.reply(want_reply, true).await?;
+                    continue;
+                }
+                // The agent and X11 are not passed on.
+                ChannelMsg::AgentForward { want_reply }
                 | ChannelMsg::RequestX11 { want_reply, .. } => {
                     self.reply(want_reply, false).await?;
                     continue;
@@ -631,9 +860,11 @@ impl SessionTask {
         program: Program,
         terminal: Option<Terminal>,
         grant: Grant,
+        sent_env: &[(String, String)],
     ) -> anyhow::Result<u32> {
         let has_terminal = terminal.is_some();
-        let mut running = self.start(&program, terminal.as_ref(), &grant.local_user)?;
+        let accepted = policy::accepted_env(&grant.accept_env, sent_env);
+        let mut running = self.start(&program, terminal.as_ref(), &grant.local_user, &accepted)?;
         let group = Group::of(&running.child)?;
 
         let mut output = JoinSet::new();
@@ -691,8 +922,9 @@ impl SessionTask {
         program: &Program,
         terminal: Option<&Terminal>,
         local_user: &str,
+        accepted: &[&(String, String)],
     ) -> anyhow::Result<Running> {
-        let (args, environment) = self.su(program, terminal, local_user);
+        let (args, environment) = self.su(program, terminal, local_user, accepted);
         let Some(terminal) = terminal else {
             let mut child = Command::new("su")
                 .args(args)
@@ -734,26 +966,36 @@ impl SessionTask {
         })
     }
 
-    /// `su`'s arguments and environment. It clears the environment but for what it is told to keep.
+    /// `su`'s arguments and environment. It clears the environment but for what it is told to keep:
+    /// `SSH_CONNECTION`, and the client's variables that the policy accepts, which can't replace
+    /// those set here.
     fn su(
         &self,
         program: &Program,
         terminal: Option<&Terminal>,
         local_user: &str,
-    ) -> (Vec<String>, HashMap<&'static str, String>) {
+        accepted: &[&(String, String)],
+    ) -> (Vec<String>, HashMap<String, String>) {
         let (peer, own) = (self.peer, self.own);
         // Clients connect to port 22, whatever the port here is.
         let connection = format!("{} {} {} 22", peer.ip(), peer.port(), own.ip());
         let mut environment = HashMap::from([
-            ("PATH", std::env::var("PATH").unwrap_or_default()),
-            ("SSH_CONNECTION", connection),
+            ("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()),
+            ("SSH_CONNECTION".to_owned(), connection),
         ]);
         if let Some(terminal) = terminal {
-            environment.insert("TERM", terminal.term.clone());
+            environment.insert("TERM".to_owned(), terminal.term.clone());
+        }
+        let mut kept = vec!["SSH_CONNECTION".to_owned()];
+        for (name, value) in accepted {
+            if !environment.contains_key(name) {
+                environment.insert(name.clone(), value.clone());
+                kept.push(name.clone());
+            }
         }
         let mut args = vec![
             "--login".to_owned(),
-            "--whitelist-environment=SSH_CONNECTION".to_owned(),
+            format!("--whitelist-environment={}", kept.join(",")),
         ];
         if let Program::Command(command) = program {
             // Unlike `--command`, this keeps the terminal and the process group.
@@ -1269,6 +1511,9 @@ mod tests {
                     local_user: "root".into(),
                     message: String::new(),
                     session_secs: 0,
+                    accept_env: vec!["LC_*".into()],
+                    local_forwarding: false,
+                    remote_forwarding: false,
                 };
                 let no = |reason: &str| Verdict::No {
                     reason: reason.into(),
@@ -1291,6 +1536,14 @@ mod tests {
                         return std::future::pending().await;
                     }
                     Request::Ssh { user, .. } if user == "stranger" => vec![no("strangers")],
+                    Request::Ssh { user, .. } if user == "forwarder" => vec![Verdict::Yes {
+                        local_user: "nobody".into(),
+                        message: String::new(),
+                        session_secs: 0,
+                        accept_env: Vec::new(),
+                        local_forwarding: true,
+                        remote_forwarding: true,
+                    }],
                     Request::Ssh { user, .. } if user == "late" => vec![
                         Verdict::Wait {
                             message: "open https://example.com/a/1".into(),
@@ -1432,6 +1685,14 @@ mod tests {
         assert!(status.await.unwrap().success());
         assert_eq!(std::fs::read(&to).unwrap(), vec![7; 3_000_000]);
 
+        // The client's variables that the rule accepts go through, and the dangerous ones never.
+        let options = ["-o", "SetEnv=LC_TL=yes LD_PRELOAD=/nowhere OTHER=no"];
+        let command = "echo \"$LC_TL/$LD_PRELOAD/$OTHER\"";
+        let ran = client.run(&options, "root", command, "").await;
+        assert_eq!(ran.out, "yes//\n", "{ran:?}");
+
+        forwarding_as_the_user(&client, port).await;
+
         // Forwarding is refused: TCP and Unix sockets, either way (Go's TS-2026-004 and -014).
         let ran = client.run(&["-W", "127.0.0.1:9"], "root", "", "").await;
         assert_eq!(ran.code, 255, "{ran:?}");
@@ -1464,6 +1725,102 @@ mod tests {
             sleep(Duration::from_millis(50)).await;
         }
         panic!("the session's program still runs");
+    }
+
+    /// The uid that owns the TCP socket bound to `port` on loopback in `state` (`/proc/net/tcp`'s
+    /// hex: 01 connected, 0A listening).
+    fn owner(port: u16, state: &str) -> Option<u32> {
+        let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+        table.lines().skip(1).find_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let local = format!("0100007F:{port:04X}");
+            (fields[1] == local && fields[3] == state).then(|| fields[7].parse().unwrap())
+        })
+    }
+
+    /// Where the policy allows it, `ssh -W` (as `-L`) and `-R` carry connections, with sockets
+    /// that the local user owns; `-R` listens on loopback only, and as the user (a privileged
+    /// port fails where the kernel keeps them for root).
+    async fn forwarding_as_the_user(client: &Client, ssh_port: u16) {
+        let nobody = host::user("nobody").await.unwrap().expect("a user nobody");
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = target.local_addr().unwrap().port();
+        let answering = std::thread::spawn(move || {
+            let mut owners = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, from) = target.accept().unwrap();
+                owners.push(owner(from.port(), "01"));
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut std::io::BufReader::new(&stream), &mut line)
+                    .unwrap();
+                std::io::Write::write_all(&mut stream, format!("got {line}").as_bytes()).unwrap();
+            }
+            owners
+        });
+
+        let ran = client
+            .run(
+                &["-W", &format!("127.0.0.1:{to}")],
+                "forwarder",
+                "",
+                "hello\n",
+            )
+            .await;
+        assert_eq!(ran.out, "got hello\n", "{ran:?}");
+
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listened = free.local_addr().unwrap().port();
+        drop(free);
+        let mut forward = Command::new("ssh")
+            .args(["-F", "none", "-o", "UserKnownHostsFile=/dev/null"])
+            .args(["-o", "StrictHostKeyChecking=no", "-o", "LogLevel=ERROR"])
+            .args(["-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes"])
+            .args(["-p", &ssh_port.to_string(), "-N", "-R"])
+            .arg(format!("127.0.0.1:{listened}:127.0.0.1:{to}"))
+            .arg("forwarder@127.0.0.1")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stream = None;
+        for _ in 0..100 {
+            if let Ok(s) = TcpStream::connect(("127.0.0.1", listened)).await {
+                stream = Some(s);
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        let mut stream = stream.expect("ssh -R listens");
+        assert_eq!(
+            owner(listened, "0A"),
+            Some(nobody.uid),
+            "the listener's owner"
+        );
+        stream.write_all(b"again\n").await.unwrap();
+        let mut back = String::new();
+        stream.read_to_string(&mut back).await.unwrap();
+        assert_eq!(back, "got again\n");
+        forward.kill().await.unwrap();
+        let owners = answering.join().unwrap();
+        // `-W`'s connection is the user's; `-R`'s reaches the target from the client, here root.
+        let client_uid = rustix::process::getuid().as_raw();
+        assert_eq!(
+            owners,
+            [Some(nobody.uid), Some(client_uid)],
+            "the connections' owners"
+        );
+
+        let unprivileged: u16 =
+            std::fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start")
+                .map_or(1024, |s| s.trim().parse().unwrap());
+        let mut refused = vec![format!("0.0.0.0:{listened}:127.0.0.1:{to}")];
+        if unprivileged > 80 {
+            refused.push(format!("127.0.0.1:80:127.0.0.1:{to}"));
+        }
+        for forward in refused {
+            let options = ["-N", "-o", "ExitOnForwardFailure=yes", "-R", &forward];
+            let ran = client.run(&options, "forwarder", "", "").await;
+            assert_eq!(ran.code, 255, "{forward}: {ran:?}");
+        }
     }
 
     /// Many window changes leave one size, the last (as Go's TS-2026-015, where they piled up).

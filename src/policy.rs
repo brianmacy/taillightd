@@ -13,7 +13,8 @@ pub struct Caller {
     pub login: String,
 }
 
-/// The first rule that matches: its action, and the local user. `None` means no.
+/// The first rule that matches: its action, the local user, and the names of the client's
+/// variables that it accepts (`acceptEnv`). `None` means no.
 ///
 /// `now` is in milliseconds since 1970. `uid_of` gives the number of a local user, if there is one of that name.
 pub fn evaluate<'a>(
@@ -22,7 +23,7 @@ pub fn evaluate<'a>(
     ssh_user: &str,
     now: i64,
     uid_of: impl Fn(&str) -> Option<u32>,
-) -> Option<(&'a SshAction, String)> {
+) -> Option<(&'a SshAction, String, &'a [String])> {
     policy.rules.iter().find_map(|rule| {
         let action = rule.action.as_ref()?;
         let expired = rule
@@ -32,10 +33,85 @@ pub fn evaluate<'a>(
             return None;
         }
         if action.reject {
-            return Some((action, String::new()));
+            return Some((action, String::new(), &[][..]));
         }
-        Some((action, local_user(rule, ssh_user, &uid_of)?))
+        Some((
+            action,
+            local_user(rule, ssh_user, &uid_of)?,
+            &rule.accept_env[..],
+        ))
     })
+}
+
+/// The longest name of a variable taken from a client: names are short (`LOGIN_NAME_MAX` is 256),
+/// and a longer one would only keep the matching busy.
+const LONGEST_NAME: usize = 256;
+
+/// The client's variables that the rule's `accept` patterns let through, as Go's `filterEnv`:
+/// a pattern is a name, or one with `*` (any characters) and `?` (one character). Whatever the
+/// patterns, a name is refused that steers the dynamic linker, glibc or the resolver in the
+/// user's processes, or that has characters other than letters, digits, `_` and `-` (they would
+/// break `su`'s list of names to keep), as is a value with a NUL.
+pub fn accepted_env<'a>(
+    accept: &[String],
+    variables: &'a [(String, String)],
+) -> Vec<&'a (String, String)> {
+    let dangerous = |name: &str| {
+        let upper = name.to_ascii_uppercase();
+        upper.starts_with("LD_")
+            || upper.starts_with("DYLD_")
+            || [
+                "GOTRACEBACK",
+                "GCONV_PATH",
+                "LOCPATH",
+                "NLSPATH",
+                "HOSTALIASES",
+                "RES_OPTIONS",
+                "GLIBC_TUNABLES",
+            ]
+            .contains(&upper.as_str())
+    };
+    let plain = |name: &str| {
+        !name.is_empty()
+            && name.len() <= LONGEST_NAME
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    variables
+        .iter()
+        .filter(|(name, value)| {
+            plain(name)
+                && !value.contains('\0')
+                && !dangerous(name)
+                && accept.iter().any(|pattern| matches_pattern(pattern, name))
+        })
+        .collect()
+}
+
+/// Whether `name` matches `pattern`, whose `*` stands for any characters and `?` for one. One
+/// place to go back to, the latest `*`: linear in the name for each `*`, not exponential.
+fn matches_pattern(pattern: &str, name: &str) -> bool {
+    let (pattern, name) = (pattern.as_bytes(), name.as_bytes());
+    let (mut p, mut n) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star = Some((p, n));
+            p += 1;
+        } else if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
+        } else if let Some((at, from)) = star {
+            // The latest `*` takes one more character, and the rest of the pattern is tried again.
+            p = at + 1;
+            n = from + 1;
+            star = Some((at, from + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&b| b == b'*')
 }
 
 fn matches(principal: &SshPrincipal, caller: &Caller) -> bool {
@@ -122,7 +198,7 @@ mod tests {
             login: login.into(),
         };
         let policy = SshPolicy { rules };
-        let (action, local) = evaluate(&policy, &caller, user, NOW, uid)?;
+        let (action, local, _) = evaluate(&policy, &caller, user, NOW, uid)?;
         (!action.reject).then_some(local)
     }
 
@@ -210,5 +286,80 @@ mod tests {
             ],
         );
         assert_eq!(filled, "https://unused/a/7/fd7a%3A%3A1?u=a%26b%3Dc");
+    }
+
+    #[test]
+    fn patterns_match_as_go_s() {
+        for (pattern, name, matches) in [
+            ("LANG", "LANG", true),
+            ("LANG", "LANGUAGE", false),
+            ("LC_*", "LC_ALL", true),
+            ("LC_*", "LC_", true),
+            ("LC_*", "LANG", false),
+            ("*", "ANYTHING", true),
+            ("A?C", "ABC", true),
+            ("A?C", "AC", false),
+            ("*_*_X", "A_B_C_X", true),
+            ("*_*_X", "A_B_C_Y", false),
+            ("**", "", true),
+            ("", "A", false),
+        ] {
+            assert_eq!(matches_pattern(pattern, name), matches, "{pattern} {name}");
+        }
+    }
+
+    /// Many `*` and a long name that almost matches: done at once, not in exponential time.
+    #[test]
+    fn a_hostile_pattern_is_matched_quickly() {
+        let pattern = "*a".repeat(30) + "b";
+        let name = "a".repeat(256);
+        let start = std::time::Instant::now();
+        assert!(!matches_pattern(&pattern, &name));
+        assert!(start.elapsed() < std::time::Duration::from_millis(100));
+    }
+
+    #[test]
+    fn only_the_accepted_and_harmless_variables_go_through() {
+        let pair = |n: &str, v: &str| (n.to_owned(), v.to_owned());
+        let sent = [
+            pair("LANG", "C.UTF-8"),
+            pair("LC_ALL", "C"),
+            pair("EDITOR", "vi"),
+            pair("LD_PRELOAD", "/tmp/x.so"),
+            pair("ld_library_path", "/tmp"),
+            pair("GLIBC_TUNABLES", "x"),
+            pair("BAD,NAME", "x"),
+            pair("NUL", "a\0b"),
+            pair(&"L".repeat(257), "x"),
+        ];
+        let accept = |patterns: &[&str]| -> Vec<String> {
+            let patterns: Vec<String> = patterns.iter().map(|p| p.to_string()).collect();
+            accepted_env(&patterns, &sent)
+                .into_iter()
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        assert_eq!(accept(&["LANG", "LC_*"]), ["LANG", "LC_ALL"]);
+        assert_eq!(accept(&["*"]), ["LANG", "LC_ALL", "EDITOR"]);
+        assert!(accept(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_rule_s_accepted_variables_come_with_its_action() {
+        let mut with_env = rule(alice(), &[("*", "=")], accept());
+        with_env.accept_env = vec!["LC_*".into()];
+        let policy = SshPolicy {
+            rules: vec![with_env],
+        };
+        let caller = Caller {
+            stable_id: "n1".into(),
+            ip: "100.64.0.7".parse().unwrap(),
+            login: "alice@example.com".into(),
+        };
+        let (_, local, accept) = evaluate(&policy, &caller, "alice", NOW, uid).unwrap();
+        assert_eq!(
+            (local.as_str(), accept),
+            ("alice", &["LC_*".to_owned()][..])
+        );
     }
 }

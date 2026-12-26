@@ -31,6 +31,7 @@ mod pass;
 mod peers;
 mod policy;
 mod ssh;
+mod ssh_socket;
 #[cfg(test)]
 mod testing;
 mod tun;
@@ -72,6 +73,11 @@ The settings are in /etc/taillightd/taillightd.yaml unless another file is given
 
 fn main() -> anyhow::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // The SSH service's child for a forwarded port: before anything else, while it is the only
+    // thread, it becomes the user.
+    if args.first().map(String::as_str) == Some(ssh_socket::SUBCOMMAND) {
+        return ssh_socket::child(&std::env::var(ssh_socket::WORK)?);
+    }
     let mut flag = |name: &str| {
         let before = args.len();
         args.retain(|arg| arg != name);

@@ -85,6 +85,16 @@ pub enum Verdict {
         message: String,
         /// After this the session ends; 0 means never.
         session_secs: u64,
+        /// The rule's patterns for the client's variables that the session gets (`acceptEnv`).
+        /// Older daemons did not send them, nor the forwarding below: none of it is allowed then.
+        #[serde(default)]
+        accept_env: Vec<String>,
+        /// Whether the client may forward ports here to elsewhere (`ssh -L`).
+        #[serde(default)]
+        local_forwarding: bool,
+        /// Whether the client may have ports here forwarded to it (`ssh -R`).
+        #[serde(default)]
+        remote_forwarding: bool,
     },
     No {
         reason: String,
@@ -447,10 +457,13 @@ impl Daemon {
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
         let now = i64::try_from(now.as_millis())?;
         let found = policy::evaluate(&rules, &caller, user, now, uid_of);
-        Ok(Some(found.map(|(action, local_user)| Allowed {
-            action: action.clone(),
-            local_user,
-            peer_id: node.id.to_string(),
+        Ok(Some(found.map(|(action, local_user, accept_env)| {
+            Allowed {
+                action: action.clone(),
+                local_user,
+                peer_id: node.id.to_string(),
+                accept_env: accept_env.to_vec(),
+            }
         })))
     }
 
@@ -470,6 +483,7 @@ impl Daemon {
             mut action,
             local_user,
             peer_id,
+            accept_env,
         }) = found
         else {
             return Ok(Verdict::no(format!(
@@ -498,6 +512,9 @@ impl Daemon {
                     local_user,
                     message: action.message,
                     session_secs: u64::try_from(action.session_duration)?.div_ceil(1_000_000_000),
+                    accept_env,
+                    local_forwarding: action.allow_local_port_forwarding,
+                    remote_forwarding: action.allow_remote_port_forwarding,
                 });
             }
             if action.hold_and_delegate.is_empty() {
@@ -582,6 +599,7 @@ struct Allowed {
     action: SshAction,
     local_user: String,
     peer_id: String,
+    accept_env: Vec<String>,
 }
 
 impl Allowed {
@@ -1227,6 +1245,7 @@ mod tests {
             action,
             local_user: "alice".into(),
             peer_id: "1".into(),
+            accept_env: Vec::new(),
         };
         let accept = SshAction {
             accept: true,
@@ -1269,6 +1288,7 @@ mod tests {
             },
             local_user: "alice".into(),
             peer_id: "1".into(),
+            accept_env: Vec::new(),
         };
         // No rules yet, allowed twice, then no longer.
         let answers = std::sync::Mutex::new(vec![
