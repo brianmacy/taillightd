@@ -359,9 +359,20 @@ impl Config {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
-        // Linux limits interface names to 15 bytes.
-        if self.tun.name.is_empty() || self.tun.name.len() > 15 {
-            bail!("tun.name must be 1 to 15 characters");
+        // Linux limits interface names to 15 bytes. The name also goes into nft's rules and paths
+        // under /proc/sys, so it holds nothing that means something there: no quote, space, `/`
+        // or `..`, nor a name the kernel gives a meaning of its own.
+        let name = &self.tun.name;
+        if name.is_empty()
+            || name.len() > 15
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            || matches!(name.as_str(), "." | ".." | "all" | "default")
+        {
+            bail!(
+                "tun.name must be 1 to 15 letters, digits, '_', '.' or '-', and not all or default"
+            );
         }
         if self
             .tun
@@ -548,6 +559,11 @@ mod tests {
             ("advertise_routes: []", "advertise_routes: [192.168.7.1/24]"),
             ("mtu: 1280", "mtu: 1200"),
             ("name: taillight0", "name: a-name-that-is-too-long"),
+            ("name: taillight0", "name: \"tl0\\\" accept\""),
+            ("name: taillight0", "name: tl/../x"),
+            ("name: taillight0", "name: tl 0"),
+            ("name: taillight0", "name: .."),
+            ("name: taillight0", "name: default"),
             ("exit_node: true", "exit_node: false"),
             ("clamp_mss: true", "clamp_mss: true\nunknown: 1"),
             ("firewall: own", "firewall: none"),

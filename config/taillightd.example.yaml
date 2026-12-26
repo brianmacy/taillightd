@@ -37,6 +37,7 @@ exit_node: true
 advertise_routes: []
 
 tun:
+  # Up to 15 letters, digits, '_', '.' or '-'.
   name: taillight0
   # Tailscale's default MTU. Clients use it too, so TCP stays below it.
   mtu: 1280
