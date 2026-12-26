@@ -25,6 +25,8 @@ const TUN_F_CSUM: libc::c_uint = 0x01;
 const TUN_F_TSO4: libc::c_uint = 0x02;
 const TUN_F_TSO6: libc::c_uint = 0x04;
 const TUN_F_TSO_ECN: libc::c_uint = 0x08;
+const TUN_F_USO4: libc::c_uint = 0x20;
+const TUN_F_USO6: libc::c_uint = 0x40;
 
 /// What offload did, and what it dropped.
 #[derive(Default)]
@@ -49,6 +51,9 @@ pub struct Tun {
     fd: AsyncFd<File>,
     /// Whether a virtio-net header goes before each packet, and the kernel offloads.
     offload: bool,
+    /// Whether the kernel offloads UDP too (Linux 6.2 and later): it hands over and takes UDP
+    /// datagrams of a flow joined into one packet.
+    udp: bool,
 }
 
 impl Tun {
@@ -106,7 +111,11 @@ impl Tun {
     pub fn from_file(file: File, offload: bool) -> io::Result<Self> {
         // SAFETY: as in `open_with`: the `File` owns its descriptor until the `AsyncFd` drops it.
         let fd = unsafe { AsyncFd::register(file) }.map_err(|e| e.into_parts().1)?;
-        Ok(Self { fd, offload })
+        Ok(Self {
+            fd,
+            offload,
+            udp: offload,
+        })
     }
 
     fn open_with(name: &str, offload: bool, queues: bool) -> anyhow::Result<Self> {
@@ -131,11 +140,16 @@ impl Tun {
         if rc < 0 {
             return Err(io::Error::last_os_error()).context("TUNSETIFF");
         }
+        let mut udp = false;
         if offload {
-            let features = TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_TSO_ECN;
+            let tcp = TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_TSO_ECN;
             // SAFETY: TUNSETOFFLOAD takes its argument by value. The fd is open.
-            let rc = unsafe { libc::ioctl(file.as_raw_fd(), TUNSETOFFLOAD as _, features) };
-            if rc < 0 {
+            let set = |features: libc::c_uint| unsafe {
+                libc::ioctl(file.as_raw_fd(), TUNSETOFFLOAD as _, features)
+            };
+            // A kernel before 6.2 refuses features that it doesn't know (EINVAL).
+            udp = set(tcp | TUN_F_USO4 | TUN_F_USO6) == 0;
+            if !udp && set(tcp) < 0 {
                 // The header stays with this fd; closing it takes the interface away too.
                 return Err(io::Error::last_os_error()).context("TUNSETOFFLOAD");
             }
@@ -143,11 +157,16 @@ impl Tun {
         // SAFETY: a `File` owns its descriptor: it stays open, and is the same one, until the
         // `AsyncFd` that now owns the `File` drops it.
         let fd = unsafe { AsyncFd::register(file) }.map_err(|e| e.into_parts().1)?;
-        Ok(Self { fd, offload })
+        Ok(Self { fd, offload, udp })
     }
 
     pub fn offload(&self) -> bool {
         self.offload
+    }
+
+    /// Whether the kernel offloads UDP too.
+    pub fn udp_offload(&self) -> bool {
+        self.udp
     }
 
     /// Read as many packets as are waiting, up to about `max`, into `batch`, each in a buffer of
@@ -200,7 +219,7 @@ impl Tun {
     ) {
         if self.offload {
             let start = out.len();
-            offload::coalesce(packets, out);
+            offload::coalesce(packets, out, self.udp);
             let joined = out
                 .iter()
                 .skip(start)
@@ -733,5 +752,107 @@ mod tests {
     #[ignore = "needs root and /dev/net/tun"]
     fn tcp_crosses_the_tun_with_and_without_offload() {
         crate::testing::in_own_namespace("tun::tests::offload_in_this_namespace");
+    }
+
+    /// UDP sent in one go with `UDP_SEGMENT`, as QUIC sends it, crosses two TUN devices with
+    /// offload, over IPv4 and IPv6: where the kernel offloads UDP it hands the datagrams over
+    /// joined, they are cut, joined again for the far end, and arrive as they were sent.
+    #[test]
+    #[ignore = "run by udp_crosses_the_tun_with_offload, in a namespace of its own"]
+    fn udp_in_this_namespace() {
+        const UDP_SEGMENT: libc::c_int = 103;
+        const SIZE: usize = 1200;
+        const SENDS: usize = 5;
+        let message =
+            |n: usize| -> Vec<u8> { (0..SIZE * 20 + 300).map(|i| (i * 7 + n) as u8).collect() };
+        if !crate::testing::own_process() {
+            return;
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in = rt.enter();
+        let here = Arc::new(Tun::open("tla", true).unwrap());
+        configure("tla", 1, 2);
+        let handle = rt.handle().clone();
+        let (ready, there) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            // SAFETY: unshare moves only this thread into a new network namespace.
+            let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+            assert_eq!(rc, 0, "unshare: {}", io::Error::last_os_error());
+            let _in = handle.enter();
+            let tun = Arc::new(Tun::open("tlb", true).unwrap());
+            configure("tlb", 2, 1);
+            let sockets = ADDRESSES.map(|a| std::net::UdpSocket::bind(a).unwrap());
+            ready.send(tun).unwrap();
+            for socket in sockets {
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut buf = [0u8; 2048];
+                for n in 0..SENDS {
+                    let sent = message(n);
+                    for (i, chunk) in sent.chunks(SIZE).enumerate() {
+                        let len = socket.recv(&mut buf).expect("a datagram");
+                        assert_eq!(&buf[..len], chunk, "send {n}, datagram {i}");
+                    }
+                }
+            }
+        });
+        let there = there.recv().unwrap();
+        let udp = here.udp_offload() && there.udp_offload();
+        // From 6.2 on the kernel has it, and must grant it.
+        let release = rustix::system::uname()
+            .release()
+            .to_string_lossy()
+            .into_owned();
+        let mut numbers = release
+            .split(['.', '-'])
+            .map(|n| n.parse::<u32>().unwrap_or(0));
+        let version = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
+        assert_eq!(udp, version >= (6, 2), "UDP offload on {release}");
+        let counters = Arc::new(OffloadCounters::default());
+        let wires = [
+            rt.spawn(wire(here.clone(), there.clone(), counters.clone())),
+            rt.spawn(wire(there, here, counters.clone())),
+        ];
+        for address in ADDRESSES {
+            let address: SocketAddr = address.parse().unwrap();
+            let any: SocketAddr = if address.is_ipv4() {
+                "0.0.0.0:0".parse().unwrap()
+            } else {
+                "[::]:0".parse().unwrap()
+            };
+            let socket = std::net::UdpSocket::bind(any).unwrap();
+            socket.connect(address).unwrap();
+            let size = SIZE as libc::c_int;
+            // SAFETY: setsockopt reads one c_int from `size`, which lives through the call.
+            let rc = unsafe {
+                libc::setsockopt(
+                    std::os::fd::AsRawFd::as_raw_fd(&socket),
+                    libc::SOL_UDP,
+                    UDP_SEGMENT,
+                    (&raw const size).cast(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0, "UDP_SEGMENT: {}", io::Error::last_os_error());
+            for n in 0..SENDS {
+                socket.send(&message(n)).unwrap();
+                // One at a time, so that the far socket's buffer can't overflow.
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        peer.join().unwrap();
+        wires.iter().for_each(|wire| wire.abort());
+        let (cut, joined) = (counters.cut.load(Relaxed), counters.joined.load(Relaxed));
+        println!("UDP offload {udp}: {cut} cut, {joined} joined");
+        assert_eq!(counters.dropped.load(Relaxed), 0);
+        assert_eq!(cut > 0, udp, "{cut} cut");
+        assert_eq!(joined > 0, udp, "{joined} joined");
+    }
+
+    #[test]
+    #[ignore = "needs root and /dev/net/tun"]
+    fn udp_crosses_the_tun_with_offload() {
+        crate::testing::in_own_namespace("tun::tests::udp_in_this_namespace");
     }
 }

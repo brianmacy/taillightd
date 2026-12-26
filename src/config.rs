@@ -295,7 +295,8 @@ pub struct Tun {
     pub name: String,
     #[serde(default = "Tun::default_mtu")]
     pub mtu: u16,
-    /// Segmentation offload: the kernel hands over and takes TCP in packets of up to 64 KiB.
+    /// Segmentation offload: the kernel hands over and takes TCP, and from Linux 6.2 on UDP, in
+    /// packets of up to 64 KiB.
     #[serde(default = "yes")]
     pub offload: bool,
     /// Queues of the TUN device, each read on its own task; left out, one per two cores, from

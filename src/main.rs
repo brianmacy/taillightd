@@ -491,6 +491,7 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Arc<Daemon>) -> a
     daemon.problem(None);
     let mtu = usize::from(config.tun.mtu);
     let offload = tun[0].offload();
+    let udp_offload = tun[0].udp_offload();
     // Each queue's packets to the tailnet on a task of its own, and those from it on another, so
     // that neither direction waits on the other and the flows are cut and joined on several cores.
     let mut directions = tokio::task::JoinSet::new();
@@ -548,7 +549,7 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Arc<Daemon>) -> a
             );
         }
     };
-    tracing::info!(tun = %config.tun.name, offload, queues, "forwarding");
+    tracing::info!(tun = %config.tun.name, offload, udp_offload, queues, "forwarding");
     tokio::select! {
         Some(result) = directions.join_next() => result.context("a packet direction")?,
         result = watch_uplink(config, device, daemon) => result.context("watching the uplink"),

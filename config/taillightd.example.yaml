@@ -42,8 +42,9 @@ tun:
   # Tailscale's default MTU. Clients use it too, so TCP stays below it.
   mtu: 1280
   # Segmentation offload: the kernel hands over TCP in packets of up to 64 KiB, cut here to fit
-  # the tunnel, and takes them back joined. It saves most of the work per packet. Without it, or
-  # where the kernel refuses it, each packet goes on its own.
+  # the tunnel, and takes them back joined; from Linux 6.2 on, UDP datagrams too (as QUIC sends
+  # them). It saves most of the work per packet. Without it, or where the kernel refuses it, each
+  # packet goes on its own.
   offload: true
   # Queues of the TUN device. Each flow from the tailnet is written on one queue, chosen by its
   # addresses and ports, and the kernel hands its replies back on the same one; each queue is read

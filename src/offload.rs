@@ -23,9 +23,11 @@ const NEEDS_CSUM: u8 = 1;
 const GSO_NONE: u8 = 0;
 const GSO_TCPV4: u8 = 1;
 const GSO_TCPV6: u8 = 4;
+const GSO_UDP_L4: u8 = 5;
 const GSO_ECN: u8 = 0x80;
 
 const TCP: u8 = 6;
+const UDP: u8 = 17;
 const FIN: u8 = 0x01;
 const PSH: u8 = 0x08;
 const ACK: u8 = 0x10;
@@ -154,6 +156,7 @@ pub fn split<B: Buffers>(
             Ok(())
         }
         GSO_TCPV4 | GSO_TCPV6 => split_tcp(hdr, packet, buffers, out),
+        GSO_UDP_L4 => split_udp(hdr, packet, buffers, out),
         _ => Err(Malformed("a kind of segmentation that was not offered")),
     }
 }
@@ -236,6 +239,61 @@ fn split_tcp<B: Buffers>(
         let headers = sum(pseudo_header_of(segment, len - l4), &segment[l4..hdrs]);
         let tcp = !fold(buffer.put_summed(chunk, headers));
         buffer.as_mut()[l4 + 16..l4 + 18].copy_from_slice(&tcp.to_be_bytes());
+        out.push(buffer);
+    }
+    Ok(())
+}
+
+/// Cuts a UDP packet that the kernel left to be cut into datagrams of `gso_size` bytes of
+/// payload (the last one may be shorter), each with its own lengths, IPv4 ID and checksum.
+fn split_udp<B: Buffers>(
+    hdr: VnetHdr,
+    packet: &[u8],
+    buffers: &mut B,
+    out: &mut Vec<B::Packet>,
+) -> Result<(), Malformed> {
+    let l4 = usize::from(hdr.csum_start);
+    let hdrs = l4 + 8;
+    if l4 < 20 || packet.len() < hdrs {
+        return Err(Malformed("too short for UDP"));
+    }
+    match packet[0] >> 4 {
+        4 if l4 == usize::from(packet[0] & 0x0f) * 4 && packet[9] == UDP => {}
+        6 if l4 >= 40 => {}
+        _ => return Err(Malformed("not the UDP packet that its header says")),
+    }
+    let size = usize::from(hdr.gso_size);
+    let payload = &packet[hdrs..];
+    let count = payload.len().div_ceil(size.max(1)).max(1);
+    if size == 0 || count > MOST_SEGMENTS {
+        return Err(Malformed("a bad UDP segment size"));
+    }
+    let v4 = packet[0] >> 4 == 4;
+    let id = u16::from_be_bytes([packet[4], packet[5]]);
+    for i in 0..count {
+        let chunk = payload
+            .get(i * size..payload.len().min((i + 1) * size))
+            .unwrap_or(&[]);
+        let len = hdrs + chunk.len();
+        let mut buffer = buffers.get(len);
+        buffer.put(&packet[..hdrs]);
+        let datagram = buffer.as_mut();
+        if v4 {
+            datagram[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+            datagram[4..6].copy_from_slice(&id.wrapping_add(i as u16).to_be_bytes());
+            ipv4_checksum(datagram);
+        } else {
+            datagram[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
+        }
+        datagram[l4 + 4..l4 + 6].copy_from_slice(&((len - l4) as u16).to_be_bytes());
+        datagram[l4 + 6..l4 + 8].fill(0);
+        // The UDP header is two words, so the payload's words line up.
+        let headers = sum(
+            pseudo_header_for(datagram, UDP, len - l4),
+            &datagram[l4..hdrs],
+        );
+        let acc = buffer.put_summed(chunk, headers);
+        store_checksum(buffer.as_mut(), l4 + 6, acc, 6);
         out.push(buffer);
     }
     Ok(())
@@ -357,6 +415,7 @@ impl<'a, P: AsRef<[u8]>> Iterator for Parts<'a, P> {
 pub fn coalesce<P: AsRef<[u8]> + AsMut<[u8]>>(
     packets: impl IntoIterator<Item = P>,
     out: &mut Writes<P>,
+    udp: bool,
 ) {
     let mut open = std::mem::take(&mut out.open);
     if open.is_empty() {
@@ -368,10 +427,12 @@ pub fn coalesce<P: AsRef<[u8]> + AsMut<[u8]>>(
     let mut last = None;
     for packet in packets {
         let bytes = packet.as_ref();
-        let Some(segment) = Segment::of(bytes) else {
+        // UDP is joined only where the kernel takes it joined.
+        let flow = Segment::flow_of(bytes).filter(|&(_, is_udp)| udp || !is_udp);
+        let Some(segment) = flow.and_then(|flow| Segment::of(bytes, flow)) else {
             // A packet of a flow that is being joined could overtake it; the flow's next segment
             // starts a new packet instead.
-            if let Some(flow) = Segment::flow_of(bytes)
+            if let Some(flow) = flow
                 && let (Some(slot), _) = find(&open, out, bytes, flow, last)
                 && let Some(group) = open[slot].take()
             {
@@ -380,8 +441,9 @@ pub fn coalesce<P: AsRef<[u8]> + AsMut<[u8]>>(
             out.push(packet);
             continue;
         };
-        let pushed = bytes[segment.l4 + 13] & PSH != 0;
-        let (found, bucket) = find(&open, out, bytes, segment.l4, last);
+        let flow = (segment.l4, segment.udp);
+        let pushed = !segment.udp && bytes[segment.l4 + 13] & PSH != 0;
+        let (found, bucket) = find(&open, out, bytes, flow, last);
         if let Some(slot) = found
             && let Some(group) = &mut open[slot]
         {
@@ -415,6 +477,7 @@ pub fn coalesce<P: AsRef<[u8]> + AsMut<[u8]>>(
             next_seq: segment.seq.wrapping_add(segment.len as u32),
             count: 1,
             pushed,
+            udp: segment.udp,
         };
         if !pushed {
             let slot = place(&mut open, out, bytes, segment.l4, bucket);
@@ -439,13 +502,13 @@ fn find<P: AsRef<[u8]>>(
     open: &[Option<Group>],
     out: &Writes<P>,
     packet: &[u8],
-    l4: usize,
+    (l4, udp): (usize, bool),
     last: Option<usize>,
 ) -> (Option<usize>, Option<usize>) {
     let joining = |slot: usize| {
-        open[slot]
-            .as_ref()
-            .is_some_and(|group| same_flow(out.first(group.write), group.l4, packet, l4))
+        open[slot].as_ref().is_some_and(|group| {
+            group.udp == udp && same_flow(out.first(group.write), group.l4, packet, l4)
+        })
     };
     if let Some(slot) = last
         && joining(slot)
@@ -501,18 +564,19 @@ fn bucket(packet: &[u8], l4: usize) -> usize {
     (hash % BUCKETS as u64) as usize
 }
 
-/// A data segment of TCP that may be joined to others: no IP options or fragments, only ACK and
-/// perhaps PSH set, and some payload.
+/// A data segment of TCP that may be joined to others: no IP options, extension headers or
+/// fragments, only ACK and perhaps PSH set, and some payload. Or, with `udp`, a UDP datagram
+/// with some payload and a checksum.
 struct Segment {
     l4: usize,
     hdrs: usize,
     seq: u32,
     len: usize,
+    udp: bool,
 }
 
 impl Segment {
-    fn of(packet: &[u8]) -> Option<Self> {
-        let l4 = Self::flow_of(packet)?;
+    fn of(packet: &[u8], (l4, udp): (usize, bool)) -> Option<Self> {
         if packet[0] >> 4 == 4 {
             // Options are left alone.
             if l4 != 20 {
@@ -523,8 +587,30 @@ impl Segment {
             if total != packet.len() || u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0 {
                 return None;
             }
-        } else if usize::from(u16::from_be_bytes([packet[4], packet[5]])) + 40 != packet.len() {
+        } else if l4 != 40
+            || usize::from(u16::from_be_bytes([packet[4], packet[5]])) + 40 != packet.len()
+        {
             return None;
+        }
+        if udp {
+            let hdrs = l4 + 8;
+            let length = usize::from(u16::from_be_bytes([packet[l4 + 4], packet[l4 + 5]]));
+            // Without a checksum (IPv4's 0), the joined one would get one that vouches for what
+            // nobody checked; with a wrong one, the receiver should be the one to drop it.
+            if length != packet.len() - l4
+                || hdrs >= packet.len()
+                || packet[l4 + 6..l4 + 8] == [0, 0]
+                || fold(sum(pseudo_header_for(packet, UDP, length), &packet[l4..])) != 0xffff
+            {
+                return None;
+            }
+            return Some(Self {
+                l4,
+                hdrs,
+                seq: 0,
+                len: packet.len() - hdrs,
+                udp,
+            });
         }
         let hdrs = l4 + usize::from(packet[l4 + 12] >> 4) * 4;
         if hdrs < l4 + 20 || hdrs >= packet.len() || packet[l4 + 13] & !PSH != ACK {
@@ -541,20 +627,44 @@ impl Segment {
             hdrs,
             seq: u32::from_be_bytes(packet[l4 + 4..l4 + 8].try_into().unwrap()),
             len: packet.len() - hdrs,
+            udp,
         })
     }
 
-    /// Where TCP starts, if this is TCP right after the IP header: one with options too, which is
-    /// never joined but must not overtake its flow's segments either.
-    fn flow_of(packet: &[u8]) -> Option<usize> {
-        let l4 = match packet.first()? >> 4 {
-            4 if packet[0] & 0x0f >= 5 && packet.get(9) == Some(&TCP) => {
-                usize::from(packet[0] & 0x0f) * 4
+    /// Where TCP or UDP starts, and whether it is UDP, also in a packet that is never joined but
+    /// must not overtake its flow's segments either: after IPv4 options, or after IPv6 extension
+    /// headers (hop-by-hop, routing, destination options, and a first fragment).
+    fn flow_of(packet: &[u8]) -> Option<(usize, bool)> {
+        let (l4, protocol) = match packet.first()? >> 4 {
+            4 if packet[0] & 0x0f >= 5 && packet.len() >= 20 => {
+                (usize::from(packet[0] & 0x0f) * 4, packet[9])
             }
-            6 if packet.get(6) == Some(&TCP) => 40,
+            6 => {
+                let (mut next, mut at) = (*packet.get(6)?, 40);
+                // A few at most: more are not worth looking through.
+                for _ in 0..4 {
+                    if next == TCP || next == UDP {
+                        break;
+                    }
+                    let header = packet.get(at..at + 8)?;
+                    at += match next {
+                        0 | 43 | 60 => (usize::from(header[1]) + 1) * 8,
+                        // Only the first fragment has the ports.
+                        44 if u16::from_be_bytes([header[2], header[3]]) >> 3 == 0 => 8,
+                        _ => return None,
+                    };
+                    next = header[0];
+                }
+                (at, next)
+            }
             _ => return None,
         };
-        (packet.len() >= l4 + 20).then_some(l4)
+        let least = match protocol {
+            TCP => 20,
+            UDP => 8,
+            _ => return None,
+        };
+        (packet.len() >= l4 + least).then_some((l4, protocol == UDP))
     }
 }
 
@@ -573,6 +683,7 @@ struct Group {
     count: usize,
     /// Whether a later segment had PSH, which the joined packet then has.
     pushed: bool,
+    udp: bool,
 }
 
 impl Group {
@@ -580,7 +691,7 @@ impl Group {
     /// others, with the same IP and TCP header apart from its sequence, length and checksums.
     fn takes(&self, first: &[u8], packet: &[u8], segment: &Segment) -> bool {
         if segment.hdrs != self.hdrs
-            || segment.seq != self.next_seq
+            || (!self.udp && segment.seq != self.next_seq)
             || segment.len > self.segment_len
             || self.len + segment.len > MAX_PACKET
         {
@@ -602,6 +713,10 @@ impl Group {
             first[..4] == packet[..4] && first[6..8] == packet[6..8]
         };
         let l4 = self.l4;
+        if self.udp {
+            // The ports are the flow's; the length and checksum are each datagram's own.
+            return ip_same;
+        }
         // Acknowledgement, header length, flags but PSH, window; then the options.
         ip_same
             && first[l4 + 8..l4 + 13] == packet[l4 + 8..l4 + 13]
@@ -641,20 +756,27 @@ fn finish<P: AsRef<[u8]> + AsMut<[u8]>>(out: &mut Writes<P>, group: Group) {
     } else {
         packet[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
     }
-    if group.pushed {
+    if group.udp {
+        packet[l4 + 4..l4 + 6].copy_from_slice(&((len - l4) as u16).to_be_bytes());
+    } else if group.pushed {
         packet[l4 + 13] |= PSH;
     }
     // The kernel finishes the checksum from the pseudo-header's sum, as it does for its own.
-    let partial = fold(pseudo_header_of(packet, len - l4));
-    packet[l4 + 16..l4 + 18].copy_from_slice(&partial.to_be_bytes());
+    let (protocol, offset, gso_type) = match (group.udp, l4 == 20) {
+        (true, _) => (UDP, 6, GSO_UDP_L4),
+        (false, true) => (TCP, 16, GSO_TCPV4),
+        (false, false) => (TCP, 16, GSO_TCPV6),
+    };
+    let partial = fold(pseudo_header_for(packet, protocol, len - l4));
+    packet[l4 + offset..l4 + offset + 2].copy_from_slice(&partial.to_be_bytes());
     write.skip = group.hdrs;
     write.hdr = VnetHdr {
         flags: NEEDS_CSUM,
-        gso_type: if l4 == 20 { GSO_TCPV4 } else { GSO_TCPV6 },
+        gso_type,
         hdr_len: group.hdrs as u16,
         gso_size: group.segment_len as u16,
         csum_start: l4 as u16,
-        csum_offset: 16,
+        csum_offset: offset as u16,
     };
 }
 
@@ -665,12 +787,17 @@ fn pseudo_header(packet: &[u8], l4: usize) -> u64 {
 
 /// The sum of TCP's pseudo-header for a segment of `tcp_len` bytes, headers included.
 fn pseudo_header_of(packet: &[u8], tcp_len: usize) -> u64 {
+    pseudo_header_for(packet, TCP, tcp_len)
+}
+
+/// The sum of the pseudo-header of `protocol` for `len` bytes of it, headers included.
+fn pseudo_header_for(packet: &[u8], protocol: u8, len: usize) -> u64 {
     let addresses = if packet[0] >> 4 == 4 {
         &packet[12..20]
     } else {
         &packet[8..40]
     };
-    sum(u64::from(TCP) + tcp_len as u64, addresses)
+    sum(u64::from(protocol) + len as u64, addresses)
 }
 
 fn ipv4_checksum(packet: &mut [u8]) {
@@ -830,7 +957,7 @@ mod tests {
     /// What `coalesce` writes, each write's parts put together as the kernel gets them.
     fn joined(packets: Vec<Vec<u8>>) -> Vec<(VnetHdr, Vec<u8>)> {
         let mut out = Writes::new();
-        coalesce(packets, &mut out);
+        coalesce(packets, &mut out, true);
         out.iter()
             .map(|(hdr, parts)| (*hdr, parts.flatten().copied().collect()))
             .collect()
@@ -974,6 +1101,131 @@ mod tests {
         }
     }
 
+    /// A UDP datagram of the same flow (addresses and ports) as [`segment`]'s, with its checksum.
+    fn datagram(v6: bool, payload: &[u8]) -> Vec<u8> {
+        let mut packet = segment(v6, 0, &[], ACK);
+        let l4 = if v6 { 40 } else { 20 };
+        packet.truncate(l4 + 8);
+        packet.extend_from_slice(payload);
+        if v6 {
+            packet[6] = UDP;
+            let len = (packet.len() - 40) as u16;
+            packet[4..6].copy_from_slice(&len.to_be_bytes());
+        } else {
+            packet[9] = UDP;
+            let len = packet.len() as u16;
+            packet[2..4].copy_from_slice(&len.to_be_bytes());
+            ipv4_checksum(&mut packet);
+        }
+        let len = packet.len() - l4;
+        packet[l4 + 4..l4 + 6].copy_from_slice(&(len as u16).to_be_bytes());
+        packet[l4 + 6..l4 + 8].fill(0);
+        let acc = sum(pseudo_header_for(&packet, UDP, len), &packet[l4..]);
+        store_checksum(&mut packet, l4 + 6, acc, 6);
+        packet
+    }
+
+    fn udp_checksum_ok(packet: &[u8]) -> bool {
+        let l4 = if packet[0] >> 4 == 4 { 20 } else { 40 };
+        let len = packet.len() - l4;
+        usize::from(u16::from_be_bytes([packet[l4 + 4], packet[l4 + 5]])) == len
+            && fold(sum(pseudo_header_for(packet, UDP, len), &packet[l4..])) == 0xffff
+    }
+
+    #[test]
+    fn udp_datagrams_are_joined_and_cut_back_the_same() {
+        for v6 in [false, true] {
+            let payload = data(1200 * 5 + 300);
+            let originals: Vec<Vec<u8>> = payload.chunks(1200).map(|c| datagram(v6, c)).collect();
+            let mut out = joined(originals.clone());
+            assert_eq!(out.len(), 1, "v6 {v6}: all six joined");
+            let (hdr, joined) = out.pop().unwrap();
+            assert_eq!(
+                (hdr.gso_type, hdr.gso_size, hdr.csum_offset),
+                (GSO_UDP_L4, 1200, 6)
+            );
+            if !v6 {
+                assert!(ipv4_checksum_ok(&joined));
+            }
+            let mut finished = joined.clone();
+            kernel_finishes(hdr, &mut finished);
+            assert!(udp_checksum_ok(&finished));
+            let mut cut = Vec::new();
+            split(hdr, &joined, &mut Fresh, &mut cut).unwrap();
+            assert_eq!(cut.len(), originals.len());
+            for (i, (cut, original)) in cut.iter().zip(&originals).enumerate() {
+                assert!(udp_checksum_ok(cut), "datagram {i}");
+                if v6 {
+                    assert_eq!(cut, original, "datagram {i}");
+                } else {
+                    assert!(ipv4_checksum_ok(cut));
+                    assert_eq!(u16::from_be_bytes([cut[4], cut[5]]), 0x1234 + i as u16);
+                    assert_eq!(cut[20..], original[20..], "datagram {i}");
+                }
+            }
+        }
+    }
+
+    /// UDP is joined only where the kernel takes it, never with TCP of the same addresses and
+    /// ports, nor when it has no checksum or a wrong one; and nothing overtakes what isn't joined.
+    #[test]
+    fn only_the_udp_that_may_be_joined_is() {
+        let joined_with = |packets: Vec<Vec<u8>>, udp| {
+            let mut out = Writes::new();
+            coalesce(packets, &mut out, udp);
+            out.iter()
+                .map(|(hdr, parts)| (hdr.gso_size, parts.flatten().copied().collect::<Vec<u8>>()))
+                .collect::<Vec<_>>()
+        };
+        let a = datagram(false, &data(500));
+        let b = datagram(false, &data(500));
+        assert_eq!(joined_with(vec![a.clone(), b.clone()], true).len(), 1);
+        let apart = joined_with(vec![a.clone(), b.clone()], false);
+        assert_eq!(apart, [(0, a.clone()), (0, b.clone())], "not offered");
+
+        let mut unchecked = datagram(false, &data(500));
+        unchecked[26..28].fill(0);
+        let mut damaged = datagram(false, &data(500));
+        damaged[40] ^= 1;
+        let tcp = segment(false, 1, &data(500), ACK);
+        let longer = datagram(false, &data(600));
+        for (what, middle) in [("unchecked", unchecked), ("damaged", damaged)] {
+            let out = joined_with(vec![a.clone(), middle.clone(), b.clone()], true);
+            assert_eq!(
+                out.into_iter().map(|(_, p)| p).collect::<Vec<_>>(),
+                [a.clone(), middle, b.clone()],
+                "{what}"
+            );
+        }
+        // TCP of the same addresses and ports is another flow: the datagrams around it are joined,
+        // and it stays as it is.
+        let out = joined_with(vec![a.clone(), tcp.clone(), b.clone()], true);
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].0, out[1].0, &out[1].1), (500, 0, &tcp));
+        let out = joined_with(vec![a.clone(), longer.clone()], true);
+        assert_eq!(out.len(), 2, "a longer datagram starts another");
+    }
+
+    #[test]
+    fn udp_that_cannot_be_cut_is_refused() {
+        let packet = datagram(false, &data(3000));
+        let hdr = |gso_size, csum_start| VnetHdr {
+            flags: NEEDS_CSUM,
+            gso_type: GSO_UDP_L4,
+            hdr_len: 28,
+            gso_size,
+            csum_start,
+            csum_offset: 6,
+        };
+        let mut out = Vec::new();
+        assert!(split(hdr(0, 20), &packet, &mut Fresh, &mut out).is_err());
+        assert!(split(hdr(1000, 24), &packet, &mut Fresh, &mut out).is_err());
+        assert!(split(hdr(1, 20), &packet, &mut Fresh, &mut out).is_err());
+        assert!(out.is_empty());
+        split(hdr(1000, 20), &packet, &mut Fresh, &mut out).unwrap();
+        assert_eq!(out.len(), 3);
+    }
+
     #[test]
     fn only_what_may_be_joined_is() {
         let a = segment(false, 1, &data(100), ACK);
@@ -1109,6 +1361,33 @@ mod tests {
         assert_eq!(out.len(), 1, "IDs one after another not joined");
     }
 
+    /// Neither do the later segments of a flow overtake one of its packets with IPv6 extension
+    /// headers: a hop-by-hop, routing or destination options header, or a first fragment.
+    #[test]
+    fn ipv6_extension_headers_are_kept_in_order() {
+        let with_header = |next: u8, header: &[u8]| {
+            let mut p = segment(true, 101, &[], ACK);
+            p[6] = next;
+            p.splice(40..40, header.iter().copied());
+            let payload = (p.len() - 40) as u16;
+            p[4..6].copy_from_slice(&payload.to_be_bytes());
+            p
+        };
+        let options = [TCP, 0, 1, 4, 0, 0, 0, 0];
+        let fragment = [TCP, 0, 0, 0, 0, 0, 0, 7];
+        for (next, header) in [(0, options), (43, options), (60, options), (44, fragment)] {
+            let a = segment(true, 1, &data(100), ACK);
+            let ack = with_header(next, &header);
+            let b = segment(true, 101, &data(100), ACK);
+            let out = joined(vec![a.clone(), ack.clone(), b.clone()]);
+            assert_eq!(
+                out.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>(),
+                [a, ack, b],
+                "next header {next}"
+            );
+        }
+    }
+
     /// Joining copies no payload and allocates nothing once `Writes` has room: each later part is
     /// the received packet's own bytes.
     #[test]
@@ -1120,11 +1399,11 @@ mod tests {
         };
         let mut out = Writes::new();
         // The first batch makes the room.
-        coalesce(batch(64), &mut out);
+        coalesce(batch(64), &mut out, true);
         out.clear();
         let packets = batch(64);
         let payloads: Vec<*const u8> = packets.iter().map(|p| p.as_ptr()).collect();
-        let made = crate::testing::allocations_in(|| coalesce(packets, &mut out));
+        let made = crate::testing::allocations_in(|| coalesce(packets, &mut out, true));
         assert_eq!(made, 0, "allocations while joining");
         // Two flows, v4 and v6, each joined into one write.
         assert_eq!(out.len(), 2);
@@ -1270,11 +1549,11 @@ mod tests {
                 .collect()
         };
         let mut out = Writes::new();
-        coalesce(batch(50), &mut out);
+        coalesce(batch(50), &mut out, true);
         out.clear();
         let packets = batch(50);
         let starts: Vec<*const u8> = packets.iter().map(|p| p.as_ref().as_ptr()).collect();
-        let made = crate::testing::allocations_in(|| coalesce(packets, &mut out));
+        let made = crate::testing::allocations_in(|| coalesce(packets, &mut out, true));
         assert_eq!(made, 0, "allocations while joining");
         let (hdr, parts) = out.iter().next().unwrap();
         assert_eq!((out.len(), hdr.gso_size), (1, 1200));
