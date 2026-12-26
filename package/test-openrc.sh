@@ -30,6 +30,9 @@ taillightd status
 taillightd status --json | grep -q '"state": "needs_sign_in"'
 pid=$(pidof taillightd)
 grep -Eq "Max open files +65536" "/proc/$pid/limits"
+# Its sandbox: no capability but the three it needs, and none gained through a setuid program.
+grep -Eq "^CapBnd:[[:space:]]+0000000000003400$" "/proc/$pid/status"
+grep -Eq "^NoNewPrivs:[[:space:]]+1$" "/proc/$pid/status"
 [ "$(stat -c '%a %U' /var/lib/taillightd /run/taillightd | sort -u)" = "700 root" ]
 
 # It is started again when it dies.
