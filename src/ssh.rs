@@ -103,8 +103,7 @@ pub async fn run(config: &Config) -> anyhow::Result<()> {
     let addresses = tailnet_addresses(&settings.socket).await;
     let server = Arc::new(server_config(host_key(config, ssh)?));
     let places = Arc::new(Semaphore::new(CONNECTIONS));
-    // One count for each device, over both of its addresses.
-    let peers = Arc::new(Peers::default());
+    let counts = Arc::new(Counts::default());
     let mut listeners = JoinSet::new();
     for ip in addresses {
         let listener = listen((ip, ssh.port).into()).await;
@@ -115,7 +114,7 @@ pub async fn run(config: &Config) -> anyhow::Result<()> {
             settings,
             server,
             places.clone(),
-            peers.clone(),
+            counts.clone(),
         ));
     }
     match listeners.join_next().await {
@@ -179,12 +178,24 @@ async fn listen(address: SocketAddr) -> TcpListener {
     }
 }
 
+/// Connections counted by the address they come from and by the device that has it, over both
+/// listeners, so that no device takes all the places.
+#[derive(Default)]
+struct Counts {
+    /// Taken before the daemon is asked which device it is, so that while it is slow to answer no
+    /// address holds more than a few places for nothing.
+    addresses: Arc<Peers>,
+    /// Over both of a device's addresses. Apart from `addresses`, as the daemon names a device by
+    /// its IPv4 address, which would count its connections from there twice.
+    devices: Arc<Peers>,
+}
+
 async fn accept(
     listener: TcpListener,
     settings: Arc<Settings>,
     server: Arc<russh::server::Config>,
     places: Arc<Semaphore>,
-    peers: Arc<Peers>,
+    counts: Arc<Counts>,
 ) -> anyhow::Result<()> {
     loop {
         let place = places.clone().acquire_owned().await?;
@@ -197,18 +208,28 @@ async fn accept(
                 continue;
             }
         };
-        let (settings, server, peers) = (settings.clone(), server.clone(), peers.clone());
+        let Some(address_place) = counts.addresses.enter(peer.ip(), PER_PEER) else {
+            tracing::debug!(%peer, "too many SSH connections from one address");
+            continue;
+        };
+        let (settings, server, counts) = (settings.clone(), server.clone(), counts.clone());
         tokio::spawn(async move {
-            // A device's addresses are counted together; one the daemon can't place, on its own.
-            let device = control::device(&settings.socket, peer.ip()).await;
-            let Some(peer_place) = peers.enter(device.unwrap_or(peer.ip()), PER_PEER) else {
-                tracing::debug!(%peer, "too many SSH connections from one device");
-                return;
+            // A device's addresses are counted together too; one the daemon can't place, by its
+            // address alone.
+            let device_place = match control::device(&settings.socket, peer.ip()).await {
+                Some(device) => match counts.devices.enter(device, PER_PEER) {
+                    Some(place) => Some(place),
+                    None => {
+                        tracing::debug!(%peer, "too many SSH connections from one device");
+                        return;
+                    }
+                },
+                None => None,
             };
             if let Err(e) = connection(conn, peer, settings, server).await {
                 tracing::debug!(%peer, error = format!("{e:#}"), "an SSH connection ended");
             }
-            drop((place, peer_place));
+            drop((place, address_place, device_place));
         });
     }
 }
@@ -948,6 +969,11 @@ mod tests {
         let socket = dir.join("control.sock");
         let (allow, allowed) = watch::channel(true);
         tokio::spawn(daemon(control::listen(&socket).unwrap(), allowed));
+        (listening(socket, login, addresses).await, allow)
+    }
+
+    /// The SSH service at each of `addresses`, with the daemon at `socket`.
+    async fn listening(socket: PathBuf, login: Duration, addresses: &[&str]) -> Vec<SocketAddr> {
         let settings = Arc::new(Settings {
             socket,
             sftp_server: None,
@@ -957,7 +983,7 @@ mod tests {
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let server = Arc::new(server_config(key));
         let places = Arc::new(Semaphore::new(CONNECTIONS));
-        let peers = Arc::new(Peers::default());
+        let counts = Arc::new(Counts::default());
         let mut at = Vec::new();
         for address in addresses {
             let listener = TcpListener::bind(address).await.unwrap();
@@ -968,10 +994,10 @@ mod tests {
                 settings,
                 server,
                 places.clone(),
-                peers.clone(),
+                counts.clone(),
             ));
         }
-        (at, allow)
+        at
     }
 
     /// Whether the server closes the connection within `wait`, after its greeting.
@@ -1021,6 +1047,37 @@ mod tests {
             );
         }
         assert!(!closed(&mut held[0], Duration::from_millis(300)).await);
+    }
+
+    /// Whether the server greets `stream` within `wait`.
+    async fn greeted(stream: &mut TcpStream, wait: Duration) -> bool {
+        let mut buf = [0; 4];
+        matches!(timeout(wait, stream.read_exact(&mut buf)).await, Ok(Ok(_)) if &buf == b"SSH-")
+    }
+
+    /// While the daemon doesn't say which device an address is, each address still holds only a
+    /// few places: one can't take them all, and another still gets in.
+    #[tokio::test]
+    async fn a_slow_daemon_lets_no_address_take_all_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        // Takes requests and never answers.
+        let _silent = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let at = listening(socket, LOGIN, &["127.0.0.1:0", "[::1]:0"]).await;
+        let mut held = Vec::new();
+        for _ in 0..CONNECTIONS {
+            held.push(TcpStream::connect(at[0]).await.unwrap());
+        }
+        let start = Instant::now();
+        let mut one_more = TcpStream::connect(at[0]).await.unwrap();
+        assert!(closed(&mut one_more, Duration::from_secs(1)).await);
+        let mut other = TcpStream::connect(at[1]).await.unwrap();
+        // Once the daemon's answer is given up on.
+        assert!(
+            greeted(&mut other, control::ANSWER + Duration::from_secs(1)).await,
+            "another address is not let in after {:?}",
+            start.elapsed()
+        );
     }
 
     /// A client logged in as `user`, with a session open.
@@ -1317,8 +1374,8 @@ mod tests {
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let server = Arc::new(server_config(key));
         let places = Arc::new(Semaphore::new(CONNECTIONS));
-        let peers = Arc::new(Peers::default());
-        tokio::spawn(accept(listener, Arc::new(settings), server, places, peers));
+        let counts = Arc::new(Counts::default());
+        tokio::spawn(accept(listener, Arc::new(settings), server, places, counts));
         let client = Client { port };
 
         // A command: its output, errors, input and status, in a login environment.

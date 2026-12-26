@@ -36,7 +36,7 @@ const DECISION: Duration = Duration::from_secs(30 * 60);
 /// How long a daemon that has just started may take to hear of the tailnet again.
 const NETMAP: Duration = Duration::from_secs(60);
 /// How long the node may take to answer a question for the status.
-const ANSWER: Duration = Duration::from_secs(2);
+pub const ANSWER: Duration = Duration::from_secs(2);
 /// The longest request.
 const LONGEST: u64 = 16 << 10;
 
