@@ -562,20 +562,20 @@ async fn ask_control(device: &Device, url: &url::Url) -> SshAction {
     }
 }
 
-/// Opens the socket. One that is left from an earlier run is replaced.
 /// `text` as it may go to a terminal: names, operating systems and problems come from other devices,
 /// and a control character or a change of writing direction in them would act on the terminal or
 /// make the lines say what they don't.
 pub fn shown(text: &str) -> String {
     let acts = |c: char| {
         c.is_control()
-            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
     };
     text.chars()
         .map(|c| if acts(c) { '?' } else { c })
         .collect()
 }
 
+/// Opens the socket. One that is left from an earlier run is replaced.
 pub fn listen(path: &Path) -> anyhow::Result<UnixListener> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -1078,6 +1078,8 @@ mod tests {
         let text = status.text();
         assert!(text.contains("evil?]0;owned??gpj"), "{text:?}");
         assert!(text.contains("linux??"), "{text:?}");
+        // The Arabic letter mark changes the direction of what follows, as the others do.
+        assert_eq!(shown("a\u{061c}b\u{2067}c"), "a?b?c");
         assert!(
             !text.chars().any(|c| c.is_control() && c != '\n'),
             "{text:?}"
