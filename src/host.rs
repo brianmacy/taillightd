@@ -76,6 +76,7 @@ pub const TAILNET_V6: &str = "fd7a:115c:a1e0::/48";
 
 /// Bring the interface up with this node's tailnet addresses, and route the tailnet to it.
 pub async fn configure(tun: &str, mtu: u16, v4: Ipv4Addr, v6: Ipv6Addr) -> anyhow::Result<()> {
+    refuse_router_advertisements(&format!("{IPV6_CONF}/{tun}/accept_ra"))?;
     let mtu = mtu.to_string();
     ip(&["link", "set", "dev", tun, "mtu", &mtu, "up"]).await?;
     ip(&["addr", "replace", &format!("{v4}/32"), "dev", tun]).await?;
@@ -92,6 +93,25 @@ pub async fn configure(tun: &str, mtu: u16, v4: Ipv4Addr, v6: Ipv6Addr) -> anyho
     ip(&["route", "replace", TAILNET_V4, "dev", tun]).await?;
     ip(&["-6", "route", "replace", TAILNET_V6, "dev", tun]).await?;
     Ok(())
+}
+
+/// No router advertisement is taken from the tunnel: no peer has any business sending one, and
+/// `enable_forwarding` leaves a 0 as it is.
+fn refuse_router_advertisements(path: &str) -> anyhow::Result<()> {
+    match std::fs::write(path, "0") {
+        Ok(()) => Ok(()),
+        // Without IPv6 there is nothing to refuse.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        // As in a container, whose runtime sets the sysctls: then none of them is ours to set.
+        Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => {
+            tracing::warn!(
+                path,
+                "read-only: the tunnel takes router advertisements as the host's default says"
+            );
+            Ok(())
+        }
+        Err(e) => Err(e).with_context(|| format!("writing {path}")),
+    }
 }
 
 /// The machine's name, without its domain.
@@ -655,6 +675,45 @@ mod tests {
     #[ignore = "needs root"]
     fn a_host_that_forwards_keeps_its_accept_ra() {
         crate::testing::in_own_namespace("host::tests::already_forwarding_in_this_namespace");
+    }
+
+    /// The tunnel takes no router advertisements, while other interfaces keep taking them once
+    /// forwarding is on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root"]
+    fn the_tunnel_takes_no_router_advertisements() {
+        crate::testing::in_own_namespace("host::tests::tunnel_advertisements_in_this_namespace");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "run by the_tunnel_takes_no_router_advertisements, in a namespace of its own"]
+    async fn tunnel_advertisements_in_this_namespace() {
+        if !crate::testing::own_process() {
+            return;
+        }
+        let accept_ra = |dev: &str| {
+            std::fs::read_to_string(format!("{IPV6_CONF}/{dev}/accept_ra"))
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        std::fs::write(IPV6_FORWARDING, "0").unwrap();
+        std::fs::write(format!("{IPV6_CONF}/default/accept_ra"), "1").unwrap();
+        let _tun = crate::tun::Tun::open("tltun", false).unwrap();
+        assert_eq!(accept_ra("tltun"), "1");
+        configure(
+            "tltun",
+            1280,
+            "100.64.0.9".parse().unwrap(),
+            "fd7a:115c:a1e0::9".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        enable_forwarding().unwrap();
+        assert_eq!(accept_ra("tltun"), "0");
+        assert_eq!(accept_ra("default"), "2");
     }
 
     /// A host that gets its IPv6 default route from router advertisements keeps it once the
