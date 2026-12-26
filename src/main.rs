@@ -669,9 +669,11 @@ async fn keep_rules(
     let mut ruleset: Option<firewall::Changes> = None;
     let mut monitor_wait = FIRST_WAIT;
     let mut monitor = Instant::now();
+    let mut monitored = Instant::now();
     let mut wait = FIRST_WAIT;
     let mut networks: Option<host::Networks> = None;
     let mut subscribe = Instant::now();
+    let mut subscribed = Instant::now();
     // A round is due: set by whatever saw a change, cleared only by a round that went through. One
     // that only the host's networks call for first looks whether they changed at all: a router
     // advertisement or a DHCP renewal is reported too, and must not run the round's programs.
@@ -767,13 +769,14 @@ async fn keep_rules(
             seen = ruleset_changed => {
                 due = true;
                 if seen.is_none() {
+                    let again_in = wait_after(&mut monitor_wait, monitored.elapsed(), FIRST_WAIT, check);
                     tracing::warn!(
-                        again_in = ?monitor_wait,
+                        ?again_in,
                         every = ?unwatched,
                         "nft monitor ended: checking the rules in rounds until it runs again"
                     );
                     ruleset = None;
-                    monitor = Instant::now() + monitor_wait;
+                    monitor = Instant::now() + again_in;
                 }
             }
             () = sleep_until(monitor), if unmonitored => {
@@ -781,7 +784,7 @@ async fn keep_rules(
                     // A change may have come while it was gone.
                     Ok(watching) => {
                         ruleset = Some(watching);
-                        monitor_wait = FIRST_WAIT;
+                        monitored = Instant::now();
                         due = true;
                     }
                     Err(e) => {
@@ -804,14 +807,15 @@ async fn keep_rules(
                         tracing::warn!("reports of the host's networks were lost: looking at them all");
                     }
                     None => {
+                        let again_in = wait_after(&mut wait, subscribed.elapsed(), FIRST_WAIT, check);
                         tracing::warn!(
-                            again_in = ?wait,
+                            ?again_in,
                             every = ?unwatched,
                             "the kernel's reports of the host's networks ended: looking at them in \
                              rounds until subscribed again"
                         );
                         networks = None;
-                        subscribe = Instant::now() + wait;
+                        subscribe = Instant::now() + again_in;
                     }
                 }
             }
@@ -820,7 +824,7 @@ async fn keep_rules(
                     // A change may have come while it was gone.
                     Ok(watching) => {
                         networks = Some(watching);
-                        wait = FIRST_WAIT;
+                        subscribed = Instant::now();
                         look = true;
                     }
                     // Nothing new seen: a round only if one was due anyway.
@@ -833,6 +837,19 @@ async fn keep_rules(
             }
         }
     }
+}
+
+/// How long to wait before starting again a watcher (`nft monitor`, the subscription to the host's
+/// networks) that ended after running for `ran`; `wait` keeps the wait after that. Only one that ran
+/// for `check` starts from `first` again: one that dies as soon as it starts (no permission, a
+/// broken nft) is started less and less often, not every second for good, each start with a round.
+fn wait_after(wait: &mut Duration, ran: Duration, first: Duration, check: Duration) -> Duration {
+    if ran >= check {
+        *wait = first;
+    }
+    let now = *wait;
+    *wait = (*wait * 2).min(check);
+    now
 }
 
 /// A round without a table of ours: only the host's networks, `lan`, are taken in.
@@ -1304,6 +1321,91 @@ mod tests {
         }
         firewall::remove().await.unwrap();
         pass::remove().await.unwrap();
+    }
+
+    #[test]
+    fn a_watcher_that_dies_at_once_waits_ever_longer() {
+        let (first, check) = (Duration::from_secs(1), Duration::from_secs(60));
+        let mut wait = first;
+        let waits: Vec<_> = (0..8)
+            .map(|_| wait_after(&mut wait, Duration::ZERO, first, check).as_secs())
+            .collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+        // One that ran for a while starts from the first wait again.
+        assert_eq!(wait_after(&mut wait, check, first, check), first);
+        assert_eq!(wait, Duration::from_secs(2));
+    }
+
+    /// An `nft monitor` that ends as soon as it starts is started less and less often, not every
+    /// second. With an nft in PATH whose `monitor` exits at once, and the real one for the rest.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root"]
+    fn a_monitor_that_dies_at_once_is_started_ever_less_often() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::var("PATH").unwrap();
+        let real = path
+            .split(':')
+            .map(|dir| PathBuf::from(dir).join("nft"))
+            .find(|nft| nft.exists())
+            .expect("nft is installed");
+        let dir = tempfile::tempdir().unwrap();
+        let starts = dir.path().join("starts");
+        let nft = dir.path().join("nft");
+        std::fs::write(
+            &nft,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = monitor ]; then echo >> '{}'; exit 0; fi\nexec '{}' \"$@\"\n",
+                starts.display(),
+                real.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&nft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{path}", dir.path().display());
+        crate::testing::in_own_namespace_with(
+            "tests::dying_monitor_in_this_namespace",
+            &[
+                ("PATH", &path),
+                ("TL_MONITOR_STARTS", &starts.to_string_lossy()),
+            ],
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "run by a_monitor_that_dies_at_once_is_started_ever_less_often, in a namespace of its own"]
+    async fn dying_monitor_in_this_namespace() {
+        if !crate::testing::own_process() {
+            return;
+        }
+        let config = Config::parse(include_str!("../config/taillightd.example.yaml")).unwrap();
+        let kept = set_up_firewall(
+            &config,
+            "100.64.0.9".parse().unwrap(),
+            "fd7a:115c:a1e0::9".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let (destinations, _) =
+            tokio::sync::watch::channel(Arc::new(firewall::Destinations::of(&kept.0)));
+        let daemon = Daemon::new(&config, "egress-1".into());
+        tokio::select! {
+            result = keep_rules(&config, kept, &destinations, &daemon) => panic!("keep_rules ended: {result:?}"),
+            () = tokio::time::sleep(Duration::from_secs(9)) => {}
+        }
+        firewall::remove().await.unwrap();
+        pass::remove().await.unwrap();
+        let file = std::env::var("TL_MONITOR_STARTS").unwrap();
+        let starts = std::fs::read_to_string(file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        // At 0, 1, 3 and 7 s, after waits of 1, 2 and 4 s: not each second.
+        assert!(
+            (3..=5).contains(&starts),
+            "nft monitor started {starts} times in 9 s"
+        );
     }
 
     #[test]
