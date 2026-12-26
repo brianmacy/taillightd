@@ -37,6 +37,9 @@ const DECISION: Duration = Duration::from_secs(30 * 60);
 const NETMAP: Duration = Duration::from_secs(60);
 /// How long the node may take to answer a question for the status.
 pub const ANSWER: Duration = Duration::from_secs(2);
+/// How long `down` and `up` wait for control to hear of the routes: with the status after it, well
+/// within what the command waits for.
+const SETTLE: Duration = Duration::from_secs(6);
 /// The longest request.
 const LONGEST: u64 = 16 << 10;
 
@@ -216,6 +219,9 @@ pub struct Daemon {
     now: Mutex<Now>,
     /// Whether `taillightd down` holds back the routes.
     held: watch::Sender<bool>,
+    /// Whether control was last told of the routes as held back, or not; nothing until it was told
+    /// at all.
+    told: watch::Sender<Option<bool>>,
     /// Rounds of the uplink watcher: while they come, the daemon makes progress.
     rounds: std::sync::atomic::AtomicU64,
 }
@@ -239,6 +245,7 @@ impl Daemon {
             counters: Arc::default(),
             now: Mutex::default(),
             held: watch::Sender::new(false),
+            told: watch::Sender::new(None),
             rounds: Default::default(),
         }
     }
@@ -278,6 +285,28 @@ impl Daemon {
 
     pub fn offers(&self, routes: &[IpNet]) {
         self.change(|now| now.offered = routes.to_vec());
+    }
+
+    /// Control has been told of the routes, as held back or not.
+    pub fn told(&self, held_down: bool) {
+        self.told.send_replace(Some(held_down));
+    }
+
+    /// Holds back the routes, or no longer, and waits until control has been told; unless nothing
+    /// has told it of any routes yet, which then tells it so from the start.
+    async fn hold_down(&self, down: bool) {
+        self.held.send_replace(down);
+        let mut told = self.told.subscribe();
+        if told.borrow().is_none() {
+            return;
+        }
+        let settled = timeout(SETTLE, told.wait_for(|told| *told == Some(down))).await;
+        if !matches!(settled, Ok(Ok(_))) {
+            tracing::warn!(
+                down,
+                "control hasn't been told yet; the status says what it has"
+            );
+        }
     }
 
     /// Whether `taillightd down` holds back the routes, and when that changes.
@@ -322,7 +351,16 @@ impl Daemon {
         let Some(device) = self.current_device() else {
             return status;
         };
-        match timeout(ANSWER, device.is_authorized()).await {
+        // All at once: a node that is slow to answer holds the status up for one wait, not for
+        // one for each source.
+        let (authorized, node, lock, peers, paths) = tokio::join!(
+            timeout(ANSWER, device.is_authorized()),
+            timeout(ANSWER, device.self_node()),
+            timeout(ANSWER, device.tailnet_lock_status()),
+            timeout(ANSWER, device.peers()),
+            timeout(ANSWER, device.peer_paths()),
+        );
+        match authorized {
             Ok(Ok(AuthState::Authorized)) => status.state = State::Running,
             Ok(Ok(AuthState::NotAuthorized(url))) => {
                 status.state = State::NeedsSignIn;
@@ -335,7 +373,7 @@ impl Daemon {
                 status.problem.get_or_insert(problem.into());
             }
         }
-        if let Ok(Ok(node)) = timeout(ANSWER, device.self_node()).await {
+        if let Ok(Ok(node)) = node {
             let address = &node.tailnet_address;
             status.addresses = vec![address.ipv4.addr().into(), address.ipv6.addr().into()];
             status.name = node.hostname.clone();
@@ -346,11 +384,10 @@ impl Daemon {
                 .filter(|route| node.accepted_routes.contains(route))
                 .collect();
         }
-        if let Ok(Ok(lock)) = timeout(ANSWER, device.tailnet_lock_status()).await {
+        if let Ok(Ok(lock)) = lock {
             status.tailnet_lock = TailnetLock::from_state(&lock);
         }
-        if let Ok(Ok(peers)) = timeout(ANSWER, device.peers()).await {
-            let paths = timeout(ANSWER, device.peer_paths()).await;
+        if let Ok(Ok(peers)) = peers {
             let paths: HashMap<_, _> = paths
                 .ok()
                 .and_then(Result::ok)
@@ -645,7 +682,7 @@ async fn answer(conn: UnixStream, daemon: &Daemon) -> anyhow::Result<()> {
             Request::Down | Request::Up => {
                 let down = matches!(request, Request::Down);
                 tracing::info!(down, "asked to hold back the routes, or no longer");
-                daemon.held.send_replace(down);
+                daemon.hold_down(down).await;
                 send(&mut out, &daemon.status().await).await
             }
             Request::Ssh { peer, user } => {
@@ -887,12 +924,70 @@ mod tests {
         Arc::new(Daemon::new(&config, "egress-1".into()))
     }
 
+    /// A node whose control server takes connections and never answers asks each of its sources
+    /// at once: `status` takes about one wait, not one for each source in turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_node_holds_up_status_once() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let held = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((conn, _)) = silent.accept().await {
+                held.push(conn);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut ts = tailscale::Config::default_with_key_file(dir.path().join("key"))
+            .await
+            .unwrap();
+        ts.control_server_url = url.parse().unwrap();
+        let device = Arc::new(Device::new(&ts, None).await.unwrap());
+        let daemon = daemon();
+        daemon.set_device(device);
+        let asked = Instant::now();
+        let status = daemon.status().await;
+        let took = asked.elapsed();
+        assert_eq!(
+            status.problem.as_deref(),
+            Some("there is no answer from the control server")
+        );
+        assert!(took < ANSWER + Duration::from_secs(1), "{took:?}");
+        held.abort();
+    }
+
     /// The daemon's socket in a folder that goes away with the test.
     fn started(daemon: Arc<Daemon>) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("run").join("control.sock");
         tokio::spawn(serve(listen(&socket).unwrap(), daemon));
         (dir, socket)
+    }
+
+    #[tokio::test]
+    async fn down_answers_once_control_has_been_told() {
+        let daemon = daemon();
+        let (_dir, socket) = started(daemon.clone());
+        // Before anything offers routes, there is nothing to wait for.
+        let asked = Instant::now();
+        let status = ask_status(&socket, &Request::Down).await.unwrap();
+        assert!(status.held_down);
+        assert!(asked.elapsed() < Duration::from_secs(1));
+
+        // Once control has been told of routes, `up` answers when it has been told of these.
+        daemon.told(true);
+        let up = tokio::spawn({
+            let socket = socket.clone();
+            async move { ask_status(&socket, &Request::Up).await }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!up.is_finished());
+        daemon.told(false);
+        let status = timeout(Duration::from_secs(1), up)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!status.held_down);
     }
 
     /// Fills this process's table of open files so that the socket's accept fails, and sees the

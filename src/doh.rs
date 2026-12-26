@@ -44,6 +44,9 @@ const MAX_NS: usize = 3;
 const ASKING: usize = Limits::DEFAULT.connections * MAX_NS;
 /// How often at most `resolv.conf` is looked at for a change: once a second, and only when asked.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// The longest answer taken over UDP, as Go's `maxResponseBytes`: a longer one is asked for again
+/// over TCP, so a query reads into a small buffer.
+const UDP_ANSWER: usize = 4095;
 /// A DNS message's header.
 const HEADER: usize = 12;
 const DNS_MESSAGE: &str = "application/dns-message";
@@ -599,7 +602,7 @@ fn decided(said: &[Option<Said>], order: &[SocketAddr]) -> Option<anyhow::Result
 /// One resolver, over UDP, and again over TCP if the answer was cut short.
 async fn ask(query: &[u8], resolver: SocketAddr) -> anyhow::Result<Vec<u8>> {
     match timeout(RESOLVER_TIMEOUT, over_udp(query, resolver)).await {
-        Ok(Ok(answer)) if truncated(&answer) => {
+        Ok(Ok(answer)) if truncated(&answer) || answer.len() > UDP_ANSWER => {
             timeout(RESOLVER_TIMEOUT, over_tcp(query, resolver))
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out over TCP")))
@@ -622,7 +625,8 @@ async fn over_udp(query: &[u8], resolver: SocketAddr) -> anyhow::Result<Vec<u8>>
     let socket = UdpSocket::bind(any).await?;
     socket.connect(resolver).await?;
     socket.send(query).await?;
-    let mut buf = vec![0; 65535];
+    // One byte more, to tell an answer that didn't fit.
+    let mut buf = vec![0; UDP_ANSWER + 1];
     loop {
         let len = socket.recv(&mut buf).await?;
         // Only the answer to this query: the same ID.
@@ -662,6 +666,11 @@ mod tests {
     /// A resolver that answers each query with itself, marked as an answer, and `tc` set over
     /// UDP. Over TCP, it answers in full.
     async fn resolver(tc: bool) -> SocketAddr {
+        resolver_padded(tc, 0).await
+    }
+
+    /// As [`resolver`], with `pad` bytes more in each answer over UDP.
+    async fn resolver_padded(tc: bool, pad: usize) -> SocketAddr {
         // Both on one port: the port that TCP gets may be taken for UDP, so try again then.
         let (udp, tcp, addr) = 'bound: {
             for _ in 0..100 {
@@ -684,6 +693,7 @@ mod tests {
                 answer[2] |= 0x80 | if tc { 0x02 } else { 0 };
                 // An answer, as far as the header says.
                 answer[7] = 1;
+                answer.resize(answer.len() + pad, 0);
                 udp.send_to(&answer, from).await.unwrap();
             }
         });
@@ -908,6 +918,13 @@ mod tests {
         resolve(&query(), &resolvers).await.unwrap();
         assert_eq!(resolvers.named()[0], good);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_answer_too_long_for_the_buffer_is_asked_again_over_tcp() {
+        let resolver = resolver_padded(false, UDP_ANSWER).await;
+        let answer = resolve(&query(), &fixed(&[resolver])).await.unwrap();
+        assert!(answer.ends_with(b"full"));
     }
 
     #[tokio::test]

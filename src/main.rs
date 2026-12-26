@@ -966,41 +966,53 @@ impl doh::Access for Rules {
 /// clients choose another exit node (Taillight drops nodes without both default routes).
 async fn watch_uplink(config: &Config, device: &Device, daemon: &Daemon) -> anyhow::Result<()> {
     let uplink = &config.uplink;
-    let mut up = uplink::reachable(&uplink.targets, uplink.timeout()).await;
-    let mut health =
-        uplink::Health::new(up, uplink.down_after, uplink.up_after, uplink.hold_down());
-    let mut held = daemon.held_down();
-    daemon.uplink(up);
-    offer(
-        device,
-        routes(config, up, *held.borrow_and_update()),
-        daemon,
-    )
-    .await?;
+    let first = uplink::reachable(&uplink.targets, uplink.timeout()).await;
+    daemon.uplink(first);
     daemon.round();
-
-    loop {
-        let wait = if health.hurried() {
-            uplink.retry()
-        } else {
-            uplink.interval()
-        };
-        tokio::select! {
-            () = tokio::time::sleep(wait) => {
-                let ok = uplink::reachable(&uplink.targets, uplink.timeout()).await;
-                daemon.round();
-                let Some(now) = health.observe(ok, std::time::Instant::now()) else { continue };
-                up = now;
-                daemon.uplink(up);
+    let (up_now, mut up) = tokio::sync::watch::channel(first);
+    let check = async {
+        let mut health = uplink::Health::new(
+            first,
+            uplink.down_after,
+            uplink.up_after,
+            uplink.hold_down(),
+        );
+        loop {
+            let wait = if health.hurried() {
+                uplink.retry()
+            } else {
+                uplink.interval()
+            };
+            tokio::time::sleep(wait).await;
+            let ok = uplink::reachable(&uplink.targets, uplink.timeout()).await;
+            daemon.round();
+            if let Some(now) = health.observe(ok, std::time::Instant::now()) {
+                daemon.uplink(now);
+                up_now.send_replace(now);
             }
-            changed = held.changed() => changed?,
         }
-        offer(
-            device,
-            routes(config, up, *held.borrow_and_update()),
-            daemon,
-        )
-        .await?;
+    };
+    // Apart from the checks, so that `taillightd down` doesn't wait for one to end.
+    let follow = async {
+        let mut held = daemon.held_down();
+        loop {
+            let held_down = *held.borrow_and_update();
+            offer(
+                device,
+                routes(config, *up.borrow_and_update(), held_down),
+                daemon,
+            )
+            .await?;
+            daemon.told(held_down);
+            tokio::select! {
+                changed = up.changed() => changed?,
+                changed = held.changed() => changed?,
+            }
+        }
+    };
+    tokio::select! {
+        () = check => unreachable!("the checks go on"),
+        result = follow => result,
     }
 }
 
