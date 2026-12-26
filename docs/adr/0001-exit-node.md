@@ -100,9 +100,10 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
   The host's addresses come from the kernel over netlink, subscribed first and listed after, so that
   no change falls in between; all of them, of links that are down too, without the TUN device's and
   the tailnet's. A slow round every `changes.check_secs` (300) only where nothing would report: with
-  iptables-legacy, whose rules `nft monitor` doesn't see, or while `nft monitor` or the subscription
-  is gone. Lost reports (`ENOBUFS`) or a subscription that ended lead to a full round at once; it is
-  taken up again after a growing wait (1 s, doubling, up to `changes.check_secs`), with a warning.
+  iptables-legacy, whose rules `nft monitor` doesn't see. While `nft monitor` or the subscription is
+  gone, a round comes every `changes.unwatched_secs` (5). Lost reports (`ENOBUFS`), a subscription
+  that ended or an `nft monitor` that died lead to a full round at once; each is started again after
+  a growing wait (1 s, doubling, up to `changes.check_secs`), with a warning, and a round follows.
   A round that fails (a list or a new table, while the old table is still in place) is tried again
   after 1 s, doubling up to `changes.check_secs`, until one goes through, so that a new network is
   not left reachable until the next change. A report taken while another one wins is kept for the

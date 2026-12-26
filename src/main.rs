@@ -630,19 +630,15 @@ async fn keep_rules(
     }
     let mut slow = tokio::time::interval_at(Instant::now() + check, check);
     slow.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut ruleset = match firewall::Changes::watch() {
-        Ok(changes) => Some(changes),
-        Err(e) => {
-            tracing::warn!(
-                error = format!("{e:#}"),
-                every = ?check,
-                "not told of changes to the ruleset: checking it in slow rounds"
-            );
-            None
-        }
-    };
-    // Subscribed to again, and a failed round tried again, after a growing wait.
+    // While `nft monitor` or the subscription is gone, nothing reports: rounds come this often.
+    let unwatched = config.changes.unwatched();
+    let mut blind = tokio::time::interval_at(Instant::now() + unwatched, unwatched);
+    blind.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Both are started again, and a failed round tried again, after a growing wait.
     const FIRST_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+    let mut ruleset: Option<firewall::Changes> = None;
+    let mut monitor_wait = FIRST_WAIT;
+    let mut monitor = Instant::now();
     let mut wait = FIRST_WAIT;
     let mut networks: Option<host::Networks> = None;
     let mut subscribe = Instant::now();
@@ -693,7 +689,7 @@ async fn keep_rules(
             }
         }
         let unsubscribed = networks.is_none();
-        let slow_needed = legacy || ruleset.is_none() || unsubscribed;
+        let unmonitored = ruleset.is_none();
         // Both cancel-safe: a report one of them took is not lost when another branch wins.
         let ruleset_changed = async {
             match &mut ruleset {
@@ -714,13 +710,39 @@ async fn keep_rules(
             }
         };
         tokio::select! {
-            _ = slow.tick(), if slow_needed => due = true,
+            _ = slow.tick(), if legacy => due = true,
+            _ = blind.tick(), if unmonitored || unsubscribed => due = true,
             () = retried => {}
             seen = ruleset_changed => {
                 due = true;
                 if seen.is_none() {
-                    tracing::warn!(every = ?check, "nft monitor ended: checking the rules in slow rounds");
+                    tracing::warn!(
+                        again_in = ?monitor_wait,
+                        every = ?unwatched,
+                        "nft monitor ended: checking the rules in rounds until it runs again"
+                    );
                     ruleset = None;
+                    monitor = Instant::now() + monitor_wait;
+                }
+            }
+            () = sleep_until(monitor), if unmonitored => {
+                match firewall::Changes::watch() {
+                    // A change may have come while it was gone.
+                    Ok(watching) => {
+                        ruleset = Some(watching);
+                        monitor_wait = FIRST_WAIT;
+                        due = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = format!("{e:#}"),
+                            again_in = ?monitor_wait,
+                            every = ?unwatched,
+                            "not told of changes to the ruleset: checking it in rounds"
+                        );
+                        monitor = Instant::now() + monitor_wait;
+                        monitor_wait = (monitor_wait * 2).min(check);
+                    }
                 }
             }
             seen = networks_changed => {
@@ -733,7 +755,8 @@ async fn keep_rules(
                     None => {
                         tracing::warn!(
                             again_in = ?wait,
-                            "the kernel's reports of the host's networks ended: looking at them in slow \
+                            every = ?unwatched,
+                            "the kernel's reports of the host's networks ended: looking at them in \
                              rounds until subscribed again"
                         );
                         networks = None;
@@ -1095,6 +1118,98 @@ mod tests {
                 );
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+        };
+        tokio::select! {
+            result = keep_rules(&config, kept, &daemon) => panic!("keep_rules ended: {result:?}"),
+            () = checks => {}
+        }
+        firewall::remove().await.unwrap();
+        pass::remove().await.unwrap();
+    }
+
+    /// A killed `nft monitor` is started again, and a table deleted while it was gone comes back
+    /// within seconds.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root"]
+    fn a_dead_monitor_is_started_again() {
+        crate::testing::in_own_namespace("tests::dead_monitor_in_this_namespace");
+    }
+
+    /// This process's children that run `nft monitor`.
+    #[cfg(target_os = "linux")]
+    fn monitors() -> Vec<i32> {
+        let me = std::process::id().to_string();
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
+            // pid (comm) state ppid ...: the name may hold spaces, so after its ')'.
+            let parent = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().nth(1));
+            let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+            if parent == Some(me.as_str()) && String::from_utf8_lossy(&cmdline).contains("monitor")
+            {
+                found.push(pid);
+            }
+        }
+        found
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "run by a_dead_monitor_is_started_again, in a namespace of its own"]
+    async fn dead_monitor_in_this_namespace() {
+        if !crate::testing::own_process() {
+            return;
+        }
+        let there = || {
+            std::process::Command::new("nft")
+                .args(["list", "table", "inet", "taillightd"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        let config = Config::parse(include_str!("../config/taillightd.example.yaml")).unwrap();
+        let kept = set_up_firewall(
+            &config,
+            "100.64.0.9".parse().unwrap(),
+            "fd7a:115c:a1e0::9".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let daemon = Daemon::new(&config, "egress-1".into());
+        let checks = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let first = monitors();
+            assert_eq!(first.len(), 1, "nft monitor runs once: {first:?}");
+            // SAFETY: a plain signal to our own child.
+            assert_eq!(unsafe { libc::kill(first[0], libc::SIGKILL) }, 0);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let ok = std::process::Command::new("nft")
+                .args(["delete", "table", "inet", "taillightd"])
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok && !there());
+            let start = std::time::Instant::now();
+            while !there() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "the table is not back within 5 s"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            eprintln!("the table came back after {:?}", start.elapsed());
+            let again = monitors();
+            assert!(
+                again.len() == 1 && again != first,
+                "nft monitor is not running again: {again:?}"
+            );
         };
         tokio::select! {
             result = keep_rules(&config, kept, &daemon) => panic!("keep_rules ended: {result:?}"),

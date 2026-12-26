@@ -243,9 +243,12 @@ pub struct Changes {
     /// How long a burst of reports may go on before its round, which then sees all of them.
     #[serde(default = "Changes::default_settle")]
     pub settle_ms: u64,
-    /// Between slow checks, where one is needed.
+    /// Between slow checks, where one is needed: with iptables-legacy.
     #[serde(default = "Changes::default_check")]
     pub check_secs: u64,
+    /// Between rounds while `nft monitor` or the kernel's reports are gone, until they are back.
+    #[serde(default = "Changes::default_unwatched")]
+    pub unwatched_secs: u64,
 }
 
 impl Changes {
@@ -255,6 +258,14 @@ impl Changes {
 
     fn default_check() -> u64 {
         300
+    }
+
+    fn default_unwatched() -> u64 {
+        5
+    }
+
+    pub fn unwatched(&self) -> Duration {
+        Duration::from_secs(self.unwatched_secs)
     }
 
     pub fn settle(&self) -> Duration {
@@ -271,6 +282,7 @@ impl Default for Changes {
         Self {
             settle_ms: Self::default_settle(),
             check_secs: Self::default_check(),
+            unwatched_secs: Self::default_unwatched(),
         }
     }
 }
@@ -380,8 +392,8 @@ impl Config {
         if uplink.timeout_secs > uplink.interval_secs {
             bail!("uplink.timeout_secs must not be longer than uplink.interval_secs");
         }
-        if self.changes.check_secs == 0 {
-            bail!("changes.check_secs must be above 0");
+        if self.changes.check_secs == 0 || self.changes.unwatched_secs == 0 {
+            bail!("changes.check_secs and unwatched_secs must be above 0");
         }
         if self.changes.settle_ms > 10_000 {
             bail!(
@@ -520,7 +532,11 @@ mod tests {
         let config = Config::parse(EXAMPLE).unwrap();
         assert_eq!(config.changes.settle(), Duration::from_millis(200));
         assert_eq!(config.changes.check(), Duration::from_secs(300));
-        let text = EXAMPLE.replace("changes:\n  settle_ms: 200\n  check_secs: 300\n", "");
+        assert_eq!(config.changes.unwatched(), Duration::from_secs(5));
+        let text = EXAMPLE.replace(
+            "changes:\n  settle_ms: 200\n  check_secs: 300\n  unwatched_secs: 5\n",
+            "",
+        );
         assert_ne!(text, EXAMPLE);
         assert_eq!(Config::parse(&text).unwrap().changes.check_secs, 300);
     }
@@ -540,6 +556,7 @@ mod tests {
             ("interval_secs: 5", "interval_secs: 0"),
             ("port: 5252", "port: 0"),
             ("check_secs: 300", "check_secs: 0"),
+            ("unwatched_secs: 5", "unwatched_secs: 0"),
             ("settle_ms: 200", "settle_ms: 60000"),
             ("settle_ms: 200", "settle_ms: 200\n  every_secs: 5"),
             ("# ssh: {}", "ssh: { port: 5252 }"),
