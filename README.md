@@ -20,7 +20,9 @@ tailnet. What it does:
   is put back at once when another firewall throws it out, as `systemctl reload nftables` does, and follows
   the machine's addresses at once as the kernel reports them; while nothing changes it runs no program.
   Loopback, link-local (a cloud's metadata service), multicast and broadcast addresses stay out of
-  reach even when an offered route takes them in.
+  reach even when an offered route takes them in. It drops clients' packets to all of these itself too,
+  before the kernel sees them, so they stay out of reach while the table is missing and with
+  `firewall: external`.
 - Drops packets from other interfaces that claim a tailnet address or are sent to the node's own, as Go
   does. So a host whose own network is in `100.64.0.0/10` (some carriers' CGNAT) can't run it.
 - Answers Go clients' DNS through the peer API, as Go's exit nodes do.
@@ -28,7 +30,8 @@ tailnet. What it does:
   into the trusted zone: `firewall-cmd --permanent --zone=trusted --add-interface=taillight0`
   (not tested).
 - Or leaves the firewall to the host: with `firewall: external` it installs no rules and changes no
-  sysctl, and [docs/firewall.md](docs/firewall.md) says what the host's firewall must then do.
+  sysctl, and [docs/firewall.md](docs/firewall.md) says what the host's firewall must then do (NAT,
+  anti-spoofing and the rest; the addresses above it still drops itself).
 - Joins with a sign-in link, an auth key, or an OAuth client's secret.
 - Says how it is: `sudo taillightd status`, or `--json` for programs ([docs/status.md](docs/status.md)).
   `taillightd ip [-4|-6]` prints its tailnet addresses, and `taillightd ping <peer>` pings a peer by name or

@@ -3,9 +3,23 @@
 With `firewall: own`, the default, taillightd installs one nftables table, `inet taillightd`, lets its
 own traffic through an iptables firewall (Docker's, ufw's), and turns on forwarding. With
 `firewall: external` it does none of that: it changes no nftables table, no iptables rule and no sysctl.
-It only checks at start-up that forwarding is on, and offers nothing until it is. At start-up, it
-logs the table that it would have installed, with this machine's addresses and networks filled in
-(`journalctl -u taillightd | grep ruleset`). That table is the reference for what follows.
+At start-up, it logs the table that it would have installed, with this machine's addresses and
+networks filled in (`journalctl -u taillightd | grep ruleset`). That table is the reference for what
+follows.
+
+In both modes, taillightd itself drops clients' packets to the destinations that the table drops
+(points 4 to 6 below), before it hands them to the kernel: the host-scoped addresses, then, unless
+an offered route or the node's own address takes them in, the private ranges and the host's
+networks. It follows the host's networks as the kernel reports them, as the table does, and keeps
+the last ones it knew while it can't list them; it doesn't forward before it has listed them once.
+So these hold while the table is missing, and on a host whose own rules leave them open. The
+packets it drops are counted (`unreachable=` in its log's `packets` line).
+
+What it checks at start-up with `firewall: external` is only that forwarding is on; it offers
+nothing until it is. It doesn't check the host's rules: what a ruleset lets through depends on all
+of its tables, chains and their priorities, and on what iptables-legacy or another tool adds beside
+nftables, so a look at a few rules would claim more than it knows. The rest of the list is the
+host's to get right.
 
 Below, *the tunnel* is `tun.name` (`taillight0` by default), *the node's addresses* are its two
 tailnet addresses (`taillightd status`), and *offered routes* are `advertise_routes`.
@@ -34,16 +48,18 @@ Each of these is a rule of taillightd's own table. Leaving one out has the effec
 4. **Host-scoped addresses**, from the tunnel, dropped in both `input` and `forward`, before any
    other accept, even inside an offered route: `127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4,
    255.255.255.255` and `::1, fe80::/10, ff00::/8`. Otherwise a client can reach a cloud's metadata
-   service (`169.254.169.254`), and the machine's credentials with it.
+   service (`169.254.169.254`), and the machine's credentials with it. taillightd drops these
+   itself, so the host's rule is a second layer.
 5. **The host's networks**, from the tunnel, dropped in `input` and `forward`, except where an
    offered route covers them: every network the machine is on, its own single addresses (a cloud
    VM's `/32`, a `/128` from DHCPv6), and `10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,
    100.64.0.0/10`, `fd7a:115c:a1e0::/48`. Otherwise an exit-node client reaches the host's LAN, as
    on a guest Wi-Fi that isn't one. Follow the machine's networks as they change (DHCP, a new Docker
    network); taillightd's table follows them at once, as the kernel reports each change to its
-   addresses and links.
+   addresses and links. taillightd drops these itself, so the host's rule is a second layer.
 6. **Into the machine from the tunnel**, accept only what is sent to the node's addresses (and to
-   offered routes that are the host's own).
+   offered routes that are the host's own). The machine's other addresses are in its networks, which
+   taillightd drops itself.
 7. **Anti-spoofing**, before routing (nftables `prerouting` at `raw` priority): drop packets that
    come from any interface but the tunnel and `lo` with a tailnet source (`100.64.0.0/10`,
    `fd7a:115c:a1e0::/48`) or sent to the node's addresses. Otherwise the host's neighbours can pass

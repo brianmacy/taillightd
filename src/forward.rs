@@ -9,8 +9,10 @@ use std::mem::MaybeUninit;
 
 use bytes::BufMut;
 use tailscale::{PacketMut, PacketReceiver, PacketSender};
+use tokio::sync::watch;
 
 use crate::{
+    firewall::Destinations,
     offload::{Buffers, Fill, Writes},
     tun::{OffloadCounters, Tun},
 };
@@ -22,6 +24,8 @@ const BATCH: usize = 64;
 pub struct Counters {
     pub to_tailnet: AtomicU64,
     pub from_tailnet: AtomicU64,
+    /// From the tailnet, dropped for where they went: what the firewall table drops too.
+    pub unreachable: AtomicU64,
     pub write_errors: AtomicU64,
     pub offload: OffloadCounters,
     /// Each TUN queue's packets, by its number.
@@ -74,17 +78,31 @@ pub async fn tun_to_tailnet(
 
 /// From the tailnet to the kernel, which forwards and NATs them, on queue `number`. The device
 /// hands each flow's packets to one receiver, and so to one queue: the kernel then reads the
-/// flow's replies from that queue too, and both directions of a flow stay on one core. Ends with
-/// an error only when the device has shut down.
+/// flow's replies from that queue too, and both directions of a flow stay on one core. What
+/// `destinations` doesn't allow is dropped first, as the firewall table would; a change to it
+/// counts from the next batch. Ends with an error only when the device has shut down.
 pub async fn tailnet_to_tun(
     number: usize,
     tun: Arc<Tun>,
     mut receiver: PacketReceiver,
+    mut destinations: watch::Receiver<Arc<Destinations>>,
     counters: Arc<Counters>,
 ) -> anyhow::Result<()> {
     let mut writes = Writes::new();
+    let mut allowed = destinations.borrow_and_update().clone();
     while let Some(mut batch) = receiver.recv_packets().await {
         counters.from_tailnet.fetch_add(batch.len() as u64, Relaxed);
+        // One load while nothing changes. Once the sender is gone, the last ones stay.
+        if destinations.has_changed().unwrap_or(false) {
+            allowed = destinations.borrow_and_update().clone();
+        }
+        let before = batch.len();
+        batch.retain(|packet| allowed.allows(packet.as_ref()));
+        if batch.len() < before {
+            counters
+                .unreachable
+                .fetch_add((before - batch.len()) as u64, Relaxed);
+        }
         write_batch(number, &tun, &mut batch, &mut writes, &counters).await;
     }
     anyhow::bail!("the device stopped delivering packets");

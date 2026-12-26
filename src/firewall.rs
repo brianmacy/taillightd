@@ -1,7 +1,7 @@
 //! The kernel's part of forwarding: NAT out to the internet, the exit node's "guest Wi-Fi" rule,
 //! and MSS clamping, as one nftables table that is replaced as a whole.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use anyhow::{Context, bail};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
@@ -32,8 +32,13 @@ pub const NEVER_V6: [&str; 3] = ["fe80::/10", "ff00::/8", "fd7a:115c:a1e0::/48"]
 /// Addresses that mean something only on a host or its own link (loopback, link-local with a cloud's
 /// metadata service, multicast, broadcast). No client reaches them, not even through a route that
 /// takes them in (as Go after TS-2026-011).
-const HOST_SCOPED_V4: &str = "127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255";
-const HOST_SCOPED_V6: &str = "::1, fe80::/10, ff00::/8";
+pub const HOST_SCOPED_V4: [&str; 4] = [
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "224.0.0.0/4",
+    "255.255.255.255",
+];
+pub const HOST_SCOPED_V6: [&str; 3] = ["::1", "fe80::/10", "ff00::/8"];
 
 /// What the table is built from.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,9 +80,10 @@ impl Rules {
             String::new()
         };
 
+        let (host_v4, host_v6) = (HOST_SCOPED_V4.join(", "), HOST_SCOPED_V6.join(", "));
         let host_scoped = format!(
-            "\t\tiifname \"{tun}\" ip daddr {{ {HOST_SCOPED_V4} }} drop\n\
-             \t\tiifname \"{tun}\" ip6 daddr {{ {HOST_SCOPED_V6} }} drop\n"
+            "\t\tiifname \"{tun}\" ip daddr {{ {host_v4} }} drop\n\
+             \t\tiifname \"{tun}\" ip6 daddr {{ {host_v6} }} drop\n"
         );
 
         let ssh = match self.ssh_port {
@@ -191,6 +197,80 @@ impl Rules {
         *installed = self.apply().await?;
         Ok(true)
     }
+}
+
+/// What the table drops of the tunnel's traffic by its destination, for the forwarding path to drop
+/// before the kernel sees it: then nothing reaches the host's networks where the table is missing,
+/// or the host's own firewall leaves them open (`firewall: external`). Made from the same [`Rules`]
+/// and lists as the table, and checked in the same order as its `input` chain: host-scoped
+/// addresses are dropped, the node's own and offered routes let through, the blocked ones dropped,
+/// and the rest let through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Destinations {
+    self_v4: u32,
+    self_v6: u128,
+    host_scoped_v4: Vec<(u32, u32)>,
+    host_scoped_v6: Vec<(u128, u128)>,
+    offered_v4: Vec<(u32, u32)>,
+    offered_v6: Vec<(u128, u128)>,
+    blocked_v4: Vec<(u32, u32)>,
+    blocked_v6: Vec<(u128, u128)>,
+}
+
+impl Destinations {
+    pub fn of(rules: &Rules) -> Self {
+        // Networks, or single addresses as nft writes them.
+        let parsed = |nets: &[&str]| -> Vec<IpNet> {
+            let parse = |net: &str| {
+                net.parse()
+                    .or_else(|_| net.parse::<IpAddr>().map(IpNet::from))
+            };
+            nets.iter().map(|net| parse(net).expect("valid")).collect()
+        };
+        let (never_v4, never_v6) = (parsed(&NEVER_V4), parsed(&NEVER_V6));
+        Self {
+            self_v4: rules.self_v4.into(),
+            self_v6: rules.self_v6.into(),
+            host_scoped_v4: masks_v4(v4(&parsed(&HOST_SCOPED_V4))),
+            host_scoped_v6: masks_v6(v6(&parsed(&HOST_SCOPED_V6))),
+            offered_v4: masks_v4(v4(&rules.offered)),
+            offered_v6: masks_v6(v6(&rules.offered)),
+            blocked_v4: masks_v4(v4(&never_v4).chain(v4(&rules.lan))),
+            blocked_v6: masks_v6(v6(&never_v6).chain(v6(&rules.lan))),
+        }
+    }
+
+    /// Whether the table lets a packet from the tunnel through to where it goes. One whose
+    /// destination can't be read goes nowhere either.
+    #[inline]
+    pub fn allows(&self, packet: &[u8]) -> bool {
+        match packet.first().map(|byte| byte >> 4) {
+            Some(4) if packet.len() >= 20 => {
+                let to = u32::from_be_bytes(packet[16..20].try_into().expect("4 bytes"));
+                let within = |nets: &[(u32, u32)]| nets.iter().any(|&(net, mask)| to & mask == net);
+                !within(&self.host_scoped_v4)
+                    && (to == self.self_v4 || within(&self.offered_v4) || !within(&self.blocked_v4))
+            }
+            Some(6) if packet.len() >= 40 => {
+                let to = u128::from_be_bytes(packet[24..40].try_into().expect("16 bytes"));
+                let within =
+                    |nets: &[(u128, u128)]| nets.iter().any(|&(net, mask)| to & mask == net);
+                !within(&self.host_scoped_v6)
+                    && (to == self.self_v6 || within(&self.offered_v6) || !within(&self.blocked_v6))
+            }
+            _ => false,
+        }
+    }
+}
+
+fn masks_v4(nets: impl Iterator<Item = Ipv4Net>) -> Vec<(u32, u32)> {
+    nets.map(|net| (net.network().into(), net.netmask().into()))
+        .collect()
+}
+
+fn masks_v6(nets: impl Iterator<Item = Ipv6Net>) -> Vec<(u128, u128)> {
+    nets.map(|net| (net.network().into(), net.netmask().into()))
+        .collect()
 }
 
 /// Our table could not be checked or put back: the node must stop forwarding.
@@ -350,6 +430,68 @@ mod tests {
             clamp_mss: true,
             ssh_port: Some(5253),
         }
+    }
+
+    /// A packet from the tunnel to `to`.
+    fn to(to: &str) -> Vec<u8> {
+        match to.parse::<std::net::IpAddr>().unwrap() {
+            std::net::IpAddr::V4(to) => {
+                let mut packet = vec![0x45, 0, 0, 20, 0, 0, 0x40, 0, 64, 6, 0, 0, 100, 64, 0, 3];
+                packet.extend_from_slice(&to.octets());
+                packet
+            }
+            std::net::IpAddr::V6(to) => {
+                let mut packet = vec![0x60, 0, 0, 0, 0, 0, 6, 64];
+                packet
+                    .extend_from_slice(&"fd7a:115c:a1e0::3".parse::<Ipv6Addr>().unwrap().octets());
+                packet.extend_from_slice(&to.octets());
+                packet
+            }
+        }
+    }
+
+    /// The forwarding path drops what the table drops by destination, in the same order: the
+    /// host-scoped first, even inside an offered route; then the node's own addresses and offered
+    /// routes through; then the private ranges and the host's networks dropped.
+    #[test]
+    fn the_forwarding_path_drops_what_the_table_drops() {
+        let mut rules = rules();
+        rules.offered.push("169.254.0.0/16".parse().unwrap());
+        let destinations = Destinations::of(&rules);
+        for (address, allowed) in [
+            ("1.1.1.1", true),
+            ("203.0.112.255", true),
+            ("100.64.0.9", true),
+            ("192.168.7.40", true),
+            ("169.254.169.254", false),
+            ("127.0.0.1", false),
+            ("224.0.0.251", false),
+            ("255.255.255.255", false),
+            ("10.1.2.3", false),
+            ("172.31.0.1", false),
+            ("192.168.8.1", false),
+            ("100.64.0.10", false),
+            ("198.51.100.7", false),
+            ("198.51.100.8", true),
+            ("203.0.113.80", false),
+            ("2606:4700::1111", true),
+            ("fd7a:115c:a1e0::9", true),
+            ("fd7a:115c:a1e0::10", false),
+            ("::1", false),
+            ("fe80::1", false),
+            ("ff02::1", false),
+            ("2001:db8::99", false),
+            ("2001:db8:2::7", false),
+            ("2001:db8:2::8", true),
+        ] {
+            assert_eq!(destinations.allows(&to(address)), allowed, "{address}");
+        }
+        // Too short to say where it goes.
+        assert!(!destinations.allows(&to("1.1.1.1")[..19]));
+        assert!(!destinations.allows(&[]));
+        // The host's networks change with the rules, as the table does.
+        rules.lan.push("1.1.1.0/24".parse().unwrap());
+        assert!(!Destinations::of(&rules).allows(&to("1.1.1.1")));
     }
 
     #[test]

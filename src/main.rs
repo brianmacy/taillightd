@@ -477,6 +477,9 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
         .packet_tunnel_queues(std::num::NonZeroUsize::new(queues).context("no TUN queue")?)
         .await?;
     let counters = daemon.counters.clone();
+    // Where clients' packets may go, as the rules say; the rounds that keep the rules change it.
+    let (destinations, followed) =
+        tokio::sync::watch::channel(Arc::new(firewall::Destinations::of(&kept.0)));
     daemon.problem(None);
     let mtu = usize::from(config.tun.mtu);
     let offload = tun[0].offload();
@@ -492,7 +495,13 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
             counters.clone(),
         );
         directions.spawn(async move { up.await.context("tun to tailnet") });
-        let down = forward::tailnet_to_tun(number, queue.clone(), receiver, counters.clone());
+        let down = forward::tailnet_to_tun(
+            number,
+            queue.clone(),
+            receiver,
+            followed.clone(),
+            counters.clone(),
+        );
         directions.spawn(async move { down.await.context("tailnet to tun") });
     }
     // Every minute, and at once on SIGUSR1, which the bench sends around each of its loads.
@@ -520,6 +529,7 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
                 stun = device_dropped.as_ref().map(|d| d.stun),
                 to_tailnet = counters.to_tailnet.load(Relaxed),
                 from_tailnet = counters.from_tailnet.load(Relaxed),
+                unreachable = counters.unreachable.load(Relaxed),
                 refused = counters.write_errors.load(Relaxed),
                 cut = counters.offload.cut.load(Relaxed),
                 joined = counters.offload.joined.load(Relaxed),
@@ -535,7 +545,7 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
         Some(result) = directions.join_next() => result.context("a packet direction")?,
         result = watch_uplink(config, device, daemon) => result.context("watching the uplink"),
         result = peer_api => result.context("the peer api"),
-        result = keep_rules(config, kept, daemon) => result.context("keeping the firewall rules"),
+        result = keep_rules(config, kept, &destinations, daemon) => result.context("keeping the firewall rules"),
         () = report => unreachable!(),
     }
 }
@@ -545,7 +555,7 @@ async fn set_up_forwarding(
     config: &Config,
     v4: std::net::Ipv4Addr,
     v6: std::net::Ipv6Addr,
-) -> anyhow::Result<(Vec<Arc<tun::Tun>>, Option<(firewall::Rules, String)>)> {
+) -> anyhow::Result<(Vec<Arc<tun::Tun>>, (firewall::Rules, Option<String>))> {
     let tun = tun::Tun::open_queues(&config.tun.name, config.tun.offload, config.tun.queues())?
         .into_iter()
         .map(Arc::new)
@@ -555,12 +565,13 @@ async fn set_up_forwarding(
 }
 
 /// Installs the rules, or with `firewall: external` only checks that the host forwards. Returns the
-/// rules to keep, and how nft listed them.
+/// rules to keep, and how nft listed them: not at all with `firewall: external`, where only the
+/// host's networks in them are followed, for the forwarding path's own drop.
 async fn set_up_firewall(
     config: &Config,
     v4: std::net::Ipv4Addr,
     v6: std::net::Ipv6Addr,
-) -> anyhow::Result<Option<(firewall::Rules, String)>> {
+) -> anyhow::Result<(firewall::Rules, Option<String>)> {
     let rules = firewall::Rules {
         tun: config.tun.name.clone(),
         self_v4: v4,
@@ -580,17 +591,18 @@ async fn set_up_firewall(
         }
         tracing::warn!(
             ruleset = rules.ruleset(),
-            "firewall: external: taillightd installs no rules. The host's firewall has to do what this \
-             table would (docs/firewall.md)"
+            "firewall: external: taillightd installs no rules. It drops clients' packets to the \
+             addresses this table drops itself; the host's firewall has to do the rest (docs/firewall.md)"
         );
-        return Ok(None);
+        tracing::info!(lan = ?rules.lan, "clients cannot reach these through the default route");
+        return Ok((rules, None));
     }
     tracing::info!(lan = ?rules.lan, "clients cannot reach these through the default route");
     let installed = rules.apply().await?;
     passes(config).apply().await?;
     // Last, so that the host never forwards for the tailnet without the rules.
     host::enable_forwarding()?;
-    Ok(Some((rules, installed)))
+    Ok((rules, Some(installed)))
 }
 
 /// What another firewall on this machine has to let through.
@@ -610,22 +622,23 @@ fn passes(config: &Config) -> pass::Passes {
 /// of the ruleset, and none comes while nothing changes (ADR 0001, polling); a slow round only where
 /// one of them can't tell: iptables-legacy, or while a report source is gone.
 /// Ends if our table is gone or changed and can't be put back: without it clients would reach the
-/// host's networks, so the node stops forwarding, and systemd starts it again.
+/// host's networks, so the node stops forwarding, and systemd starts it again. Each change to the
+/// rules goes to `destinations`, for the forwarding path. With `firewall: external` (no table,
+/// `installed` is `None`), only the host's networks are followed, for that.
 async fn keep_rules(
     config: &Config,
-    kept: Option<(firewall::Rules, String)>,
+    kept: (firewall::Rules, Option<String>),
+    destinations: &tokio::sync::watch::Sender<Arc<firewall::Destinations>>,
     daemon: &Daemon,
 ) -> anyhow::Result<()> {
     use tokio::time::{Instant, sleep_until};
-    // The host's own firewall keeps them.
-    let Some((mut rules, mut installed)) = kept else {
-        return std::future::pending().await;
-    };
+    let (mut rules, mut installed) = kept;
+    let own = installed.is_some();
     let passes = passes(config);
     let settle = config.changes.settle();
     let check = config.changes.check();
     // iptables-legacy's rules change apart from nf_tables, unseen by `nft monitor`.
-    let legacy = pass::legacy().await;
+    let legacy = own && pass::legacy().await;
     if legacy {
         tracing::info!(every = ?check, "iptables-legacy: checking its rules in slow rounds");
     }
@@ -658,11 +671,19 @@ async fn keep_rules(
                 None => host::lan_subnets(&config.tun.name).await,
             };
             let unchanged = !due && lan.as_ref().is_ok_and(|lan| *lan == rules.lan);
-            let result = if unchanged {
-                Ok(())
-            } else {
-                keep_round(&mut rules, &mut installed, &passes, lan).await
+            let result = match &mut installed {
+                _ if unchanged => Ok(()),
+                Some(installed) => keep_round(&mut rules, installed, &passes, lan).await,
+                None => follow_networks(&mut rules, lan),
             };
+            destinations.send_if_modified(|now| {
+                let new = firewall::Destinations::of(&rules);
+                let changed = **now != new;
+                if changed {
+                    *now = Arc::new(new);
+                }
+                changed
+            });
             if networks.as_ref().is_some_and(host::Networks::stuck) {
                 tracing::warn!(
                     "the kernel's list of the host's networks didn't come: subscribing again"
@@ -702,7 +723,8 @@ async fn keep_rules(
             }
         }
         let unsubscribed = networks.is_none();
-        let unmonitored = ruleset.is_none();
+        // With no table of ours, there is nothing for `nft monitor` to watch.
+        let unmonitored = own && ruleset.is_none();
         // Both cancel-safe: a report one of them took is not lost when another branch wins.
         let ruleset_changed = async {
             match &mut ruleset {
@@ -795,6 +817,19 @@ async fn keep_rules(
             }
         }
     }
+}
+
+/// A round without a table of ours: only the host's networks, `lan`, are taken in.
+fn follow_networks(
+    rules: &mut firewall::Rules,
+    lan: anyhow::Result<Vec<IpNet>>,
+) -> anyhow::Result<()> {
+    let lan = lan.context("listing this machine's networks")?;
+    if lan != rules.lan {
+        tracing::info!(?lan, "this machine's networks changed");
+        rules.lan = lan;
+    }
+    Ok(())
 }
 
 /// One round: the table first, then the host's networks, `lan`, then the passes through another
@@ -992,6 +1027,8 @@ mod tests {
         )
         .await
         .unwrap();
+        let (destinations, _) =
+            tokio::sync::watch::channel(Arc::new(firewall::Destinations::of(&kept.0)));
         let daemon = Daemon::new(&config, "egress-1".into());
         let checks = async {
             // Its first round, and `nft monitor`'s start.
@@ -1042,7 +1079,7 @@ mod tests {
             );
         };
         tokio::select! {
-            result = keep_rules(&config, kept, &daemon) => panic!("keep_rules ended: {result:?}"),
+            result = keep_rules(&config, kept, &destinations, &daemon) => panic!("keep_rules ended: {result:?}"),
             () = checks => {}
         }
         firewall::remove().await.unwrap();
@@ -1108,6 +1145,8 @@ mod tests {
         )
         .await
         .unwrap();
+        let (destinations, _) =
+            tokio::sync::watch::channel(Arc::new(firewall::Destinations::of(&kept.0)));
         let daemon = Daemon::new(&config, "egress-1".into());
         let checks = async {
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1150,7 +1189,7 @@ mod tests {
             }
         };
         tokio::select! {
-            result = keep_rules(&config, kept, &daemon) => panic!("keep_rules ended: {result:?}"),
+            result = keep_rules(&config, kept, &destinations, &daemon) => panic!("keep_rules ended: {result:?}"),
             () = checks => {}
         }
         firewall::remove().await.unwrap();
@@ -1212,6 +1251,8 @@ mod tests {
         )
         .await
         .unwrap();
+        let (destinations, _) =
+            tokio::sync::watch::channel(Arc::new(firewall::Destinations::of(&kept.0)));
         let daemon = Daemon::new(&config, "egress-1".into());
         let checks = async {
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1242,7 +1283,7 @@ mod tests {
             );
         };
         tokio::select! {
-            result = keep_rules(&config, kept, &daemon) => panic!("keep_rules ended: {result:?}"),
+            result = keep_rules(&config, kept, &destinations, &daemon) => panic!("keep_rules ended: {result:?}"),
             () = checks => {}
         }
         firewall::remove().await.unwrap();
@@ -1334,10 +1375,16 @@ mod tests {
         // Forwarding on: started, and still nothing changed.
         forwarding(true);
         let before = host_state();
-        assert!(set_up_firewall(&external, v4, v6).await.unwrap().is_none());
+        assert!(
+            set_up_firewall(&external, v4, v6)
+                .await
+                .unwrap()
+                .1
+                .is_none()
+        );
         assert_eq!(host_state(), before);
         // Where it is ours, it changes them.
-        assert!(set_up_firewall(&own, v4, v6).await.unwrap().is_some());
+        assert!(set_up_firewall(&own, v4, v6).await.unwrap().1.is_some());
         assert_ne!(host_state(), before);
         firewall::remove().await.unwrap();
         pass::remove().await.unwrap();
