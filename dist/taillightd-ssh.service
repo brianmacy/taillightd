@@ -2,6 +2,8 @@
 Description=SSH logins from the tailnet, for taillightd
 Documentation=file:///usr/share/doc/taillightd/README.md
 After=taillightd.service
+# As taillightd.service: goes on trying, however often it fails.
+StartLimitIntervalSec=0
 
 [Service]
 # Ends at once when there is no `ssh` in the settings. Not locked down as taillightd is: the sessions run
