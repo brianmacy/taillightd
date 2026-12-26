@@ -216,10 +216,20 @@ mod tests {
         );
     }
 
-    /// The real iptables takes the rules, prints them as we expect, and gives them back.
+    /// The real iptables takes the rules, prints them as we expect, and gives them back. In a network
+    /// namespace of its own, as it sets the FORWARD policy to DROP, which the machine's would keep.
+    #[test]
+    #[ignore = "needs root and iptables, and adds a namespace: only in a throwaway Linux"]
+    fn iptables_takes_the_rules() {
+        crate::testing::in_own_namespace("pass::tests::iptables_in_this_namespace");
+    }
+
     #[tokio::test]
-    #[ignore = "needs root and iptables, and changes the rules: only in a throwaway Linux"]
-    async fn iptables_takes_the_rules() {
+    #[ignore = "run by iptables_takes_the_rules, in a namespace of its own"]
+    async fn iptables_in_this_namespace() {
+        if !crate::testing::own_process() {
+            return;
+        }
         for program in PROGRAMS {
             run(program, &["-P", "FORWARD", "DROP"])
                 .await
