@@ -642,15 +642,26 @@ async fn keep_rules(
     let mut wait = FIRST_WAIT;
     let mut networks: Option<host::Networks> = None;
     let mut subscribe = Instant::now();
-    // A round is due: set by whatever saw a change, cleared only by a round that went through.
+    // A round is due: set by whatever saw a change, cleared only by a round that went through. One
+    // that only the host's networks call for first looks whether they changed at all: a router
+    // advertisement or a DHCP renewal is reported too, and must not run the round's programs.
     let mut due = false;
+    let mut look = false;
     let mut retry_wait = FIRST_WAIT;
     let mut retry = None;
     let mut failing = false;
     loop {
-        if due {
-            let result =
-                keep_round(config, &mut rules, &mut installed, &passes, &mut networks).await;
+        if due || look {
+            let lan = match &mut networks {
+                Some(watching) => watching.subnets().await,
+                None => host::lan_subnets(&config.tun.name).await,
+            };
+            let unchanged = !due && lan.as_ref().is_ok_and(|lan| *lan == rules.lan);
+            let result = if unchanged {
+                Ok(())
+            } else {
+                keep_round(&mut rules, &mut installed, &passes, lan).await
+            };
             if networks.as_ref().is_some_and(host::Networks::stuck) {
                 tracing::warn!(
                     "the kernel's list of the host's networks didn't come: subscribing again"
@@ -668,6 +679,7 @@ async fn keep_rules(
             match result {
                 Ok(()) => {
                     due = false;
+                    look = false;
                     retry = None;
                     retry_wait = FIRST_WAIT;
                     if failing {
@@ -746,7 +758,7 @@ async fn keep_rules(
                 }
             }
             seen = networks_changed => {
-                due = true;
+                look = true;
                 match seen {
                     Some(host::Report::Changed) => {}
                     Some(host::Report::Lost) => {
@@ -770,7 +782,7 @@ async fn keep_rules(
                     Ok(watching) => {
                         networks = Some(watching);
                         wait = FIRST_WAIT;
-                        due = true;
+                        look = true;
                     }
                     // Nothing new seen: a round only if one was due anyway.
                     Err(e) => {
@@ -784,18 +796,14 @@ async fn keep_rules(
     }
 }
 
-/// One round: the table first, then the host's networks, then the passes through another firewall.
+/// One round: the table first, then the host's networks, `lan`, then the passes through another
+/// firewall.
 async fn keep_round(
-    config: &Config,
     rules: &mut firewall::Rules,
     installed: &mut String,
     passes: &pass::Passes,
-    networks: &mut Option<host::Networks>,
+    lan: anyhow::Result<Vec<IpNet>>,
 ) -> anyhow::Result<()> {
-    let lan = match networks {
-        Some(watching) => watching.subnets().await,
-        None => host::lan_subnets(&config.tun.name).await,
-    };
     if rules.keep(installed, lan).await? {
         tracing::warn!("something took our nftables table away or changed it: put back");
     }
@@ -1010,6 +1018,27 @@ mod tests {
                 );
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            // Renewals, as DHCP and router advertisements make them, are reported but change no
+            // network: no round's programs for them.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let before = host::programs_started();
+            for lifetime in 100..130 {
+                let lifetime = lifetime.to_string();
+                let ok = std::process::Command::new("ip")
+                    .args(["addr", "replace", "198.51.100.99/32", "dev", "lo"])
+                    .args(["valid_lft", &lifetime, "preferred_lft", &lifetime])
+                    .status()
+                    .unwrap()
+                    .success();
+                assert!(ok);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(
+                host::programs_started() - before,
+                0,
+                "programs started for 30 renewals of an address"
+            );
         };
         tokio::select! {
             result = keep_rules(&config, kept, &daemon) => panic!("keep_rules ended: {result:?}"),
