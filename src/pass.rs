@@ -84,7 +84,7 @@ impl Passes {
     }
 }
 
-/// Whether iptables or ip6tables keeps its rules apart from nf_tables, where `nft monitor` does not see
+/// Whether iptables or ip6tables keeps its rules apart from nf_tables, where nf_tables' notifications don't see
 /// them change. Asked once, at the start.
 pub async fn legacy() -> bool {
     for program in PROGRAMS {

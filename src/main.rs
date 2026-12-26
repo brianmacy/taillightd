@@ -642,7 +642,7 @@ fn passes(config: &Config) -> pass::Passes {
 
 /// Keeps the rules right while the machine changes: its networks (another address from DHCP, a new
 /// Docker network), and another firewall that is loaded again without ours or changes our table.
-/// A round follows each burst of the kernel's reports of addresses and links and of `nft monitor`'s
+/// A round follows each burst of the kernel's reports of addresses and links and of nf_tables'
 /// of the ruleset, and none comes while nothing changes (ADR 0001, polling); a slow round only where
 /// one of them can't tell: iptables-legacy, or while a report source is gone.
 /// Ends if our table is gone or changed and can't be put back: without it clients would reach the
@@ -661,14 +661,14 @@ async fn keep_rules(
     let passes = passes(config);
     let settle = config.changes.settle();
     let check = config.changes.check();
-    // iptables-legacy's rules change apart from nf_tables, unseen by `nft monitor`.
+    // iptables-legacy's rules change apart from nf_tables, whose notifications don't tell of them.
     let legacy = own && pass::legacy().await;
     if legacy {
         tracing::info!(every = ?check, "iptables-legacy: checking its rules in slow rounds");
     }
     let mut slow = tokio::time::interval_at(Instant::now() + check, check);
     slow.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // While `nft monitor` or the subscription is gone, nothing reports: rounds come this often.
+    // While either subscription is gone, nothing reports: rounds come this often.
     let unwatched = config.changes.unwatched();
     let mut blind = tokio::time::interval_at(Instant::now() + unwatched, unwatched);
     blind.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -749,7 +749,7 @@ async fn keep_rules(
             }
         }
         let unsubscribed = networks.is_none();
-        // With no table of ours, there is nothing for `nft monitor` to watch.
+        // With no table of ours, there is nothing for nf_tables' notifications to watch.
         let unmonitored = own && ruleset.is_none();
         // Both cancel-safe: a report one of them took is not lost when another branch wins.
         let ruleset_changed = async {
@@ -781,7 +781,7 @@ async fn keep_rules(
                     tracing::warn!(
                         ?again_in,
                         every = ?unwatched,
-                        "nft monitor ended: checking the rules in rounds until it runs again"
+                        "nf_tables' notifications ended: checking the rules in rounds until they are back"
                     );
                     ruleset = None;
                     monitor = Instant::now() + again_in;
@@ -847,7 +847,7 @@ async fn keep_rules(
     }
 }
 
-/// How long to wait before starting again a watcher (`nft monitor`, the subscription to the host's
+/// How long to wait before starting again a watcher (the subscriptions to nf_tables' and the host's
 /// networks) that ended after running for `ran`; `wait` keeps the wait after that. Only one that ran
 /// for `check` starts from `first` again: one that dies as soon as it starts (no permission, a
 /// broken nft) is started less and less often, not every second for good, each start with a round.
@@ -1093,7 +1093,7 @@ mod tests {
             tokio::sync::watch::channel(Arc::new(firewall::Destinations::of(&kept.0)));
         let daemon = Daemon::new(&config, "egress-1".into());
         let checks = async {
-            // Its first round, and `nft monitor`'s start.
+            // Its first round, and the subscriptions.
             tokio::time::sleep(Duration::from_secs(3)).await;
             let before = host::programs_started();
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -1258,13 +1258,13 @@ mod tests {
         pass::remove().await.unwrap();
     }
 
-    /// A killed `nft monitor` is started again, and a table deleted while it was gone comes back
-    /// within seconds.
+    /// A table deleted by somebody else comes back at once, told by nf_tables' notifications: no
+    /// round of the slow kind is due, and no `nft monitor` runs.
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "needs root"]
-    fn a_dead_monitor_is_started_again() {
-        crate::testing::in_own_namespace("tests::dead_monitor_in_this_namespace");
+    fn a_deleted_table_comes_back_at_once() {
+        crate::testing::in_own_namespace("tests::deleted_table_in_this_namespace");
     }
 
     /// This process's children that run `nft monitor`.
@@ -1292,8 +1292,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    #[ignore = "run by a_dead_monitor_is_started_again, in a namespace of its own"]
-    async fn dead_monitor_in_this_namespace() {
+    #[ignore = "run by a_deleted_table_comes_back_at_once, in a namespace of its own"]
+    async fn deleted_table_in_this_namespace() {
         if !crate::testing::own_process() {
             return;
         }
@@ -1318,11 +1318,7 @@ mod tests {
         let daemon = Daemon::new(&config, "egress-1".into());
         let checks = async {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            let first = monitors();
-            assert_eq!(first.len(), 1, "nft monitor runs once: {first:?}");
-            // SAFETY: a plain signal to our own child.
-            assert_eq!(unsafe { libc::kill(first[0], libc::SIGKILL) }, 0);
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(monitors(), Vec::<i32>::new(), "no nft monitor runs");
             let ok = std::process::Command::new("nft")
                 .args(["delete", "table", "inet", "taillightd"])
                 .status()
@@ -1330,19 +1326,15 @@ mod tests {
                 .success();
             assert!(ok && !there());
             let start = std::time::Instant::now();
+            // Well before the rounds that come while nothing reports (unwatched_secs, 5 s).
             while !there() {
                 assert!(
-                    start.elapsed() < Duration::from_secs(5),
-                    "the table is not back within 5 s"
+                    start.elapsed() < Duration::from_secs(2),
+                    "the table is not back within 2 s"
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             eprintln!("the table came back after {:?}", start.elapsed());
-            let again = monitors();
-            assert!(
-                again.len() == 1 && again != first,
-                "nft monitor is not running again: {again:?}"
-            );
         };
         tokio::select! {
             result = keep_rules(&config, kept, &destinations, &daemon) => panic!("keep_rules ended: {result:?}"),
@@ -1363,78 +1355,6 @@ mod tests {
         // One that ran for a while starts from the first wait again.
         assert_eq!(wait_after(&mut wait, check, first, check), first);
         assert_eq!(wait, Duration::from_secs(2));
-    }
-
-    /// An `nft monitor` that ends as soon as it starts is started less and less often, not every
-    /// second. With an nft in PATH whose `monitor` exits at once, and the real one for the rest.
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "needs root"]
-    fn a_monitor_that_dies_at_once_is_started_ever_less_often() {
-        use std::os::unix::fs::PermissionsExt;
-        let path = std::env::var("PATH").unwrap();
-        let real = path
-            .split(':')
-            .map(|dir| PathBuf::from(dir).join("nft"))
-            .find(|nft| nft.exists())
-            .expect("nft is installed");
-        let dir = tempfile::tempdir().unwrap();
-        let starts = dir.path().join("starts");
-        let nft = dir.path().join("nft");
-        std::fs::write(
-            &nft,
-            format!(
-                "#!/bin/sh\nif [ \"$1\" = monitor ]; then echo >> '{}'; exit 0; fi\nexec '{}' \"$@\"\n",
-                starts.display(),
-                real.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&nft, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:{path}", dir.path().display());
-        crate::testing::in_own_namespace_with(
-            "tests::dying_monitor_in_this_namespace",
-            &[
-                ("PATH", &path),
-                ("TL_MONITOR_STARTS", &starts.to_string_lossy()),
-            ],
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    #[ignore = "run by a_monitor_that_dies_at_once_is_started_ever_less_often, in a namespace of its own"]
-    async fn dying_monitor_in_this_namespace() {
-        if !crate::testing::own_process() {
-            return;
-        }
-        let config = Config::parse(include_str!("../config/taillightd.example.yaml")).unwrap();
-        let kept = set_up_firewall(
-            &config,
-            "100.64.0.9".parse().unwrap(),
-            "fd7a:115c:a1e0::9".parse().unwrap(),
-        )
-        .await
-        .unwrap();
-        let (destinations, _) =
-            tokio::sync::watch::channel(Arc::new(firewall::Destinations::of(&kept.0)));
-        let daemon = Daemon::new(&config, "egress-1".into());
-        tokio::select! {
-            result = keep_rules(&config, kept, &destinations, &daemon) => panic!("keep_rules ended: {result:?}"),
-            () = tokio::time::sleep(Duration::from_secs(9)) => {}
-        }
-        firewall::remove().await.unwrap();
-        pass::remove().await.unwrap();
-        let file = std::env::var("TL_MONITOR_STARTS").unwrap();
-        let starts = std::fs::read_to_string(file)
-            .unwrap_or_default()
-            .lines()
-            .count();
-        // At 0, 1, 3 and 7 s, after waits of 1, 2 and 4 s: not each second.
-        assert!(
-            (3..=5).contains(&starts),
-            "nft monitor started {starts} times in 9 s"
-        );
     }
 
     #[test]

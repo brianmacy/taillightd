@@ -246,7 +246,8 @@ pub struct Changes {
     /// Between slow checks, where one is needed: with iptables-legacy.
     #[serde(default = "Changes::default_check")]
     pub check_secs: u64,
-    /// Between rounds while `nft monitor` or the kernel's reports are gone, until they are back.
+    /// Between rounds while the kernel's reports of the ruleset or the networks are gone, until they
+    /// are back.
     #[serde(default = "Changes::default_unwatched")]
     pub unwatched_secs: u64,
 }

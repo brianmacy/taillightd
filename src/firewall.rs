@@ -6,9 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use anyhow::{Context, bail};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::{Child, Command},
-    sync::mpsc,
+    process::Command,
     time::{Duration, Instant},
 };
 
@@ -329,57 +327,116 @@ pub async fn listing() -> anyhow::Result<Option<String>> {
 }
 
 /// Tells at once when anything changes the ruleset, so that a firewall that is loaded again does
-/// not leave clients without our rules until the next round. `nft monitor` says what changed;
-/// each burst of changes is one message.
+/// not leave clients without our rules until the next round: nf_tables' own notifications, over
+/// netlink, of each change to any table (ours and iptables-nft's alike). Each burst of them is one
+/// change, and so is a notification lost for a full buffer, as it may have been any change.
 pub struct Changes {
-    // Ends `nft monitor` when dropped.
-    _monitor: Child,
-    changed: mpsc::Receiver<()>,
-    /// Until when the burst in hand settles: kept when `next` is dropped meanwhile, so that the
-    /// change it took is not lost.
+    #[cfg(target_os = "linux")]
+    reports: netlink::Reports,
+    #[cfg(target_os = "linux")]
+    connection: tokio::task::JoinHandle<()>,
+    /// Until when the burst in hand settles, and whether notifications of it were lost: kept when
+    /// `next` is dropped meanwhile, so that the change it took is not lost.
     quiet: Option<Instant>,
+    lost: bool,
 }
 
 impl Changes {
+    #[cfg(target_os = "linux")]
     pub fn watch() -> anyhow::Result<Self> {
-        let mut monitor = Command::new("nft")
-            .args(["monitor", "ruleset"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .context("running nft monitor")?;
-        let mut lines = BufReader::new(monitor.stdout.take().expect("piped")).lines();
-        let (tell, changed) = mpsc::channel(1);
-        tokio::spawn(async move {
-            while let Ok(Some(_)) = lines.next_line().await {
-                match tell.try_send(()) {
-                    // A full channel already says it.
-                    Ok(()) | Err(mpsc::error::TrySendError::Full(())) => {}
-                    Err(mpsc::error::TrySendError::Closed(())) => return,
-                }
-            }
-        });
+        Self::watch_with(None)
+    }
+
+    /// With a receive buffer of `buffer` bytes instead of the kernel's default.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn watch_with(buffer: Option<usize>) -> anyhow::Result<Self> {
+        let (mut connection, reports) = netlink::subscribe()?;
+        if let Some(size) = buffer {
+            use rtnetlink::sys::AsyncSocket as _;
+            connection.socket_mut().socket_mut().set_rx_buf_sz(size)?;
+        }
         Ok(Self {
-            _monitor: monitor,
-            changed,
+            reports,
+            connection: tokio::spawn(connection),
             quiet: None,
+            lost: false,
         })
     }
 
-    /// Waits for a change, then `settle` longer for the rest of its burst. `None` once `nft monitor`
+    #[cfg(not(target_os = "linux"))]
+    pub fn watch() -> anyhow::Result<Self> {
+        bail!("nf_tables' notifications are on Linux only")
+    }
+
+    /// Waits for a change, then `settle` longer for the rest of its burst. `None` once the socket
     /// has ended. Cancel-safe: dropped, it keeps the change it took for the next call.
-    pub async fn next(&mut self, settle: Duration) -> Option<()> {
+    #[cfg(target_os = "linux")]
+    pub async fn next(&mut self, settle: Duration) -> Option<crate::host::Report> {
+        use futures_util::StreamExt as _;
+        use rtnetlink::packet_core::NetlinkPayload;
         let quiet = match self.quiet {
             Some(quiet) => quiet,
             None => {
-                self.changed.recv().await?;
+                let (first, _) = self.reports.next().await?;
+                self.lost = matches!(first.payload, NetlinkPayload::Overrun(_));
                 *self.quiet.insert(Instant::now() + settle)
             }
         };
-        while let Ok(Some(())) = tokio::time::timeout_at(quiet, self.changed.recv()).await {}
+        while let Ok(Some((more, _))) = tokio::time::timeout_at(quiet, self.reports.next()).await {
+            self.lost |= matches!(more.payload, NetlinkPayload::Overrun(_));
+        }
         self.quiet = None;
-        Some(())
+        Some(if std::mem::take(&mut self.lost) {
+            crate::host::Report::Lost
+        } else {
+            crate::host::Report::Changed
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub async fn next(&mut self, _settle: Duration) -> Option<crate::host::Report> {
+        self.quiet.take();
+        self.lost = false;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Changes {
+    fn drop(&mut self) {
+        self.connection.abort();
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod netlink {
+    use netlink_packet_netfilter::NetfilterMessage;
+    use rtnetlink::{
+        packet_core::NetlinkMessage,
+        proto::Connection,
+        sys::{SocketAddr, protocols::NETLINK_NETFILTER},
+    };
+
+    /// nf_tables' group of notifications (`NFNLGRP_NFTABLES`).
+    const NFTABLES: u32 = 7;
+
+    pub type Reports =
+        futures_channel::mpsc::UnboundedReceiver<(NetlinkMessage<NetfilterMessage>, SocketAddr)>;
+
+    /// A socket in nf_tables' group: every change of the ruleset comes as notifications, and
+    /// one lost for a full buffer as an overrun.
+    pub fn subscribe() -> anyhow::Result<(Connection<NetfilterMessage>, Reports)> {
+        use anyhow::Context as _;
+        use rtnetlink::sys::AsyncSocket as _;
+        let (mut connection, _, reports) =
+            rtnetlink::proto::new_connection::<NetfilterMessage>(NETLINK_NETFILTER)
+                .context("opening a netfilter netlink socket")?;
+        connection
+            .socket_mut()
+            .socket_mut()
+            .bind(&SocketAddr::new(0, 1 << (NFTABLES - 1)))
+            .context("subscribing to nf_tables' notifications")?;
+        Ok((connection, reports))
     }
 }
 
@@ -581,6 +638,49 @@ mod tests {
         assert_eq!(listing().await.unwrap(), None);
     }
 
+    /// Each change of the ruleset is told, and so is one whose notifications didn't fit in the
+    /// socket's buffer; the socket goes on after that.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root"]
+    fn changes_to_the_ruleset_are_told() {
+        crate::testing::in_own_namespace("firewall::tests::changes_in_this_namespace");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "run by changes_to_the_ruleset_are_told, in a namespace of its own"]
+    async fn changes_in_this_namespace() {
+        use crate::host::Report;
+        use tokio::time::timeout;
+        if !crate::testing::own_process() {
+            return;
+        }
+        let settle = Duration::from_millis(50);
+        let mut changes = Changes::watch_with(Some(4096)).unwrap();
+        assert!(
+            timeout(Duration::from_millis(300), changes.next(settle))
+                .await
+                .is_err()
+        );
+
+        nft("add table inet tl_one\n").await.unwrap();
+        let told = timeout(Duration::from_secs(2), changes.next(settle)).await;
+        assert_eq!(told.unwrap(), Some(Report::Changed));
+
+        // Far more than 4 KiB of notifications in one go.
+        let many: String = (0..300)
+            .map(|i| format!("add table inet tl_many_{i}\n"))
+            .collect();
+        nft(&many).await.unwrap();
+        let told = timeout(Duration::from_secs(2), changes.next(settle)).await;
+        assert_eq!(told.unwrap(), Some(Report::Lost));
+
+        nft("delete table inet tl_one\n").await.unwrap();
+        let told = timeout(Duration::from_secs(2), changes.next(settle)).await;
+        assert_eq!(told.unwrap(), Some(Report::Changed));
+    }
+
     /// Another firewall that takes our table away, or changes it, is noticed and undone.
     #[tokio::test]
     #[ignore = "needs root and nftables, and changes the rules: only in a throwaway Linux"]
@@ -590,8 +690,6 @@ mod tests {
         assert!(!rules.ensure(&mut installed).await.unwrap());
 
         let mut changes = Changes::watch().unwrap();
-        // `nft monitor` may need a moment before it listens.
-        tokio::time::sleep(Duration::from_millis(500)).await;
         nft(&format!("delete table inet {TABLE}\n")).await.unwrap();
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -599,7 +697,7 @@ mod tests {
         )
         .await
         .expect("told of the change")
-        .expect("nft monitor still runs");
+        .expect("the notifications' socket still runs");
         assert_eq!(listing().await.unwrap(), None);
         assert!(rules.ensure(&mut installed).await.unwrap());
         assert_eq!(listing().await.unwrap().as_ref(), Some(&installed));

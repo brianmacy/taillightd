@@ -37,6 +37,7 @@ ts_control = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+b
 [target.'cfg(target_os = "linux")'.dependencies]
 futures-channel = "0.3"
 futures-util = { version = "0.3", default-features = false }
+netlink-packet-netfilter = "0.4"
 rtnetlink = "0.24"
 
 # musl's own allocator is slow, above all with several threads.

@@ -88,7 +88,8 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
   - **MSS clamping** of forwarded SYNs to the route's MTU, both ways (Go's `ClampMSSToPMTU`,
     which Go uses in its Kubernetes egress; cheap insurance against PMTU black holes);
   - **masquerade** of everything that leaves through another interface.
-- The table is checked whenever the ruleset changes (`nft monitor`) or the host's addresses or links
+- The table is checked whenever the ruleset changes (nf_tables' notifications over netlink, group
+  `NFNLGRP_NFTABLES`, read with netlink-packet-netfilter) or the host's addresses or links
   do (the kernel's reports over rtnetlink, `changes.settle_ms` after the first of a burst), and put
   back when something took it away or changed it, as a reload of `nftables.service` does
   with `flush ruleset`. If it can't be put back, the node stops (and systemd starts it again, offering
@@ -100,9 +101,9 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
   The host's addresses come from the kernel over netlink, subscribed first and listed after, so that
   no change falls in between; all of them, of links that are down too, without the TUN device's and
   the tailnet's. A slow round every `changes.check_secs` (300) only where nothing would report: with
-  iptables-legacy, whose rules `nft monitor` doesn't see. While `nft monitor` or the subscription is
+  iptables-legacy, whose rules nf_tables' notifications don't tell of. While either subscription is
   gone, a round comes every `changes.unwatched_secs` (5). Lost reports (`ENOBUFS`), a subscription
-  that ended or an `nft monitor` that died lead to a full round at once; each is started again after
+  that ended lead to a full round at once; each is started again after
   a growing wait (1 s, doubling, up to `changes.check_secs`), with a warning, and a round follows.
   A round that fails (a list or a new table, while the old table is still in place) is tried again
   after 1 s, doubling up to `changes.check_secs`, until one goes through, so that a new network is
@@ -110,7 +111,7 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
   next round, not lost. A list over netlink that doesn't come within the programs' limit (10 s) fails
   the round, and its subscription is taken up anew. Reading and subscribing needs no capability.
   `ip` still runs once at the start, to give the TUN device its addresses and routes, and in no
-  round. Next: the ruleset's reports over netlink too, in place of `nft monitor`.
+  round. Writing our table still runs `nft -f`, and comparing it `nft list table`, only after a change.
 - Forwarding sysctls are turned on if they are off (Go only warns; this machine has no other job).
 - **Offer only what works** (fail-over): Taillight drops a candidate exit node that does not
   offer both default routes, and Go clients can't choose one. So:

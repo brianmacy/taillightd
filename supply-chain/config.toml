@@ -253,6 +253,10 @@ criteria = "safe-to-deploy"
 version = "0.10.3"
 criteria = "safe-to-deploy"
 
+[[exemptions.convert_case]]
+version = "0.4.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.cpubits]]
 version = "0.1.1"
 criteria = "safe-to-deploy"
@@ -339,6 +343,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.deranged]]
 version = "0.5.9"
+criteria = "safe-to-deploy"
+
+[[exemptions.derive_more]]
+version = "0.99.20"
 criteria = "safe-to-deploy"
 
 [[exemptions.des]]
@@ -699,6 +707,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.netlink-packet-core]]
 version = "0.9.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.netlink-packet-netfilter]]
+version = "0.4.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.netlink-packet-route]]
