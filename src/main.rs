@@ -299,6 +299,14 @@ async fn start_device(
     let restarting = config.key_file.exists();
     let mut ts = tailscale::Config::default_with_key_file(&config.key_file).await?;
     ts.client_name = Some("taillightd".into());
+    // What control and the tailnet's admins see of it: no package says how it was installed, it
+    // doesn't update itself, and its keys are in a plain file.
+    ts.app_info = tailscale::AppInfo {
+        version: Some(env!("CARGO_PKG_VERSION").into()),
+        package: None,
+        allows_update: false,
+        state_encrypted: Some(false),
+    };
     ts.requested_hostname = Some(name);
     ts.requested_tags = config.tags.clone();
     // The chain of Tailnet Lock's updates, kept beside the keys: with it, the node checks peers'

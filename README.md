@@ -89,6 +89,10 @@ Open the link it shows and sign in. Then, in Tailscale's admin console, open the
 settings* and allow *Use as exit node*; an `autoApprovers` rule does that by itself. Turn off its key
 expiry there too, or give it a tag, so that it does not stop after some months.
 
+The admin console shows it as `taillightd` with its version. Control is also told, for device posture
+rules, that it doesn't update itself and that its keys are kept in a plain file (`key_file`), not
+encrypted; how it was installed is left unsaid.
+
 Settings are in `/etc/taillightd/taillightd.yaml`.
 
 systemd starts it again when it ends, and also when it hangs: it has to say it makes progress every 30 s
