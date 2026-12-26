@@ -445,7 +445,7 @@ async fn enrolled_key(config: &Config, secret: &str, daemon: &Daemon) -> String 
     }
 }
 
-async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow::Result<()> {
+async fn serve(config: &Config, device: &Arc<Device>, daemon: &Arc<Daemon>) -> anyhow::Result<()> {
     // The addresses come with the first netmap, after sign-in.
     let (v4, v6) = loop {
         match (device.ipv4_addr().await, device.ipv6_addr().await) {
@@ -459,7 +459,7 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Daemon) -> anyhow
     // clients would lose the internet through it. It stays in the tailnet and tries again.
     let (tun, kept, peer_api) = loop {
         match set_up_forwarding(config, v4, v6).await {
-            Ok((tun, rules)) => match start_peer_api(config, device, v4, v6).await {
+            Ok((tun, rules)) => match start_peer_api(config, device, daemon, v4, v6).await {
                 Ok(peer_api) => break (tun, rules, peer_api),
                 Err(e) => {
                     let problem = format!("cannot answer DNS: {e:#}");
@@ -893,17 +893,26 @@ async fn keep_round(
 async fn start_peer_api(
     config: &Config,
     device: &Arc<Device>,
+    daemon: &Arc<Daemon>,
     v4: std::net::Ipv4Addr,
     v6: std::net::Ipv6Addr,
 ) -> anyhow::Result<std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>> {
     let Some(api) = &config.peer_api else {
         return Ok(Box::pin(std::future::pending()));
     };
-    let resolvers: Arc<[std::net::SocketAddr]> = doh::resolvers_in(&api.resolv_conf)?.into();
+    let daemon = daemon.clone();
+    let report = move |problem: Option<String>| {
+        if let Some(problem) = &problem {
+            tracing::warn!(problem, "DNS for exit node clients");
+        }
+        daemon.dns(problem);
+    };
+    let resolvers = Arc::new(doh::Resolvers::new(&api.resolv_conf, 53, report)?);
     tracing::info!(
         port = api.port,
-        ?resolvers,
-        "answering DNS for exit node clients"
+        resolvers = ?resolvers.named(),
+        "answering DNS for exit node clients; following {}",
+        api.resolv_conf.display()
     );
     let access = Arc::new(Rules(device.clone()));
     let mut servers = tokio::task::JoinSet::new();

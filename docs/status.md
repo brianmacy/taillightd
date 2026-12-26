@@ -20,6 +20,7 @@ it doesn't know. A field that the running daemon is too old to send has its empt
 | `offered` | array of strings | The routes it offers now, as CIDR. Less than the settings while its uplink is down or it is held down. |
 | `approved` | array of strings | Those of `offered` that an admin has approved. |
 | `uplink` | bool or null | Whether it reaches the internet; `null` while it doesn't forward. |
+| `dns` | string or null | What keeps exit node clients from DNS through the peer API: no resolver answers, or `resolv.conf` can't be read. `null` while nothing does. |
 | `to_tailnet_packets` | number | Packets forwarded into the tailnet since it started. |
 | `from_tailnet_packets` | number | Packets forwarded from the tailnet since it started. |
 | `ssh` | bool | Whether SSH is on (`ssh` in the settings). |
@@ -44,6 +45,7 @@ An example:
   "offered": ["0.0.0.0/0", "::/0"],
   "approved": ["0.0.0.0/0", "::/0"],
   "uplink": true,
+  "dns": null,
   "to_tailnet_packets": 120034,
   "from_tailnet_packets": 98213,
   "ssh": false,

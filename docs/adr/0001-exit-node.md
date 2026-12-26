@@ -129,8 +129,10 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
   `peerapi-dns-proxy` sends it *all* its DNS queries as DoH (`/dns-query`), so names resolve as
   they do where the traffic leaves, which matters for services that pick a server by the
   resolver's location. taillightd serves it on both tailnet addresses (`peer_api.port`) with
-  the machine's resolvers (`resolv.conf`; UDP, TCP when cut short, next resolver after 2 s,
-  5 s in all), and answers peers that the tailnet's rules let reach the internet (Go's check,
+  the machine's resolvers (`resolv.conf`, followed when it changes; UDP, TCP when cut short,
+  the next resolver asked as well after 200 ms or at once on a failure, the first useful answer
+  taken, 2 s for each and 5 s in all; one that didn't answer is asked last for 30 s, and the
+  status says when none answers), and answers peers that the tailnet's rules let reach the internet (Go's check,
   `CheckTCP(peer, 0.0.0.0 or 2000::, 53)`, through `Device::allows_tcp`). The fork reports the
   services and lets new connections to the port past the rules, as Go's `tstun`
   (change set `peerapi-dns`, built on ts-app's `peerapi-taildrop`, whose

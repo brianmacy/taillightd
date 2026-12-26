@@ -30,7 +30,8 @@ tailnet. What it does:
   HTTPS for about 20 s). Never in the name of an address that clients can't reach, and at most 50 resets
   a second to each client. Not on a host that has turned off conntrack's loose pickup
   (`net.netfilter.nf_conntrack_tcp_loose = 0`), where it warns at start-up.
-- Answers Go clients' DNS through the peer API, as Go's exit nodes do.
+- Answers Go clients' DNS through the peer API, as Go's exit nodes do, with the host's resolvers as
+  `resolv.conf` names them now; a dead first resolver costs a query 200 ms, not 2 s.
 - Gets along with Docker, ufw and other firewalls made with iptables. With firewalld, put its tunnel
   into the trusted zone: `firewall-cmd --permanent --zone=trusted --add-interface=taillight0`
   (not tested).

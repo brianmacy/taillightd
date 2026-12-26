@@ -122,6 +122,8 @@ pub struct Status {
     pub approved: Vec<IpNet>,
     /// Whether it reaches the internet; nothing while it does not forward.
     pub uplink: Option<bool>,
+    /// What keeps exit node clients from DNS through the peer API, if anything does.
+    pub dns: Option<String>,
     pub to_tailnet_packets: u64,
     pub from_tailnet_packets: u64,
     pub ssh: bool,
@@ -224,6 +226,7 @@ struct Now {
     problem: Option<String>,
     offered: Vec<IpNet>,
     uplink: Option<bool>,
+    dns: Option<String>,
 }
 
 impl Daemon {
@@ -268,6 +271,11 @@ impl Daemon {
         self.change(|now| now.problem = problem);
     }
 
+    /// What keeps clients from DNS, or that nothing does.
+    pub fn dns(&self, problem: Option<String>) {
+        self.change(|now| now.dns = problem);
+    }
+
     pub fn offers(&self, routes: &[IpNet]) {
         self.change(|now| now.offered = routes.to_vec());
     }
@@ -309,6 +317,7 @@ impl Daemon {
             status.problem = now.problem.clone();
             status.offered = now.offered.clone();
             status.uplink = now.uplink;
+            status.dns.clone_from(&now.dns);
         });
         let Some(device) = self.current_device() else {
             return status;
@@ -789,6 +798,9 @@ impl Status {
             let up = if up { "reachable" } else { "out of reach" };
             line("Internet", up.into());
         }
+        if let Some(dns) = &self.dns {
+            line("DNS", format!("clients get no answers: {dns}"));
+        }
         line(
             "Packets",
             format!(
@@ -1078,6 +1090,17 @@ mod tests {
         let text = status.text();
         assert!(text.contains("evil?]0;owned??gpj"), "{text:?}");
         assert!(text.contains("linux??"), "{text:?}");
+        let status = Status {
+            dns: Some("no resolver answers: 192.0.2.53:53: timed out".into()),
+            ..Default::default()
+        };
+        assert!(
+            status
+                .text()
+                .contains("DNS        clients get no answers: no resolver answers"),
+            "{}",
+            status.text()
+        );
         // The Arabic letter mark changes the direction of what follows, as the others do.
         assert_eq!(shown("a\u{061c}b\u{2067}c"), "a?b?c");
         assert!(

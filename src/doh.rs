@@ -4,10 +4,11 @@
 //! (`handleDNSQuery`, `dohQuery`) and `exitNodeCanProxyDNS` on the client's side.
 
 use std::{
+    collections::HashMap,
     convert::Infallible,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    path::Path,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -20,7 +21,8 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::Semaphore,
-    time::{Instant, sleep, timeout, timeout_at},
+    task::JoinSet,
+    time::{sleep, timeout},
 };
 
 use crate::peers::Peers;
@@ -31,6 +33,13 @@ const MAX_QUERY: usize = 256 << 10;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to wait for each resolver before asking the next one.
 const RESOLVER_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a resolver has before the next one is asked as well: well above a resolver's usual
+/// answer, well below what a person notices.
+const STAGGER: Duration = Duration::from_millis(200);
+/// How long a resolver that didn't answer in time is asked last.
+const SET_BACK: Duration = Duration::from_secs(30);
+/// How often at most `resolv.conf` is looked at for a change: once a second, and only when asked.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// A DNS message's header.
 const HEADER: usize = 12;
 const DNS_MESSAGE: &str = "application/dns-message";
@@ -76,8 +85,8 @@ pub fn internet(peer: IpAddr) -> IpAddr {
     }
 }
 
-/// The name servers in a `resolv.conf`, on port 53.
-pub fn resolvers_in(path: &Path) -> anyhow::Result<Vec<SocketAddr>> {
+/// The name servers in a `resolv.conf`, on `port` (53).
+pub fn resolvers_in(path: &Path, port: u16) -> anyhow::Result<Vec<SocketAddr>> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let resolvers: Vec<SocketAddr> = text
@@ -85,7 +94,7 @@ pub fn resolvers_in(path: &Path) -> anyhow::Result<Vec<SocketAddr>> {
         .filter_map(|line| line.trim().strip_prefix("nameserver"))
         // A zone (`fe80::1%eth0`) can't be written as a `SocketAddr` without its index.
         .filter_map(|rest| rest.trim().parse::<IpAddr>().ok())
-        .map(|ip| SocketAddr::new(ip, 53))
+        .map(|ip| SocketAddr::new(ip, port))
         .collect();
     if resolvers.is_empty() {
         bail!("{} names no name server", path.display());
@@ -93,10 +102,159 @@ pub fn resolvers_in(path: &Path) -> anyhow::Result<Vec<SocketAddr>> {
     Ok(resolvers)
 }
 
+/// The host's resolvers, as its `resolv.conf` names them now (DHCP or another network changes it),
+/// those that answer first.
+pub struct Resolvers {
+    path: PathBuf,
+    port: u16,
+    state: Mutex<State>,
+    /// Told what keeps clients from DNS, or that nothing does, when that changes.
+    report: Box<dyn Fn(Option<String>) + Send + Sync>,
+}
+
+struct State {
+    named: Vec<SocketAddr>,
+    /// The file as it was last read: when it was changed, its length, its inode.
+    file: Option<(std::time::SystemTime, u64, u64)>,
+    looked: std::time::Instant,
+    /// Until when each resolver that didn't answer in time is asked last.
+    set_back: HashMap<SocketAddr, std::time::Instant>,
+    /// Why the file can't be read, if it can't: the last resolvers it named are asked meanwhile.
+    unreadable: Option<String>,
+    /// Why no resolver answered the last query, if none did.
+    unanswered: Option<String>,
+    reported: Option<String>,
+}
+
+impl Resolvers {
+    /// The resolvers that `path` names on `port` (53). Fails if it names none.
+    pub fn new(
+        path: &Path,
+        port: u16,
+        report: impl Fn(Option<String>) + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
+        let named = resolvers_in(path, port)?;
+        Ok(Self::of(path, port, named, report))
+    }
+
+    fn of(
+        path: &Path,
+        port: u16,
+        named: Vec<SocketAddr>,
+        report: impl Fn(Option<String>) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            path: path.to_owned(),
+            port,
+            state: Mutex::new(State {
+                named,
+                file: file_of(path),
+                looked: std::time::Instant::now(),
+                set_back: HashMap::new(),
+                unreadable: None,
+                unanswered: None,
+                reported: None,
+            }),
+            report: Box::new(report),
+        }
+    }
+
+    pub fn named(&self) -> Vec<SocketAddr> {
+        self.lock().named.clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The resolvers to ask, in order: those that answer as the file has them, then those set back.
+    fn in_order(&self) -> Vec<SocketAddr> {
+        let mut state = self.lock();
+        let now = std::time::Instant::now();
+        if now.duration_since(state.looked) >= LOOK_EVERY {
+            state.looked = now;
+            let file = file_of(&self.path);
+            if file != state.file || state.unreadable.is_some() {
+                match resolvers_in(&self.path, self.port) {
+                    Ok(named) => {
+                        if named != state.named {
+                            tracing::info!(resolvers = ?named, "the host's resolvers changed");
+                        }
+                        state.file = file;
+                        state.named = named;
+                        state.unreadable = None;
+                    }
+                    Err(e) => {
+                        if state.unreadable.is_none() {
+                            tracing::warn!(
+                                error = format!("{e:#}"),
+                                resolvers = ?state.named,
+                                "asking the resolvers it named before"
+                            );
+                        }
+                        state.unreadable = Some(format!("{e:#}"));
+                    }
+                }
+                self.report_changes(&mut state);
+            }
+        }
+        state.set_back.retain(|_, until| *until > now);
+        let (mut first, mut last): (Vec<_>, Vec<_>) = state
+            .named
+            .iter()
+            .partition(|resolver| !state.set_back.contains_key(resolver));
+        last.sort_by_key(|resolver| state.set_back[resolver]);
+        first.append(&mut last);
+        first
+    }
+
+    /// `resolver` didn't answer in time: it is asked last for a while.
+    fn set_back(&self, resolver: SocketAddr) {
+        let until = std::time::Instant::now() + SET_BACK;
+        self.lock().set_back.insert(resolver, until);
+    }
+
+    fn answered(&self, resolver: SocketAddr) {
+        let mut state = self.lock();
+        state.set_back.remove(&resolver);
+        state.unanswered = None;
+        self.report_changes(&mut state);
+    }
+
+    fn unanswered(&self, why: String) {
+        let mut state = self.lock();
+        state.unanswered = Some(why);
+        self.report_changes(&mut state);
+    }
+
+    fn report_changes(&self, state: &mut State) {
+        let problem = match (&state.unreadable, &state.unanswered) {
+            (None, None) => None,
+            (Some(file), None) => Some(format!("{}: {file}", self.path.display())),
+            (None, Some(none)) => Some(format!("no resolver answers: {none}")),
+            (Some(file), Some(none)) => Some(format!(
+                "no resolver answers: {none}; {}: {file}",
+                self.path.display()
+            )),
+        };
+        if problem != state.reported {
+            state.reported.clone_from(&problem);
+            (self.report)(problem);
+        }
+    }
+}
+
+/// What tells a change of a file: when it was changed, its length and its inode.
+fn file_of(path: &Path) -> Option<(std::time::SystemTime, u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len(), meta.ino()))
+}
+
 /// Answers DNS queries on `listener`. Ends only if it can no longer wait for connections.
 pub async fn serve<A: Access>(
     listener: TcpListener,
-    resolvers: Arc<[SocketAddr]>,
+    resolvers: Arc<Resolvers>,
     access: Arc<A>,
     limits: Limits,
 ) -> anyhow::Result<()> {
@@ -159,7 +317,7 @@ pub async fn serve<A: Access>(
 async fn answer<A: Access>(
     request: Request<Incoming>,
     peer: IpAddr,
-    resolvers: &[SocketAddr],
+    resolvers: &Resolvers,
     access: &A,
     limits: Limits,
 ) -> Response<Full<Bytes>> {
@@ -297,26 +455,78 @@ async fn query_of(request: Request<Incoming>) -> Result<Vec<u8>, &'static str> {
     Ok(query)
 }
 
-/// Asks the resolvers in turn, over UDP, and again over TCP if the answer was cut short.
-pub async fn resolve(query: &[u8], resolvers: &[SocketAddr]) -> anyhow::Result<Vec<u8>> {
-    let mut last = None;
-    for &resolver in resolvers {
-        let deadline = Instant::now() + RESOLVER_TIMEOUT;
-        let result = match timeout_at(deadline, over_udp(query, resolver)).await {
-            Ok(Ok(answer)) if truncated(&answer) => {
-                timeout_at(Instant::now() + RESOLVER_TIMEOUT, over_tcp(query, resolver))
-                    .await
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out over TCP")))
+/// Asks the resolvers in order, the next one too each time one hasn't answered within `STAGGER`
+/// (at once when one fails), and gives the first answer that is of use. Those asked before it that
+/// haven't answered yet are asked last for a while. An answer that says the resolver failed
+/// (`SERVFAIL`, `REFUSED`) is given only if no other comes.
+pub async fn resolve(query: &[u8], resolvers: &Resolvers) -> anyhow::Result<Vec<u8>> {
+    let query: Arc<[u8]> = query.into();
+    let mut order = resolvers.in_order().into_iter();
+    let mut asking = JoinSet::new();
+    let mut pending = Vec::new();
+    let (mut last, mut failed_answer) = (None, None);
+    let mut ask_next = |asking: &mut JoinSet<_>, pending: &mut Vec<SocketAddr>| {
+        let resolver = order.next()?;
+        let query = query.clone();
+        pending.push(resolver);
+        asking.spawn(async move { (resolver, ask(&query, resolver).await) });
+        Some(())
+    };
+    let mut more = ask_next(&mut asking, &mut pending).is_some();
+    loop {
+        let stagger = sleep(STAGGER);
+        tokio::select! {
+            joined = asking.join_next() => {
+                let Some(joined) = joined else { break };
+                let (resolver, result) = joined.context("a resolver's task")?;
+                pending.retain(|asked| *asked != resolver);
+                match result {
+                    Ok(answer) if !failure(&answer) => {
+                        for slow in pending {
+                            resolvers.set_back(slow);
+                        }
+                        resolvers.answered(resolver);
+                        return Ok(answer);
+                    }
+                    Ok(answer) => failed_answer = Some(answer),
+                    Err(e) => {
+                        resolvers.set_back(resolver);
+                        last = Some(e.context(resolver));
+                    }
+                }
+                if more {
+                    more = ask_next(&mut asking, &mut pending).is_some();
+                }
             }
-            Ok(result) => result,
-            Err(_) => Err(anyhow::anyhow!("timed out")),
-        };
-        match result {
-            Ok(answer) => return Ok(answer),
-            Err(e) => last = Some(e.context(resolver)),
+            () = stagger, if more => more = ask_next(&mut asking, &mut pending).is_some(),
         }
     }
-    Err(last.unwrap_or_else(|| anyhow::anyhow!("no resolvers")))
+    if let Some(answer) = failed_answer {
+        return Ok(answer);
+    }
+    let error = last.unwrap_or_else(|| anyhow::anyhow!("no resolvers"));
+    resolvers.unanswered(format!("{error:#}"));
+    Err(error)
+}
+
+/// One resolver, over UDP, and again over TCP if the answer was cut short.
+async fn ask(query: &[u8], resolver: SocketAddr) -> anyhow::Result<Vec<u8>> {
+    match timeout(RESOLVER_TIMEOUT, over_udp(query, resolver)).await {
+        Ok(Ok(answer)) if truncated(&answer) => {
+            timeout(RESOLVER_TIMEOUT, over_tcp(query, resolver))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out over TCP")))
+        }
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!("timed out")),
+    }
+}
+
+/// `SERVFAIL` or `REFUSED`: the resolver couldn't or wouldn't answer, and another may.
+fn failure(answer: &[u8]) -> bool {
+    answer
+        .get(3)
+        .is_some_and(|flags| matches!(flags & 0x0f, 2 | 5))
 }
 
 /// The TC bit: the answer did not fit in a datagram.
@@ -421,15 +631,126 @@ mod tests {
     async fn the_next_resolver_answers_when_one_is_silent() {
         let (_silent, silent) = silent().await;
         let good = resolver(false).await;
-        let answer = resolve(&query(), &[silent, good]).await.unwrap();
+        let resolvers = fixed(&[silent, good]);
+        let asked = std::time::Instant::now();
+        let answer = resolve(&query(), &resolvers).await.unwrap();
         assert_eq!(answer[..2], query()[..2]);
         assert_eq!(answer[2] & 0x80, 0x80);
         assert_eq!(answer.len(), query().len());
+        // Without waiting out the silent one's 2 s.
+        assert!(
+            asked.elapsed() < Duration::from_millis(600),
+            "{:?}",
+            asked.elapsed()
+        );
+        // It is asked last now, so the next query doesn't wait for it at all.
+        assert_eq!(resolvers.in_order(), [good, silent]);
+        let asked = std::time::Instant::now();
+        resolve(&query(), &resolvers).await.unwrap();
+        assert!(asked.elapsed() < STAGGER, "{:?}", asked.elapsed());
+    }
+
+    /// Resolvers that `resolv.conf` doesn't name, which follow no file.
+    fn fixed(named: &[SocketAddr]) -> Resolvers {
+        Resolvers::of(
+            Path::new("/nonexistent/resolv.conf"),
+            53,
+            named.to_vec(),
+            |_| {},
+        )
+    }
+
+    /// A resolver that answers every query with `SERVFAIL`.
+    async fn failing() -> SocketAddr {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0; 512];
+            while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+                let mut answer = buf[..len].to_vec();
+                answer[2] |= 0x80;
+                answer[3] = (answer[3] & 0xf0) | 2;
+                socket.send_to(&answer, from).await.unwrap();
+            }
+        });
+        addr
+    }
+
+    /// A port that nobody listens on: a query there fails at once.
+    async fn refusing() -> SocketAddr {
+        UdpSocket::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_says_the_resolver_failed_gives_way_to_another() {
+        let answer = resolve(&query(), &fixed(&[failing().await, resolver(false).await]))
+            .await
+            .unwrap();
+        assert_eq!(answer[3] & 0x0f, 0);
+        // When it is the only answer, it is given.
+        let answer = resolve(&query(), &fixed(&[failing().await, refusing().await]))
+            .await
+            .unwrap();
+        assert_eq!(answer[3] & 0x0f, 2);
+    }
+
+    #[tokio::test]
+    async fn no_resolver_answering_is_reported_until_one_does() {
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let (dead, good) = (refusing().await, resolver(false).await);
+        let path = std::env::temp_dir().join(format!("taillightd-report-{}", std::process::id()));
+        let told = reports.clone();
+        let resolvers = Resolvers::of(&path, 53, vec![dead], move |problem| {
+            told.lock().unwrap().push(problem);
+        });
+        assert!(resolve(&query(), &resolvers).await.is_err());
+        assert!(resolve(&query(), &resolvers).await.is_err());
+        resolvers.lock().named = vec![dead, good];
+        resolve(&query(), &resolvers).await.unwrap();
+        let reports = reports.lock().unwrap();
+        assert_eq!(reports.len(), 2, "{reports:?}");
+        assert!(
+            reports[0]
+                .as_deref()
+                .is_some_and(|problem| problem.starts_with("no resolver answers")),
+            "{reports:?}"
+        );
+        assert_eq!(reports[1], None);
+    }
+
+    #[tokio::test]
+    async fn a_changed_resolv_conf_is_followed() {
+        let good = resolver(false).await;
+        let dir = std::env::temp_dir().join(format!("taillightd-follow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("resolv.conf");
+        // Documentation's address: nothing answers there.
+        std::fs::write(&path, "nameserver 192.0.2.1\n").unwrap();
+        let resolvers = Resolvers::new(&path, good.port(), |_| {}).unwrap();
+        std::fs::write(&path, "nameserver 127.0.0.1\nnameserver 192.0.2.1\n").unwrap();
+        sleep(LOOK_EVERY).await;
+        let asked = std::time::Instant::now();
+        resolve(&query(), &resolvers).await.unwrap();
+        assert!(asked.elapsed() < STAGGER, "{:?}", asked.elapsed());
+        assert_eq!(resolvers.named()[0], good);
+
+        // A file that can't be read leaves the resolvers it named last.
+        std::fs::remove_file(&path).unwrap();
+        sleep(LOOK_EVERY).await;
+        resolve(&query(), &resolvers).await.unwrap();
+        assert_eq!(resolvers.named()[0], good);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
     async fn a_cut_answer_is_asked_again_over_tcp() {
-        let answer = resolve(&query(), &[resolver(true).await]).await.unwrap();
+        let answer = resolve(&query(), &fixed(&[resolver(true).await]))
+            .await
+            .unwrap();
         assert!(answer.ends_with(b"full"));
     }
 
@@ -489,7 +810,7 @@ mod tests {
     async fn http(access: bool, request: Vec<u8>) -> Vec<u8> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let resolvers: Arc<[SocketAddr]> = [resolver(false).await].into();
+        let resolvers = Arc::new(fixed(&[resolver(false).await]));
         tokio::spawn(serve(
             listener,
             resolvers,
@@ -507,7 +828,7 @@ mod tests {
     async fn server(limits: Limits) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let resolvers: Arc<[SocketAddr]> = [resolver(false).await].into();
+        let resolvers = Arc::new(fixed(&[resolver(false).await]));
         tokio::spawn(serve(listener, resolvers, Arc::new(Allow(true)), limits));
         addr
     }
@@ -595,7 +916,7 @@ mod tests {
         }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let task_addr = listener.local_addr().unwrap();
-        let resolvers: Arc<[SocketAddr]> = [resolver(false).await].into();
+        let resolvers = Arc::new(fixed(&[resolver(false).await]));
         let limits = Limits {
             read_timeout: Duration::from_secs(60),
             ..SHORT
@@ -688,9 +1009,9 @@ mod tests {
              nameserver 2001:db8::53\nnameserver fe80::1%eth0\noptions edns0\n",
         )
         .unwrap();
-        let resolvers = resolvers_in(&path).unwrap();
+        let resolvers = resolvers_in(&path, 53).unwrap();
         std::fs::write(&path, "search example.com\n").unwrap();
-        assert!(resolvers_in(&path).is_err());
+        assert!(resolvers_in(&path, 53).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(
             resolvers,
