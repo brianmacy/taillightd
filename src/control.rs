@@ -53,6 +53,11 @@ pub enum Request {
         peer: IpAddr,
         user: String,
     },
+    /// Which device has this address: answered with its IPv4 address in the tailnet, or `null`
+    /// when it isn't known.
+    Device {
+        peer: IpAddr,
+    },
     /// Says when a login that was allowed no longer is: one [`Verdict::No`]. With `keep_alive`, a
     /// [`Verdict::Still`] each time a check finds that it still is.
     SshWatch {
@@ -364,6 +369,16 @@ impl Daemon {
         status
     }
 
+    /// The device that has `peer`, by its IPv4 address in the tailnet.
+    async fn device_of(&self, peer: IpAddr) -> Option<IpAddr> {
+        let device = self.current_device()?;
+        let node = timeout(ANSWER, device.peer_by_tailnet_ip(peer))
+            .await
+            .ok()?
+            .ok()??;
+        Some(node.tailnet_address.ipv4.addr().into())
+    }
+
     /// The rules' answer now. The outer `None` means that the node doesn't know the tailnet yet.
     async fn rules(&self, peer: IpAddr, user: &str) -> anyhow::Result<Option<Option<Allowed>>> {
         let Some(device) = self.current_device() else {
@@ -633,6 +648,7 @@ async fn answer(conn: UnixStream, daemon: &Daemon) -> anyhow::Result<()> {
                 tracing::info!(%peer, ?user, ?verdict, "SSH");
                 send(&mut out, &verdict).await
             }
+            Request::Device { peer } => send(&mut out, &daemon.device_of(peer).await).await,
             Request::SshWatch {
                 peer,
                 user,
@@ -705,6 +721,15 @@ impl Client {
             None => Ok(None),
         }
     }
+}
+
+/// The device that has `peer`, as [`Request::Device`]; `None` also when the daemon can't say.
+pub async fn device(socket: &Path, peer: IpAddr) -> Option<IpAddr> {
+    let ask = async {
+        let mut client = Client::ask(socket, &Request::Device { peer }).await?;
+        client.next::<Option<IpAddr>>().await
+    };
+    timeout(ANSWER, ask).await.ok()?.ok()?.flatten()
 }
 
 pub async fn status(socket: &Path) -> anyhow::Result<Status> {

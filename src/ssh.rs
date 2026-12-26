@@ -27,7 +27,7 @@ use tokio::{
     process::{Child, Command},
     sync::{Semaphore, watch},
     task::JoinSet,
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 
 use crate::{
@@ -44,8 +44,10 @@ const CONNECTIONS: usize = 64;
 const PER_PEER: usize = 8;
 /// Sessions at once in one connection, OpenSSH's `MaxSessions`.
 const SESSIONS: usize = 10;
-/// How long a client may take to log in and start its first session.
+/// How long a client may take to log in and start its first session, a check included.
 const LOGIN: Duration = Duration::from_secs(60);
+/// How long a connection whose login was refused has to end by itself, with the sessions' last words.
+const LAST_WORDS: Duration = Duration::from_secs(2);
 /// How long sessions live on without the daemon, such as while it restarts for an update that somebody
 /// installs in one.
 const WITHOUT_DAEMON: Duration = Duration::from_secs(60);
@@ -101,12 +103,20 @@ pub async fn run(config: &Config) -> anyhow::Result<()> {
     let addresses = tailnet_addresses(&settings.socket).await;
     let server = Arc::new(server_config(host_key(config, ssh)?));
     let places = Arc::new(Semaphore::new(CONNECTIONS));
+    // One count for each device, over both of its addresses.
+    let peers = Arc::new(Peers::default());
     let mut listeners = JoinSet::new();
     for ip in addresses {
         let listener = listen((ip, ssh.port).into()).await;
         tracing::info!(%ip, port = ssh.port, "waiting for SSH connections");
-        let (settings, server, places) = (settings.clone(), server.clone(), places.clone());
-        listeners.spawn(accept(listener, settings, server, places));
+        let (settings, server) = (settings.clone(), server.clone());
+        listeners.spawn(accept(
+            listener,
+            settings,
+            server,
+            places.clone(),
+            peers.clone(),
+        ));
     }
     match listeners.join_next().await {
         Some(result) => result?,
@@ -174,8 +184,8 @@ async fn accept(
     settings: Arc<Settings>,
     server: Arc<russh::server::Config>,
     places: Arc<Semaphore>,
+    peers: Arc<Peers>,
 ) -> anyhow::Result<()> {
-    let peers = Arc::new(Peers::default());
     loop {
         let place = places.clone().acquire_owned().await?;
         let (conn, peer) = match listener.accept().await {
@@ -187,12 +197,14 @@ async fn accept(
                 continue;
             }
         };
-        let Some(peer_place) = peers.enter(peer.ip(), PER_PEER) else {
-            tracing::debug!(%peer, "too many SSH connections from one device");
-            continue;
-        };
-        let (settings, server) = (settings.clone(), server.clone());
+        let (settings, server, peers) = (settings.clone(), server.clone(), peers.clone());
         tokio::spawn(async move {
+            // A device's addresses are counted together; one the daemon can't place, on its own.
+            let device = control::device(&settings.socket, peer.ip()).await;
+            let Some(peer_place) = peers.enter(device.unwrap_or(peer.ip()), PER_PEER) else {
+                tracing::debug!(%peer, "too many SSH connections from one device");
+                return;
+            };
             if let Err(e) = connection(conn, peer, settings, server).await {
                 tracing::debug!(%peer, error = format!("{e:#}"), "an SSH connection ended");
             }
@@ -207,9 +219,10 @@ async fn connection(
     settings: Arc<Settings>,
     server: Arc<russh::server::Config>,
 ) -> anyhow::Result<()> {
-    let (login, _) = watch::channel(None);
+    let (login, mut told) = watch::channel(None);
     let (started, mut sessions) = watch::channel(false);
     let wait = settings.login;
+    let deadline = Instant::now() + wait;
     let handler = Connection {
         peer,
         own: conn.local_addr()?,
@@ -230,7 +243,30 @@ async fn connection(
             result.context("the client did not log in and start a session in time")?.ok();
         }
     }
-    running.await
+    // It keeps its place while its login is allowed: a check is done by `deadline`, and a login
+    // refused, at first or later, ends the connection, not only its sessions.
+    let refused = async {
+        let decided =
+            |login: &Option<Login>| matches!(login, Some(Login::Allowed(_) | Login::Refused(_)));
+        let ended = match timeout_at(deadline, told.wait_for(decided)).await {
+            Err(_) => return "the login was not allowed in time",
+            Ok(decided) => decided.is_err(),
+        };
+        let refused = |login: &Option<Login>| matches!(login, Some(Login::Refused(_)));
+        if ended || told.wait_for(refused).await.is_err() {
+            // The connection has ended.
+            return std::future::pending().await;
+        }
+        "the login was refused"
+    };
+    let why = tokio::select! {
+        result = &mut running => return result,
+        why = refused => why,
+    };
+    match timeout(LAST_WORDS, running).await {
+        Ok(result) => result,
+        Err(_) => bail!("{why}"),
+    }
 }
 
 /// Where a login stands. It changes while the connection lasts.
@@ -895,25 +931,47 @@ mod tests {
     /// An SSH server on this host's loopback, with the test daemon, that clients must log in to within
     /// `login`.
     async fn serving(dir: &Path, login: Duration) -> SocketAddr {
+        let (at, allow) = serving_on(dir, login, &["127.0.0.1:0"]).await;
+        tokio::spawn(async move {
+            let _allow = allow;
+            std::future::pending::<()>().await;
+        });
+        at[0]
+    }
+
+    /// As [`serving`], at each of `addresses`, as on a node's two; and what lets logins go on.
+    async fn serving_on(
+        dir: &Path,
+        login: Duration,
+        addresses: &[&str],
+    ) -> (Vec<SocketAddr>, watch::Sender<bool>) {
         let socket = dir.join("control.sock");
         let (allow, allowed) = watch::channel(true);
-        tokio::spawn(async move {
-            daemon(control::listen(&socket).unwrap(), allowed).await;
-            drop(allow);
-        });
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let settings = Settings {
-            socket: dir.join("control.sock"),
+        tokio::spawn(daemon(control::listen(&socket).unwrap(), allowed));
+        let settings = Arc::new(Settings {
+            socket,
             sftp_server: None,
             without_daemon: WITHOUT_DAEMON,
             login,
-        };
+        });
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let server = Arc::new(server_config(key));
         let places = Arc::new(Semaphore::new(CONNECTIONS));
-        tokio::spawn(accept(listener, Arc::new(settings), server, places));
-        addr
+        let peers = Arc::new(Peers::default());
+        let mut at = Vec::new();
+        for address in addresses {
+            let listener = TcpListener::bind(address).await.unwrap();
+            at.push(listener.local_addr().unwrap());
+            let (settings, server) = (settings.clone(), server.clone());
+            tokio::spawn(accept(
+                listener,
+                settings,
+                server,
+                places.clone(),
+                peers.clone(),
+            ));
+        }
+        (at, allow)
     }
 
     /// Whether the server closes the connection within `wait`, after its greeting.
@@ -944,6 +1002,75 @@ mod tests {
         sleep(Duration::from_millis(100)).await;
         let mut again = TcpStream::connect(addr).await.unwrap();
         assert!(!closed(&mut again, Duration::from_millis(300)).await);
+    }
+
+    /// A device's two addresses share its few places.
+    #[tokio::test]
+    async fn one_device_holds_only_a_few_connections_over_both_addresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (at, _allow) = serving_on(dir.path(), LOGIN, &["127.0.0.1:0", "[::1]:0"]).await;
+        let mut held = Vec::new();
+        for i in 0..PER_PEER {
+            held.push(TcpStream::connect(at[i % 2]).await.unwrap());
+        }
+        for addr in &at {
+            let mut one_more = TcpStream::connect(addr).await.unwrap();
+            assert!(
+                closed(&mut one_more, Duration::from_secs(2)).await,
+                "{addr}"
+            );
+        }
+        assert!(!closed(&mut held[0], Duration::from_millis(300)).await);
+    }
+
+    /// A client logged in as `user`, with a session open.
+    async fn logged_in(
+        addr: SocketAddr,
+        user: &str,
+    ) -> (russh::client::Handle<Trusting>, Channel<russh::client::Msg>) {
+        let config = Arc::new(russh::client::Config::default());
+        let mut client = russh::client::connect(config, addr, Trusting)
+            .await
+            .unwrap();
+        assert!(client.authenticate_none(user).await.unwrap().success());
+        let channel = client.channel_open_session().await.unwrap();
+        (client, channel)
+    }
+
+    /// Whether the server lets `client` go within `within`.
+    async fn gone(client: &russh::client::Handle<Trusting>, within: Duration) -> bool {
+        let start = Instant::now();
+        while !client.is_closed() {
+            if start.elapsed() > within {
+                return false;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        true
+    }
+
+    /// A connection keeps its place only while its login is allowed: one still waiting for a check
+    /// at the end of `login`, or refused later, is closed, sessions or not.
+    #[tokio::test]
+    async fn a_login_not_allowed_lets_its_connection_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let login = Duration::from_millis(500);
+        let (at, allow) = serving_on(dir.path(), login, &["127.0.0.1:0"]).await;
+        let (waiting, _channel) = logged_in(at[0], "waits").await;
+        assert!(
+            gone(&waiting, Duration::from_secs(3)).await,
+            "a check nobody did keeps its place"
+        );
+        let (allowed, _channel) = logged_in(at[0], "root").await;
+        assert!(
+            !gone(&allowed, login * 2).await,
+            "an allowed login was let go"
+        );
+        allow.send_replace(false);
+        assert!(
+            gone(&allowed, LAST_WORDS + Duration::from_secs(2)).await,
+            "a revoked login keeps its place"
+        );
     }
 
     struct Trusting;
@@ -1070,7 +1197,8 @@ mod tests {
         assert_eq!(watching.await.unwrap(), "revoked");
     }
 
-    /// A daemon that lets everybody in as root, and `late` only after a sign-in, until it is told to stop.
+    /// A daemon that lets everybody in as root, and `late` only after a sign-in, until it is told to
+    /// stop. `waits` never gets an answer but to wait. All loopback addresses are one device.
     async fn daemon(listener: tokio::net::UnixListener, mut allowed: watch::Receiver<bool>) {
         use tokio::io::{AsyncBufReadExt, BufReader};
         loop {
@@ -1089,7 +1217,22 @@ mod tests {
                     reason: reason.into(),
                 };
                 let request = serde_json::from_str(&line.unwrap()).unwrap();
+                let wait = || Verdict::Wait {
+                    message: "open https://example.com/a/2".into(),
+                };
                 let answers = match request {
+                    Request::Device { .. } => {
+                        let device: Option<IpAddr> = Some("100.64.0.7".parse().unwrap());
+                        let line = serde_json::to_string(&device).unwrap() + "\n";
+                        out.write_all(line.as_bytes()).await.unwrap();
+                        return;
+                    }
+                    Request::Ssh { user, .. } if user == "waits" => {
+                        let line = serde_json::to_string(&wait()).unwrap() + "\n";
+                        out.write_all(line.as_bytes()).await.unwrap();
+                        // Never more, and never gone.
+                        return std::future::pending().await;
+                    }
                     Request::Ssh { user, .. } if user == "stranger" => vec![no("strangers")],
                     Request::Ssh { user, .. } if user == "late" => vec![
                         Verdict::Wait {
@@ -1174,7 +1317,8 @@ mod tests {
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let server = Arc::new(server_config(key));
         let places = Arc::new(Semaphore::new(CONNECTIONS));
-        tokio::spawn(accept(listener, Arc::new(settings), server, places));
+        let peers = Arc::new(Peers::default());
+        tokio::spawn(accept(listener, Arc::new(settings), server, places, peers));
         let client = Client { port };
 
         // A command: its output, errors, input and status, in a login environment.

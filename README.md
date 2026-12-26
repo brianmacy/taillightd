@@ -161,8 +161,9 @@ sudo systemctl restart taillightd && sudo systemctl enable --now taillightd-ssh
 - Rules with `"action": "check"` work: the user gets a link to sign in again.
 - Sessions end within a few seconds when the policy no longer allows them, and within a minute when taillightd
   can't check them any more, as when it keeps restarting without the tailnet's rules.
-- One device may hold 8 of the 64 connections at once, and a connection that hasn't logged in and started a
-  session within a minute is closed, so nobody can keep the others out.
+- One device may hold 8 of the 64 connections at once, over both of its addresses. A connection is closed when it
+  hasn't logged in, been allowed (a check done) and started a session within a minute, or when its login is
+  refused later, so nobody can keep the others out.
 - It offers shells, commands, `scp` and `sftp` (which needs `openssh-sftp-server`; it finds the server where Debian,
   Alpine, Fedora, Arch and Gentoo keep it, or where `sftp_server` says). It refuses port, agent and X11
   forwarding, does not pass on the client's environment variables, and refuses rules that want sessions recorded,
