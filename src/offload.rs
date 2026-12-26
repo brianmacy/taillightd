@@ -29,6 +29,8 @@ const TCP: u8 = 6;
 const FIN: u8 = 0x01;
 const PSH: u8 = 0x08;
 const ACK: u8 = 0x10;
+/// Don't Fragment, in the IPv4 header's sixth byte.
+const DF: u8 = 0x40;
 const CWR: u8 = 0x80;
 
 /// `struct virtio_net_hdr`, in the machine's byte order, which TUN uses unless told otherwise.
@@ -492,7 +494,7 @@ fn bucket(packet: &[u8], l4: usize) -> usize {
             return 0;
         }
     }
-    let addresses = if l4 == 20 { 12..20 } else { 8..40 };
+    let addresses = addresses(packet);
     let hash = KEY
         .get_or_init(std::hash::RandomState::new)
         .hash_one((&packet[addresses], &packet[l4..l4 + 4]));
@@ -511,7 +513,11 @@ struct Segment {
 impl Segment {
     fn of(packet: &[u8]) -> Option<Self> {
         let l4 = Self::flow_of(packet)?;
-        if packet.first()? >> 4 == 4 {
+        if packet[0] >> 4 == 4 {
+            // Options are left alone.
+            if l4 != 20 {
+                return None;
+            }
             let total = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
             // Fragments (MF set, or an offset) are left alone.
             if total != packet.len() || u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0 {
@@ -538,10 +544,13 @@ impl Segment {
         })
     }
 
-    /// Where TCP starts, if this is TCP right after an IP header without options.
+    /// Where TCP starts, if this is TCP right after the IP header: one with options too, which is
+    /// never joined but must not overtake its flow's segments either.
     fn flow_of(packet: &[u8]) -> Option<usize> {
         let l4 = match packet.first()? >> 4 {
-            4 if packet[0] & 0x0f == 5 && packet.get(9) == Some(&TCP) => 20,
+            4 if packet[0] & 0x0f >= 5 && packet.get(9) == Some(&TCP) => {
+                usize::from(packet[0] & 0x0f) * 4
+            }
             6 if packet.get(6) == Some(&TCP) => 40,
             _ => return None,
         };
@@ -578,10 +587,16 @@ impl Group {
             return false;
         }
         let ip_same = if self.l4 == 20 {
+            // The kernel numbers the packets it cuts the joined one into from the first's ID up:
+            // the next one's, unless DF makes the IDs mean nothing (RFC 6864).
+            let id = |packet: &[u8]| u16::from_be_bytes([packet[4], packet[5]]);
+            let numbered =
+                first[6] & DF != 0 || id(packet) == id(first).wrapping_add(self.count as u16);
             // Version, TOS; flags; TTL and protocol.
             first[..2] == packet[..2]
                 && first[6..7] == packet[6..7]
                 && first[8..10] == packet[8..10]
+                && numbered
         } else {
             // Version, traffic class and flow label; next header and hop limit.
             first[..4] == packet[..4] && first[6..8] == packet[6..8]
@@ -600,12 +615,15 @@ impl Group {
 fn same_flow(first: &[u8], l4: usize, packet: &[u8], packet_l4: usize) -> bool {
     #[cfg(test)]
     tests::COMPARED.set(tests::COMPARED.get() + 1);
-    let addresses = if l4 == 20 { 12..20 } else { 8..40 };
     // The ports first: they tell most flows apart, in one word.
-    l4 == packet_l4
-        && first[l4..l4 + 4] == packet[l4..l4 + 4]
+    first[l4..l4 + 4] == packet[packet_l4..packet_l4 + 4]
         && first[0] >> 4 == packet[0] >> 4
-        && first[addresses.clone()] == packet[addresses]
+        && first[addresses(first)] == packet[addresses(packet)]
+}
+
+/// Where the addresses of an IP packet are.
+fn addresses(packet: &[u8]) -> std::ops::Range<usize> {
+    if packet[0] >> 4 == 4 { 12..20 } else { 8..40 }
 }
 
 /// Gives a joined packet its lengths, and the header that tells the kernel how to cut it again.
@@ -1049,6 +1067,46 @@ mod tests {
             .collect();
         // A shorter segment ends its packet; the next one starts another.
         assert_eq!(sizes, [(100, 250), (100, 200), (0, 100)]);
+    }
+
+    /// A packet of a flow with IPv4 options is never joined, and its flow's later segments don't
+    /// overtake it; without DF, only segments numbered one after another are joined, as the kernel
+    /// numbers the packets it cuts the joined one into.
+    #[test]
+    fn ip_options_and_numbers_are_kept() {
+        let with_options = |seq, payload: &[u8]| {
+            let mut p = segment(false, seq, payload, ACK);
+            p.splice(20..20, [1, 1, 1, 0]);
+            p[0] = 0x46;
+            let total = p.len() as u16;
+            p[2..4].copy_from_slice(&total.to_be_bytes());
+            ipv4_checksum(&mut p);
+            p
+        };
+        let a = segment(false, 1, &data(100), ACK);
+        let ack = with_options(101, &[]);
+        let b = segment(false, 101, &data(100), ACK);
+        let out = joined(vec![a.clone(), ack.clone(), b.clone()]);
+        assert_eq!(
+            out.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>(),
+            [a, ack, b]
+        );
+
+        let numbered = |seq, id: u16| {
+            let mut p = segment(false, seq, &data(100), ACK);
+            p[4..6].copy_from_slice(&id.to_be_bytes());
+            p[6] = 0;
+            ipv4_checksum(&mut p);
+            p
+        };
+        let out = joined(vec![numbered(1, 7), numbered(101, 9)]);
+        assert_eq!(out.len(), 2, "IDs 7 and 9 joined");
+        let out = joined(vec![
+            numbered(1, 0xffff),
+            numbered(101, 0),
+            numbered(201, 1),
+        ]);
+        assert_eq!(out.len(), 1, "IDs one after another not joined");
     }
 
     /// Joining copies no payload and allocates nothing once `Writes` has room: each later part is
