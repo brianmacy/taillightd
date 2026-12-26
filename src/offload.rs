@@ -15,6 +15,9 @@ pub const MAX_PACKET: usize = 65535;
 /// The most segments that one packet from the kernel is cut into, for a segment size of 536
 /// bytes, the least that TCP assumes. A smaller one still works, with more.
 pub const MOST_SEGMENTS: usize = MAX_PACKET.div_ceil(536);
+/// The least segment size Linux sends with (`TCP_MIN_SND_MSS`): a smaller one is no TCP packet
+/// of the kernel's, and would be cut into up to 65,535 segments, each a buffer of the tunnel's.
+const LEAST_MSS: usize = 48;
 
 const NEEDS_CSUM: u8 = 1;
 const GSO_NONE: u8 = 0;
@@ -193,7 +196,7 @@ fn split_tcp<B: Buffers>(
     }
     let hdrs = l4 + usize::from(packet[l4 + 12] >> 4) * 4;
     let mss = usize::from(hdr.gso_size);
-    if hdrs < l4 + 20 || hdrs > packet.len() || mss == 0 {
+    if hdrs < l4 + 20 || hdrs > packet.len() || mss < LEAST_MSS {
         return Err(Malformed("a bad TCP header or segment size"));
     }
     let seq = u32::from_be_bytes(packet[l4 + 4..l4 + 8].try_into().unwrap());
@@ -1280,6 +1283,15 @@ mod tests {
                 gso_size: 0,
                 ..tcp4
             },
+            // At most 1,366 segments from one read, not 65,535.
+            VnetHdr {
+                gso_size: 1,
+                ..tcp4
+            },
+            VnetHdr {
+                gso_size: LEAST_MSS as u16 - 1,
+                ..tcp4
+            },
             VnetHdr {
                 csum_start: 24,
                 ..tcp4
@@ -1298,6 +1310,13 @@ mod tests {
         };
         assert!(split(none, &packet, &mut Fresh, &mut out).is_err());
         assert!(out.is_empty());
+        let least = VnetHdr {
+            gso_size: LEAST_MSS as u16,
+            ..tcp4
+        };
+        split(least, &packet, &mut Fresh, &mut out).unwrap();
+        assert_eq!(out.len(), 3000_usize.div_ceil(LEAST_MSS));
+        out.clear();
         split(
             VnetHdr {
                 gso_type: GSO_TCPV4 | GSO_ECN,
