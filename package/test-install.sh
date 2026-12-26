@@ -42,6 +42,17 @@ if sudo taillightd run /tmp/other.yaml 2>/tmp/second; then
     exit 1
 fi
 grep -q "already runs" /tmp/second
+# One started by hand keeps its lock and socket while the service fails to start beside it.
+sudo systemctl stop taillightd
+sudo sh -c 'taillightd run >/tmp/by-hand 2>&1' &
+for _ in {1..30}; do sudo taillightd status >/dev/null 2>&1 && break; sleep 1; done
+sudo systemctl start taillightd || true
+sleep 3
+sudo taillightd status >/dev/null
+[[ -S /run/taillightd/control.sock && -e /run/taillightd/taillightd.lock ]]
+sudo pkill -f 'taillightd run$'
+for _ in {1..10}; do pgrep -f 'taillightd run$' >/dev/null || break; sleep 1; done
+sudo systemctl restart taillightd
 systemd-analyze security taillightd --no-pager | tail -1
 # Without `ssh` in the settings, its service has nothing to do.
 sudo systemctl start taillightd-ssh

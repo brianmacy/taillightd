@@ -20,6 +20,9 @@ StateDirectory=taillightd
 # For `taillightd status` and the SSH service.
 RuntimeDirectory=taillightd
 RuntimeDirectoryMode=0700
+# Kept when the service stops: a start that fails beside a `taillightd run` started by hand would
+# otherwise take that one's lock file and control socket away.
+RuntimeDirectoryPreserve=yes
 StateDirectoryMode=0700
 ConfigurationDirectory=taillightd
 # It needs root for the TUN device, nftables and the forwarding sysctls, and nothing else.
