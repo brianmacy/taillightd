@@ -548,6 +548,19 @@ async fn ask_control(device: &Device, url: &url::Url) -> SshAction {
 }
 
 /// Opens the socket. One that is left from an earlier run is replaced.
+/// `text` as it may go to a terminal: names, operating systems and problems come from other devices,
+/// and a control character or a change of writing direction in them would act on the terminal or
+/// make the lines say what they don't.
+pub fn shown(text: &str) -> String {
+    let acts = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    text.chars()
+        .map(|c| if acts(c) { '?' } else { c })
+        .collect()
+}
+
 pub fn listen(path: &Path) -> anyhow::Result<UnixListener> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -788,7 +801,11 @@ impl Status {
             }));
         }
         lines.push(String::new());
-        lines.join("\n")
+        lines
+            .iter()
+            .map(|line| shown(line))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn exit_node_text(&self) -> String {
@@ -1023,6 +1040,23 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("not signed"), "{text}");
+
+        // A name that would act on the terminal is shown harmless.
+        let status = Status {
+            peers: vec![Peer {
+                name: "evil\u{1b}]0;owned\u{7}\u{202e}gpj".into(),
+                os: "linux\r\n".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let text = status.text();
+        assert!(text.contains("evil?]0;owned??gpj"), "{text:?}");
+        assert!(text.contains("linux??"), "{text:?}");
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
 
         let locked_out = TailnetLockState {
             locked_out: true,

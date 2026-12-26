@@ -136,7 +136,8 @@ fn main() -> anyhow::Result<()> {
             let target = target.unwrap_or_default();
             let (name, address, path) = cli::resolve(&status, &target)?;
             let path = path.unwrap_or_else(|| "no path yet".into());
-            println!("pinging {name} ({address}), {path}");
+            let name = control::shown(&name);
+            println!("pinging {name} ({address}), {}", control::shown(&path));
             let ran = cli::ping(address, 3)?;
             if !ran.success() {
                 bail!("{name} did not answer");
