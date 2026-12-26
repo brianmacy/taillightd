@@ -65,8 +65,24 @@ Each of these is a rule of taillightd's own table. Leaving one out has the effec
    `fd7a:115c:a1e0::/48`) or sent to the node's addresses. Otherwise the host's neighbours can pass
    for tailnet devices. This is what keeps a CGNAT network on another interface from working, so a
    host that needs one may narrow these to the node's own addresses, knowing the risk.
-8. **Connection tracking** for what clients forward: drop `ct state invalid` from the tunnel, and new
-   TCP connections from it that don't start with a SYN.
+8. **Connection tracking** for what clients forward: drop `ct state invalid` from the tunnel. A TCP
+   packet from the tunnel that conntrack takes as `new` but that isn't a SYN belongs to a connection
+   this host doesn't know: one the client opened through another exit node before it switched to
+   this one, or one that went through this host before a reboot emptied conntrack. Such a connection
+   can't go on, as the server would see another address. Answer it with a reset
+   (`tcp flags & (fin | syn | rst | ack) != syn ct state new reject with tcp reset`), and drop those
+   that carry SYN or RST. Without the reset, the client's connections stall until it gives up on them:
+   about 20 s for DNS over HTTPS on macOS, so that no new name resolves meanwhile. Put the reset
+   after the drops of points 4 and 5, so that nothing answers in the name of an address clients
+   must not reach, but ahead of the accept for offered routes. taillightd's table sends at most 50
+   resets a second to each client, after a first 200, and drops the rest, so that no client makes
+   the host send many.
+
+   This needs conntrack's loose pickup (`net.netfilter.nf_conntrack_tcp_loose = 1`, the kernel's
+   default). With it off, conntrack takes these packets as `invalid`, as it does out-of-window
+   segments of the connections it knows, which a reset would end: so they stay dropped, the client's
+   connections hang as before, and taillightd warns at start-up. Clients that switch to Go's
+   `tailscaled` as their exit node then hang the same way (in the bench, 3 of 3 times).
 9. **MSS clamping** of forwarded TCP SYNs to the route's MTU, both ways, if `clamp_mss: true`. Without
    it, some sites stall for clients behind a smaller MTU.
 10. **SSH**, if `ssh` is set: redirect TCP port 22 sent to the node's addresses from the tunnel to

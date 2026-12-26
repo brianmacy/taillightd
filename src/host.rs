@@ -160,6 +160,16 @@ pub fn forwarding_off() -> Vec<&'static str> {
 
 const IPV6_FORWARDING: &str = "/proc/sys/net/ipv6/conf/all/forwarding";
 
+const LOOSE_PICKUP: &str = "/proc/sys/net/netfilter/nf_conntrack_tcp_loose";
+
+/// Whether conntrack takes up a TCP connection it meets in the middle as `new`
+/// (`net.netfilter.nf_conntrack_tcp_loose`, the kernel's default). Off, it takes such packets as
+/// `invalid`, as it does out-of-window segments of the connections it knows, so the firewall can't
+/// answer them with a reset (#32). Unknown, before conntrack is loaded, counts as on.
+pub fn loose_pickup() -> bool {
+    std::fs::read_to_string(LOOSE_PICKUP).map_or(true, |value| value.trim() != "0")
+}
+
 const FORWARDING: [&str; 2] = ["/proc/sys/net/ipv4/ip_forward", IPV6_FORWARDING];
 
 /// Turn on forwarding, which an exit node needs. Go only warns when it is off; this machine

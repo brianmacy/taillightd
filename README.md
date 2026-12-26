@@ -25,6 +25,11 @@ tailnet. What it does:
   `firewall: external`.
 - Drops packets from other interfaces that claim a tailnet address or are sent to the node's own, as Go
   does. So a host whose own network is in `100.64.0.0/10` (some carriers' CGNAT) can't run it.
+- Ends a client's open TCP connections at once with a reset when it switches here from another exit
+  node, or after the host restarts, instead of leaving them hanging until the client gives up (DNS over
+  HTTPS for about 20 s). Never in the name of an address that clients can't reach, and at most 50 resets
+  a second to each client. Not on a host that has turned off conntrack's loose pickup
+  (`net.netfilter.nf_conntrack_tcp_loose = 0`), where it warns at start-up.
 - Answers Go clients' DNS through the peer API, as Go's exit nodes do.
 - Gets along with Docker, ufw and other firewalls made with iptables. With firewalld, put its tunnel
   into the trusted zone: `firewall-cmd --permanent --zone=trusted --add-interface=taillight0`

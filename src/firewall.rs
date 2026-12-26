@@ -86,6 +86,11 @@ impl Rules {
              \t\tiifname \"{tun}\" ip6 daddr {{ {host_v6} }} drop\n"
         );
 
+        // A TCP packet from a client that neither starts a connection nor belongs to one this host knows:
+        // one of a connection that went through another exit node, or through this one before conntrack
+        // was emptied. It can't go on, as the server would see another address or none of the state.
+        let stale = "tcp flags & (fin | syn | rst | ack) != syn ct state new";
+
         let ssh = match self.ssh_port {
             Some(port) => format!(
                 "\tchain prerouting {{\n\
@@ -104,6 +109,8 @@ impl Rules {
              table inet {TABLE} {{\n\
              \tset blocked_v4 {{\n\t\ttype ipv4_addr; flags interval; auto-merge\n\t\telements = {{ {blocked_v4} }}\n\t}}\n\
              \tset blocked_v6 {{\n\t\ttype ipv6_addr; flags interval; auto-merge\n\t\telements = {{ {blocked_v6} }}\n\t}}\n\
+             \tset resets_v4 {{\n\t\ttype ipv4_addr; size {RESET_CLIENTS}; flags dynamic, timeout; timeout 1m\n\t}}\n\
+             \tset resets_v6 {{\n\t\ttype ipv6_addr; size {RESET_CLIENTS}; flags dynamic, timeout; timeout 1m\n\t}}\n\
              {offered}\
              {ssh}\
              \tchain spoofing {{\n\
@@ -128,12 +135,19 @@ impl Rules {
              {clamp}\
              {host_scoped}\
              \t\tiifname \"{tun}\" ct state invalid drop\n\
-             \t\tiifname \"{tun}\" tcp flags & (fin | syn | rst | ack) != syn ct state new drop\n\
              \t\tiifname != \"{tun}\" oifname \"{tun}\" ct state != {{ established, related }} drop\n\
+             \t\tiifname \"{tun}\" ip daddr @offered_v4 {stale} goto stale\n\
+             \t\tiifname \"{tun}\" ip6 daddr @offered_v6 {stale} goto stale\n\
              \t\tiifname \"{tun}\" ip daddr @offered_v4 accept\n\
              \t\tiifname \"{tun}\" ip6 daddr @offered_v6 accept\n\
              \t\tiifname \"{tun}\" ip daddr @blocked_v4 drop\n\
              \t\tiifname \"{tun}\" ip6 daddr @blocked_v6 drop\n\
+             \t\tiifname \"{tun}\" {stale} goto stale\n\
+             \t}}\n\
+             \tchain stale {{\n\
+             \t\ttcp flags & (syn | rst) == 0 update @resets_v4 {{ ip saddr limit rate {RESETS}/second burst {RESET_BURST} packets }} reject with tcp reset\n\
+             \t\ttcp flags & (syn | rst) == 0 update @resets_v6 {{ ip6 saddr limit rate {RESETS}/second burst {RESET_BURST} packets }} reject with tcp reset\n\
+             \t\tdrop\n\
              \t}}\n\
              \tchain postrouting {{\n\
              \t\ttype nat hook postrouting priority srcnat; policy accept;\n\
@@ -198,6 +212,17 @@ impl Rules {
         Ok(true)
     }
 }
+
+/// How many resets a second the table sends each client for packets of connections it doesn't know
+/// (see `Rules::ruleset`), after a first burst of `RESET_BURST`: enough for all of a client's
+/// connections to end at once when it moves here from another exit node, while a client that sends
+/// more gets the rest dropped, as before resets were sent. A reset is never larger than the packet it
+/// answers and goes only to the client that sent it, whose source address the tunnel has checked.
+const RESETS: u32 = 50;
+const RESET_BURST: u32 = 200;
+/// How many clients the table counts resets for at once; one more gets its packets dropped until
+/// another's count has been idle for a minute.
+const RESET_CLIENTS: u32 = 4096;
 
 /// What the table drops of the tunnel's traffic by its destination, for the forwarding path to drop
 /// before the kernel sees it: then nothing reaches the host's networks where the table is missing,
@@ -519,7 +544,13 @@ mod tests {
             // Not even through an offered route.
             "policy accept;\n\t\tiifname \"taillight0\" ip daddr { 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } drop\n\t\tiifname \"taillight0\" ip6 daddr { ::1, fe80::/10, ff00::/8 } drop\n\t\tiifname \"taillight0\" ip daddr 100.64.0.9 accept",
             "rt mtu\n\t\tiifname \"taillight0\" ip daddr { 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } drop\n\t\tiifname \"taillight0\" ip6 daddr { ::1, fe80::/10, ff00::/8 } drop\n\t\tiifname \"taillight0\" ct state invalid drop",
-            "iifname \"taillight0\" tcp flags & (fin | syn | rst | ack) != syn ct state new drop",
+            // Packets of connections this host doesn't know get a reset (#32): never for a host-scoped or
+            // blocked address, so that nothing answers in the name of one, but for an offered route
+            // before it is accepted.
+            "iifname \"taillight0\" ip daddr @offered_v4 tcp flags & (fin | syn | rst | ack) != syn ct state new goto stale\n\t\tiifname \"taillight0\" ip6 daddr @offered_v6 tcp flags & (fin | syn | rst | ack) != syn ct state new goto stale\n\t\tiifname \"taillight0\" ip daddr @offered_v4 accept",
+            "iifname \"taillight0\" ip6 daddr @blocked_v6 drop\n\t\tiifname \"taillight0\" tcp flags & (fin | syn | rst | ack) != syn ct state new goto stale\n\t}",
+            "chain stale {\n\t\ttcp flags & (syn | rst) == 0 update @resets_v4 { ip saddr limit rate 50/second burst 200 packets } reject with tcp reset\n\t\ttcp flags & (syn | rst) == 0 update @resets_v6 { ip6 saddr limit rate 50/second burst 200 packets } reject with tcp reset\n\t\tdrop\n\t}",
+            "set resets_v4 {\n\t\ttype ipv4_addr; size 4096; flags dynamic, timeout; timeout 1m\n\t}",
             "iifname != \"taillight0\" oifname \"taillight0\" ct state != { established, related } drop",
         ] {
             assert!(ruleset.contains(expected), "{expected}\n{ruleset}");
@@ -744,6 +775,182 @@ mod tests {
         assert!(answered("tlclient", "100.64.0.2", "100.64.0.9"));
         assert!(!answered("tlclient", "100.64.0.2", "169.254.169.254"));
         assert!(!answered("tlclient", "100.64.0.2", "169.254.1.1"));
+        remove().await.unwrap();
+        drop(bench);
+    }
+
+    /// Runs `f` in a thread moved into network namespace `ns`: the sockets it makes stay there.
+    #[cfg(target_os = "linux")]
+    fn in_netns<T: Send + 'static>(ns: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let path = format!("/run/netns/{ns}");
+        std::thread::spawn(move || {
+            let ns = std::fs::File::open(path).unwrap();
+            // SAFETY: the descriptor is of a network namespace and stays open; only this thread moves.
+            let moved =
+                unsafe { libc::setns(std::os::fd::AsRawFd::as_raw_fd(&ns), libc::CLONE_NEWNET) };
+            assert_eq!(moved, 0, "{}", std::io::Error::last_os_error());
+            f()
+        })
+        .join()
+        .unwrap()
+    }
+
+    /// Empties this namespace's conntrack, as a reboot does: ctnetlink's delete without attributes.
+    #[cfg(target_os = "linux")]
+    fn forget_connections() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        // SAFETY: a new socket, owned from here on.
+        let socket = unsafe {
+            OwnedFd::from_raw_fd(libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW,
+                libc::NETLINK_NETFILTER,
+            ))
+        };
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            let mut message = [0u8; 20];
+            message[0..4].copy_from_slice(&20u32.to_ne_bytes());
+            // NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_DELETE.
+            message[4..6].copy_from_slice(&((1u16 << 8) | 2).to_ne_bytes());
+            let flags = (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16;
+            message[6..8].copy_from_slice(&flags.to_ne_bytes());
+            message[16] = family as u8;
+            let mut answer = [0u8; 64];
+            // SAFETY: both buffers are valid for the lengths given.
+            let (sent, got) = unsafe {
+                (
+                    libc::send(socket.as_raw_fd(), message.as_ptr().cast(), 20, 0),
+                    libc::recv(socket.as_raw_fd(), answer.as_mut_ptr().cast(), 64, 0),
+                )
+            };
+            assert_eq!((sent, got >= 20), (20, true));
+            let error = i32::from_ne_bytes(answer[16..20].try_into().unwrap());
+            assert_eq!(error, 0, "flushing conntrack for family {family}");
+        }
+    }
+
+    /// What became of one byte sent on a connection: echoed, reset, or nothing within 3 s.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, PartialEq)]
+    enum Fate {
+        Answered,
+        Reset,
+        Silence,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fate(stream: &mut std::net::TcpStream) -> Fate {
+        use std::io::{ErrorKind, Read, Write};
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        stream.write_all(b"q").unwrap();
+        match stream.read(&mut [0]) {
+            Ok(1) => Fate::Answered,
+            Ok(_) => panic!("closed without a reset"),
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => Fate::Reset,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                Fate::Silence
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// A client that moves here from another exit node, or whose connections outlive conntrack's
+    /// memory of them (a reboot), gets a reset for each at once instead of silence until it gives up
+    /// (#32); but nothing answers in the name of a host-scoped or blocked address, and an offered
+    /// route gets the reset before it is accepted. With conntrack's loose pickup on (the kernel's
+    /// default) and off.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root, nftables and iproute2, and adds namespaces: only in a throwaway Linux"]
+    fn connections_this_host_does_not_know_are_reset() {
+        crate::testing::in_own_namespace("firewall::tests::resets_in_this_namespace");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "run by connections_this_host_does_not_know_are_reset, in a namespace of its own"]
+    async fn resets_in_this_namespace() {
+        use std::io::{Read, Write};
+        if !crate::testing::own_process() {
+            return;
+        }
+        crate::host::enable_forwarding().unwrap();
+        let bench = Bench::new();
+        // A server on the internet, behind the neighbour, besides the neighbour and the metadata service.
+        must("ip -n tllan addr add 203.0.113.9/32 dev lo");
+        must("ip route add 203.0.113.9/32 via 192.0.2.2");
+        let listener = in_netns("tllan", || {
+            std::net::TcpListener::bind("0.0.0.0:7007").unwrap()
+        });
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().map(Result::unwrap) {
+                std::thread::spawn(move || {
+                    let mut buffer = [0; 64];
+                    while let Ok(n @ 1..) = stream.read(&mut buffer) {
+                        if stream.write_all(&buffer[..n]).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let lan = crate::host::lan_subnets("tltun").await.unwrap();
+        let mut rules = Rules {
+            tun: "tltun".into(),
+            self_v4: "100.64.0.9".parse().unwrap(),
+            self_v6: "fd7a:115c:a1e0::9".parse().unwrap(),
+            lan,
+            offered: vec![],
+            clamp_mss: true,
+            ssh_port: None,
+        };
+        // Connections opened without the table, which the table then meets in the middle.
+        let fates = async |rules: &Rules, to: &[&'static str]| {
+            remove().await.unwrap();
+            let mut streams: Vec<_> = to
+                .iter()
+                .map(|to| {
+                    let to = format!("{to}:7007").parse().unwrap();
+                    let timeout = std::time::Duration::from_secs(2);
+                    in_netns("tlclient", move || {
+                        std::net::TcpStream::connect_timeout(&to, timeout).unwrap()
+                    })
+                })
+                .collect();
+            for stream in &mut streams {
+                assert_eq!(fate(stream), Fate::Answered);
+            }
+            rules.apply().await.unwrap();
+            forget_connections();
+            streams.iter_mut().map(fate).collect::<Vec<_>>()
+        };
+        let to = ["203.0.113.9", "192.0.2.2", "169.254.169.254"];
+        assert_eq!(
+            fates(&rules, &to).await,
+            [Fate::Reset, Fate::Silence, Fate::Silence]
+        );
+        rules.offered = vec![
+            "192.0.2.0/24".parse().unwrap(),
+            "169.254.0.0/16".parse().unwrap(),
+        ];
+        assert_eq!(
+            fates(&rules, &to).await,
+            [Fate::Reset, Fate::Reset, Fate::Silence]
+        );
+        // Without loose pickup, conntrack takes such packets as invalid, as it does out-of-window
+        // segments of connections it knows, which a reset would end: they stay dropped, and the
+        // daemon says so at start-up.
+        rules.offered = vec![];
+        assert!(crate::host::loose_pickup());
+        std::fs::write("/proc/sys/net/netfilter/nf_conntrack_tcp_loose", "0").unwrap();
+        assert!(!crate::host::loose_pickup());
+        assert_eq!(
+            fates(&rules, &to).await,
+            [Fate::Silence, Fate::Silence, Fate::Silence],
+            "without loose pickup"
+        );
         remove().await.unwrap();
         drop(bench);
     }

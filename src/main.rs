@@ -595,14 +595,30 @@ async fn set_up_firewall(
              addresses this table drops itself; the host's firewall has to do the rest (docs/firewall.md)"
         );
         tracing::info!(lan = ?rules.lan, "clients cannot reach these through the default route");
+        warn_without_loose_pickup();
         return Ok((rules, None));
     }
     tracing::info!(lan = ?rules.lan, "clients cannot reach these through the default route");
     let installed = rules.apply().await?;
+    // After the table, which loads conntrack.
+    warn_without_loose_pickup();
     passes(config).apply().await?;
     // Last, so that the host never forwards for the tailnet without the rules.
     host::enable_forwarding()?;
     Ok((rules, Some(installed)))
+}
+
+/// A host that turned off conntrack's loose pickup keeps clients' connections hanging when they move
+/// here from another exit node, or outlive a reboot, as nothing can answer their packets (#32).
+fn warn_without_loose_pickup() {
+    if !host::loose_pickup() {
+        tracing::warn!(
+            "net.netfilter.nf_conntrack_tcp_loose is 0: a client that switches to this exit node, or \
+             whose connections outlive a reboot, has its open TCP connections hang until it gives up \
+             on them (about 20 s for DNS over HTTPS), as conntrack takes their packets as invalid, \
+             which no reset can safely answer (docs/firewall.md, point 8)"
+        );
+    }
 }
 
 /// What another firewall on this machine has to let through.
