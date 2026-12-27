@@ -4,6 +4,7 @@
 #   KERNEL  Kata Containers' vmlinux (3.32: opt/kata/share/kata-containers/vmlinux-6.18.35-197 in
 #           kata-static-3.32.0-arm64.tar.zst). `container`'s own kernel has no TUN.
 #   BIN     a folder with Go's tailscaled, tailscale, derper and headscale 0.29.8, built for Linux.
+#           The scripts find them at /bench/bin, or in BENCH_BIN where a container has them elsewhere.
 #   TL      taillightd built for Linux with `--features insecure-bench-control`.
 #   CPUS, MEMORY, CLIENTS, CLIENT_CPUS: the VM's size, how many clients, and the cores that the clients
 #           and iperf3 run on (compare.sh pins the exit node to the others): for compare.sh,

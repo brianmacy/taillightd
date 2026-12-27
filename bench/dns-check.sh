@@ -1,7 +1,7 @@
 #!/bin/sh
 # DNS through the exit node's peer API, as Go clients use it: once over DoH by hand, then with
 # the Go client's own resolver. Needs the client using exit-rs as its exit node.
-C="ip netns exec client"; TS="$C /bench/bin/tailscale --socket=/run/ts-client.sock"
+C="ip netns exec client"; TS="$C ${BENCH_BIN:-/bench/bin}/tailscale --socket=/run/ts-client.sock"
 ip -n inet addr add 203.0.113.53/32 dev lo 2>/dev/null
 ip netns exec inet python3 /bench/scripts/dnsserver.py 203.0.113.53 &
 mkdir -p /etc/netns/exitns /etc/netns/client

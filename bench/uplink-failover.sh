@@ -5,10 +5,11 @@ ip netns exec inet python3 -m http.server 80 --bind :: > /dev/null 2>&1 &
 # Prints how many seconds pass until the client's netmap says exit-rs offers ($1 = 1) or not (0).
 until_offered() {
   ip netns exec client python3 - "$1" <<'PY'
-import json, subprocess, sys, time
+import json, os, subprocess, sys, time
 want, start = sys.argv[1] == "1", time.monotonic()
 while True:
-    out = subprocess.run(["/bench/bin/tailscale", "--socket=/run/ts-client.sock", "status", "--json"],
+    cli = os.environ.get("BENCH_BIN", "/bench/bin") + "/tailscale"
+    out = subprocess.run([cli, "--socket=/run/ts-client.sock", "status", "--json"],
                          capture_output=True, text=True).stdout
     peers = json.loads(out)["Peer"].values()
     if any(p.get("ExitNodeOption") for p in peers if p["HostName"] == "exit-rs") == want:

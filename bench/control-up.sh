@@ -25,10 +25,10 @@ mkdir -p /var/lib/derper /var/lib/headscale /var/run/headscale
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -subj /CN=10.99.0.1 \
   -addext subjectAltName=IP:10.99.0.1 \
   -keyout /var/lib/derper/10.99.0.1.key -out /var/lib/derper/10.99.0.1.crt 2> /dev/null
-/bench/bin/derper --hostname=10.99.0.1 --certmode=manual --certdir=/var/lib/derper --a=10.99.0.1:8443 \
+${BENCH_BIN:-/bench/bin}/derper --hostname=10.99.0.1 --certmode=manual --certdir=/var/lib/derper --a=10.99.0.1:8443 \
   --stun-port=3479 --http-port=-1 > /var/log/derper.log 2>&1 &
-/bench/bin/headscale serve -c /bench/hs/config.yaml > /var/log/headscale.log 2>&1 &
-HS="/bench/bin/headscale -c /bench/hs/config.yaml"
+${BENCH_BIN:-/bench/bin}/headscale serve -c /bench/hs/config.yaml > /var/log/headscale.log 2>&1 &
+HS="${BENCH_BIN:-/bench/bin}/headscale -c /bench/hs/config.yaml"
 until $HS users list > /dev/null 2>&1; do sleep 0.5; done
 $HS users create bench > /dev/null
 ID=$($HS users list -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')

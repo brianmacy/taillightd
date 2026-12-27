@@ -28,11 +28,11 @@ NODES=${NODES:-go}
 CASES=${CASES:-1c-up 1c-down 1c-both 4c-up 4c-down 4c-both}
 export EXIT_CPUS=${EXIT_CPUS:-0-3}
 HERE=$(cd "$(dirname "$0")" && pwd)
-HS="/bench/bin/headscale -c /bench/hs/config.yaml"
+HS="${BENCH_BIN:-/bench/bin}/headscale -c /bench/hs/config.yaml"
 X="ip netns exec exitns"
 T=203.0.113.80
 CLIENTS=$(ip netns list | awk '/^client/ {print $1}' | sort)
-cl() { ip netns exec "$1" /bench/bin/tailscale --socket=/run/ts-$1.sock "${@:2}"; }
+cl() { ip netns exec "$1" ${BENCH_BIN:-/bench/bin}/tailscale --socket=/run/ts-$1.sock "${@:2}"; }
 
 ipof() {
   $HS nodes list -o json | python3 -c "import json,sys; print(*[n['ip_addresses'][0] for n in json.load(sys.stdin) if n['given_name']==sys.argv[1]])" "$1"
