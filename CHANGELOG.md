@@ -34,6 +34,9 @@
   a `check` waits, `-R` is refused at once instead of holding up the session that shows its link.
 - Changes to the ruleset come from nf_tables' own notifications over netlink, read with
   netlink-packet-netfilter; no `nft monitor` runs beside the daemon any more. (#27)
+- **Fixed:** a reset sent for a connection the table doesn't know no longer makes the table look
+  changed, which put it back with a warning and started every client's reset count again; only the
+  counts' elements are left out of the comparison. (#34)
 - **Changed:** only the first three `nameserver` lines of `resolv.conf` are asked, as glibc does;
   a fourth or later one used to be asked too.
 - Built on tailscale-rs `0.8.0+brianmacy.37`. Control sees the node's version as

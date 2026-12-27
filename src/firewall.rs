@@ -233,12 +233,46 @@ impl Rules {
     /// nftables service does with `flush ruleset`. `installed` is what `apply` returned; it is
     /// updated. Returns whether the table had to be put back.
     pub async fn ensure(&self, installed: &mut String) -> anyhow::Result<bool> {
-        if listing().await?.as_ref() == Some(&*installed) {
+        let now = listing().await?;
+        if now.as_deref().map(comparable) == Some(comparable(installed)) {
             return Ok(false);
         }
         *installed = self.apply().await?;
         Ok(true)
     }
+}
+
+/// The sets whose elements come and go with the traffic: a client's count of resets, which expires
+/// after a minute (#34).
+const COUNTING_SETS: [&str; 2] = ["resets_v4", "resets_v6"];
+
+/// How `nft list table` prints our table, without the elements of [`COUNTING_SETS`], which `nft`
+/// lists with their running expiry: what tells whether the table is still as it was installed.
+/// The sets' definitions stay, and so does everything else.
+fn comparable(listing: &str) -> String {
+    let mut kept = String::with_capacity(listing.len());
+    let mut in_counting_set = false;
+    let mut skipping = false;
+    for line in listing.lines() {
+        let words = line.trim();
+        if let Some(name) = words.strip_prefix("set ") {
+            in_counting_set = COUNTING_SETS.contains(&name.trim_end_matches(" {"));
+        } else if words == "}" && !skipping {
+            in_counting_set = false;
+        }
+        if in_counting_set && words.starts_with("elements = {") {
+            skipping = true;
+        }
+        if !skipping {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+        // The elements end at the line that closes their braces.
+        if skipping && words.ends_with('}') {
+            skipping = false;
+        }
+    }
+    kept
 }
 
 /// How many resets a second the table sends each client for packets of connections it doesn't know
@@ -1044,6 +1078,163 @@ mod tests {
             }
             Err(e) => panic!("{e}"),
         }
+    }
+
+    /// The counting sets' elements, on one line or several, are left out of the comparison; their
+    /// definitions and everything else stay (#34).
+    #[test]
+    fn counts_of_resets_are_no_change_of_the_table() {
+        let installed = "table inet taillightd {\n\
+            \tset resets_v4 {\n\t\ttype ipv4_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 1m\n\t}\n\
+            \tset resets_v6 {\n\t\ttype ipv6_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 1m\n\t}\n\
+            \tset blocked {\n\t\ttype ipv4_addr\n\t\telements = { 192.0.2.0 }\n\t}\n\
+            \tchain stale {\n\t\tdrop\n\t}\n}\n";
+        let counting = installed
+            .replacen(
+                "\t\ttimeout 1m\n\t}",
+                "\t\ttimeout 1m\n\t\telements = { 100.64.0.2 limit rate 50/second burst 200 packets timeout 1m expires 59s620ms }\n\t}",
+                1,
+            )
+            .replacen(
+                "\t\ttype ipv6_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 1m\n\t}",
+                "\t\ttype ipv6_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 1m\n\t\telements = { fd7a::2 limit rate 50/second burst 200 packets timeout 1m expires 12s,\n\t\t\t     fd7a::3 limit rate 50/second burst 200 packets timeout 1m expires 40s }\n\t}",
+                1,
+            );
+        assert!(counting.contains("100.64.0.2") && counting.contains("fd7a::3"));
+        assert_eq!(comparable(&counting), comparable(installed));
+        assert_eq!(comparable(installed), installed, "nothing else is left out");
+        // The elements of another set, and the counting sets' definitions, still count.
+        let other = installed.replace("{ 192.0.2.0 }", "{ 192.0.2.0, 198.51.100.0 }");
+        assert_ne!(comparable(&other), comparable(installed));
+        let redefined = counting.replacen("size 4096", "size 64", 1);
+        assert_ne!(comparable(&redefined), comparable(installed));
+        let no_rule = counting.replace("\t\tdrop\n", "");
+        assert_ne!(comparable(&no_rule), comparable(installed));
+    }
+
+    /// A reset leaves its client's count in a set, with a running expiry: no change for `ensure`,
+    /// which leaves it there, nor for nf_tables' notifications, while resets go on; a real change
+    /// with such a count there is still put back (#34).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root, nftables and iproute2, and adds namespaces: only in a throwaway Linux"]
+    fn counts_of_resets_leave_the_table_be() {
+        crate::testing::in_own_namespace("firewall::tests::counts_in_this_namespace");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "run by counts_of_resets_leave_the_table_be, in a namespace of its own"]
+    async fn counts_in_this_namespace() {
+        use std::io::{Read, Write};
+        use std::time::Duration;
+        if !crate::testing::own_process() {
+            return;
+        }
+        crate::host::enable_forwarding().unwrap();
+        let bench = Bench::new();
+        must("ip -n tllan addr add 203.0.113.9/32 dev lo");
+        must("ip route add 203.0.113.9/32 via 192.0.2.2");
+        let listener = in_netns("tllan", || {
+            std::net::TcpListener::bind("0.0.0.0:7007").unwrap()
+        });
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().map(Result::unwrap) {
+                std::thread::spawn(move || {
+                    let mut buffer = [0; 64];
+                    while let Ok(n @ 1..) = stream.read(&mut buffer) {
+                        if stream.write_all(&buffer[..n]).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let rules = Rules {
+            tun: "tltun".into(),
+            self_v4: "100.64.0.9".parse().unwrap(),
+            self_v6: "fd7a:115c:a1e0::9".parse().unwrap(),
+            lan: crate::host::lan_subnets("tltun").await.unwrap(),
+            offered: vec![],
+            clamp_mss: true,
+            ssh_port: None,
+            using: false,
+        };
+        // Connections opened without the table, which then doesn't know them.
+        let stale = async |n: usize| {
+            remove().await.unwrap();
+            let streams: Vec<_> = (0..n)
+                .map(|_| {
+                    let to = "203.0.113.9:7007".parse().unwrap();
+                    in_netns("tlclient", move || {
+                        std::net::TcpStream::connect_timeout(&to, Duration::from_secs(2)).unwrap()
+                    })
+                })
+                .collect();
+            let installed = rules.apply().await.unwrap();
+            forget_connections();
+            (streams, installed)
+        };
+        let counted = async || {
+            let now = listing().await.unwrap().unwrap();
+            now.contains("elements = {") && now.contains("expires")
+        };
+
+        let (mut streams, mut installed) = stale(1).await;
+        assert_eq!(fate(&mut streams[0]), Fate::Reset);
+        assert!(counted().await, "a count after the reset");
+        assert!(
+            !rules.ensure(&mut installed).await.unwrap(),
+            "put back for a count"
+        );
+        assert!(counted().await, "the count stays");
+        // A real change, with a count there, is put back.
+        must("nft flush chain inet taillightd stale");
+        assert!(
+            rules.ensure(&mut installed).await.unwrap(),
+            "a chain emptied"
+        );
+        assert!(
+            listing()
+                .await
+                .unwrap()
+                .unwrap()
+                .contains("reject with tcp reset")
+        );
+        let (mut streams, mut installed) = stale(1).await;
+        assert_eq!(fate(&mut streams[0]), Fate::Reset);
+        assert!(counted().await);
+        remove().await.unwrap();
+        assert!(
+            rules.ensure(&mut installed).await.unwrap(),
+            "the table deleted"
+        );
+
+        // Resets going on, about 13 a second for 3 s, with nf_tables' notifications watched as
+        // the daemon watches them: none comes, so no check, and the table stays as installed.
+        let (mut streams, mut installed) = stale(40).await;
+        let mut changes = Changes::watch().unwrap();
+        let settle = crate::config::Changes::default().settle();
+        let sending = std::thread::spawn(move || {
+            for stream in &mut streams {
+                assert_eq!(fate(stream), Fate::Reset);
+                std::thread::sleep(Duration::from_millis(75));
+            }
+        });
+        let (mut told, mut put_back) = (0, 0);
+        let until = tokio::time::Instant::now() + Duration::from_secs(4);
+        while let Ok(Some(_)) = tokio::time::timeout_at(until, changes.next(settle)).await {
+            told += 1;
+            if rules.ensure(&mut installed).await.unwrap() {
+                put_back += 1;
+            }
+        }
+        sending.join().unwrap();
+        assert!(counted().await);
+        assert_eq!((told, put_back), (0, 0), "told of the counts, and put back");
+        assert!(!rules.ensure(&mut installed).await.unwrap());
+        remove().await.unwrap();
+        drop(bench);
     }
 
     /// A client that moves here from another exit node, or whose connections outlive conntrack's
