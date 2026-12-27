@@ -65,6 +65,11 @@ pub async fn open_as(user: &User, op: &Op) -> anyhow::Result<(OwnedFd, String)> 
         user.gid,
         groups.join(",")
     );
+    // On Linux, the running program itself: after an upgrade, `current_exe` names a file that
+    // is gone, or another one, until the service starts again.
+    #[cfg(target_os = "linux")]
+    let program = std::path::PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
     let program = std::env::current_exe().context("finding this program")?;
     let mut command = tokio::process::Command::new(program);
     // Tests have no subcommands: the test below is the child there.
@@ -88,28 +93,47 @@ pub async fn open_as(user: &User, op: &Op) -> anyhow::Result<(OwnedFd, String)> 
     // Its end of the pair goes with it, so that a child that ends without an answer is seen to.
     drop(command);
     let mut child = spawned.context("starting the child that opens the socket")?;
-    let answer = tokio::task::spawn_blocking(move || {
-        here.set_read_timeout(Some(LIMIT))?;
-        receive(here.as_fd())
-    });
-    let answer = answer.await?;
+    // Waited for without a thread of its own, so that many at once take nothing from the
+    // blocking pool, and a connection that ends drops the wait, and the child with it.
+    here.set_nonblocking(true)?;
+    let here = tokio::net::UnixStream::from_std(here)?;
+    let answer = tokio::time::timeout(LIMIT, async {
+        loop {
+            here.readable().await?;
+            match here.try_io(tokio::io::Interest::READABLE, || {
+                received(here.as_fd()).map_err(std::io::Error::from)
+            }) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                got => return got,
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("the child that opens the socket took longer than {LIMIT:?}"))?
+    .context("waiting for the child that opens the socket")?;
     // It ends as soon as it has sent the socket.
     let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
-    answer
+    answered(answer)
 }
 
-/// The child's answer: a line, and the socket if it says `ok`.
-fn receive(from: BorrowedFd<'_>) -> anyhow::Result<(OwnedFd, String)> {
+/// What the child sent: its line, and the socket if one came with it.
+struct Received {
+    line: String,
+    empty: bool,
+    fd: Option<OwnedFd>,
+}
+
+fn received(from: BorrowedFd<'_>) -> rustix::io::Result<Received> {
     let mut text = [0u8; 512];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
-    let got = rustix::net::recvmsg(
-        from,
-        &mut [IoSliceMut::new(&mut text)],
-        &mut control,
-        RecvFlags::empty(),
-    )
-    .context("waiting for the child that opens the socket")?;
+    // Not for the programs that sessions start, which other tasks may start meanwhile: on Linux
+    // the socket arrives with close-on-exec set.
+    #[cfg(target_os = "linux")]
+    let flags = RecvFlags::CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = RecvFlags::empty();
+    let got = rustix::net::recvmsg(from, &mut [IoSliceMut::new(&mut text)], &mut control, flags)?;
     let line = String::from_utf8_lossy(&text[..got.bytes])
         .trim_end()
         .to_owned();
@@ -118,15 +142,24 @@ fn receive(from: BorrowedFd<'_>) -> anyhow::Result<(OwnedFd, String)> {
         _ => None,
     });
     let fd = fds.next().and_then(|mut fds| fds.next());
-    // Not for the programs that sessions start. Only one thread receives, and nothing is started
-    // between the two calls but by other tasks, which `CMSG_CLOEXEC` would cover where there is one.
+    // macOS has no `CMSG_CLOEXEC`: there a session started between the two calls could get it.
+    #[cfg(not(target_os = "linux"))]
     if let Some(fd) = &fd {
         rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
     }
+    Ok(Received {
+        line,
+        empty: got.bytes == 0,
+        fd,
+    })
+}
+
+/// The child's answer: a line, and the socket if it says `ok`.
+fn answered(Received { line, empty, fd }: Received) -> anyhow::Result<(OwnedFd, String)> {
     match (line.split_once(' '), fd) {
         (Some(("ok", address)), Some(fd)) => Ok((fd, address.to_owned())),
         (Some(("err", reason)), _) => bail!("{reason}"),
-        _ if got.bytes == 0 => bail!("the child that opens the socket ended without an answer"),
+        _ if empty => bail!("the child that opens the socket ended without an answer"),
         _ => bail!("the child that opens the socket answered {line:?}"),
     }
 }
@@ -348,7 +381,12 @@ mod tests {
         }
     }
 
-    /// A socket goes from one end to the other with its line, as between child and parent.
+    fn receive(from: BorrowedFd<'_>) -> anyhow::Result<(OwnedFd, String)> {
+        answered(received(from)?)
+    }
+
+    /// A socket goes from one end to the other with its line, as between child and parent, and
+    /// arrives closed on exec, so that no session's program gets it.
     #[test]
     fn a_socket_and_its_line_cross_the_pair() {
         let (here, there) = UnixStream::pair().unwrap();
@@ -358,6 +396,8 @@ mod tests {
         send(there.as_fd(), &format!("ok {address}\n"), Some(fd.as_fd())).unwrap();
         let (got, said) = receive(here.as_fd()).unwrap();
         assert_eq!(said, address.to_string());
+        let flags = rustix::io::fcntl_getfd(&got).unwrap();
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
         let listener = TcpListener::from(got);
         assert_eq!(listener.local_addr().unwrap(), address);
         let _client = TcpStream::connect(address).unwrap();

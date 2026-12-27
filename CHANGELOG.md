@@ -17,6 +17,8 @@
   as the local user in a process of its own that has become the user; `-R` on loopback only. The
   client's environment variables that the rule's `acceptEnv` names are passed on, never the
   dangerous ones. Recording is still refused. (#26)
+  Forwarding ends when the policy's session time is up, from when the login was allowed. While
+  a `check` waits, `-R` is refused at once instead of holding up the session that shows its link.
 - Changes to the ruleset come from nf_tables' own notifications over netlink, read with
   netlink-packet-netfilter; no `nft monitor` runs beside the daemon any more. (#27)
 - **Changed:** only the first three `nameserver` lines of `resolv.conf` are asked, as glibc does;

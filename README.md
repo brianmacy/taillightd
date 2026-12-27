@@ -186,7 +186,12 @@ sudo systemctl restart taillightd && sudo systemctl enable --now taillightd-ssh
   user, in a process that has become that user, so the kernel checks the user's rights (a port below the
   unprivileged start, 1024 by default, can't be listened on). `-R` listens on loopback only, and on 127.0.0.1
   when no address is given. Up to 64 forwarded connections and 16 listening ports at once per connection;
-  they end when the login is refused. Unix-socket, agent and X11 forwarding are refused.
+  they end when the login is refused, and when the policy's session time is up, counted from when the login
+  was allowed. Unix-socket, agent and X11 forwarding are refused.
+- While a `check` waits for its sign-in, `ssh -R` is refused at once (OpenSSH warns, or ends with
+  `ExitOnForwardFailure=yes`), so that the session can show its link; connect again once signed in. `-L`
+  and `-W` wait for the check. `ssh -N` opens no session, so it shows no link either: it waits silently,
+  and its connection is closed if the check isn't done within a minute.
 - The client's environment variables (`SendEnv`, `SetEnv`) go through only where the rule's `acceptEnv` names
   them (`*` and `?` match), and never those that steer the dynamic linker, glibc or the resolver (`LD_*`,
   `GLIBC_TUNABLES`, `GCONV_PATH`, `RES_OPTIONS` and the like), as in Go. `su` sets `HOME`, `SHELL`, `USER`,

@@ -313,7 +313,10 @@ enum Login {
 struct Grant {
     local_user: String,
     message: String,
+    /// How long a session may last, from its start.
     limit: Option<Duration>,
+    /// When the login was allowed: forwarding, which isn't a session, ends at this and `limit`.
+    allowed_at: Instant,
     /// The patterns of the client's variables that the session gets.
     accept_env: Vec<String>,
     local_forwarding: bool,
@@ -335,6 +338,7 @@ impl From<Verdict> for Login {
                 local_user,
                 message,
                 limit: (session_secs > 0).then(|| Duration::from_secs(session_secs)),
+                allowed_at: Instant::now(),
                 accept_env,
                 local_forwarding,
                 remote_forwarding,
@@ -363,6 +367,22 @@ struct Connection {
     listening: HashMap<(String, u32), tokio::task::AbortHandle>,
 }
 
+impl Grant {
+    /// Until when the policy lets forwarding go on, if it limits it: the forwarded connections and
+    /// the ports listened on end then.
+    fn forwarding_until(&self) -> Option<Instant> {
+        self.limit.map(|limit| self.allowed_at + limit)
+    }
+}
+
+/// Waits until `until`, or for ever without one.
+async fn until(until: Option<Instant>) {
+    match until {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// The grant once the login is decided, if it is allowed.
 async fn granted(login: &mut watch::Receiver<Option<Login>>) -> Option<Grant> {
     let decided =
@@ -373,11 +393,13 @@ async fn granted(login: &mut watch::Receiver<Option<Login>>) -> Option<Grant> {
     }
 }
 
-/// Carries a forwarded connection until either end closes it, or the login is no longer allowed.
+/// Carries a forwarded connection until either end closes it, the login is no longer allowed, or
+/// the policy's time for it is up (`ends`).
 async fn carry(
     channel: Channel<Msg>,
     stream: TcpStream,
     mut login: watch::Receiver<Option<Login>>,
+    ends: Option<Instant>,
 ) {
     let mut channel = channel.into_stream();
     let mut stream = stream;
@@ -385,6 +407,7 @@ async fn carry(
     tokio::select! {
         _ = tokio::io::copy_bidirectional(&mut channel, &mut stream) => {}
         _ = refused => {}
+        () = until(ends) => {}
     }
 }
 
@@ -500,7 +523,7 @@ impl Handler for Connection {
             match stream {
                 Ok(stream) => {
                     reply.accept().await;
-                    carry(channel, stream, login).await;
+                    carry(channel, stream, login, grant.forwarding_until()).await;
                 }
                 Err(e) => {
                     tracing::info!(%peer, ?op, error = format!("{e:#}"), "SSH forwarding refused");
@@ -512,8 +535,12 @@ impl Handler for Connection {
     }
 
     /// `ssh -R`: a port here that the local user listens on, on loopback only, if the policy
-    /// allows remote forwarding. A login that waits for a check holds the request until it is
-    /// decided, as long as a login may take.
+    /// allows remote forwarding. Only for a login that is allowed already: russh answers a request
+    /// when this returns, and the protocol answers them in order, so a wait here would hold up the
+    /// whole connection. OpenSSH sends its `-R` requests before it opens the session that shows
+    /// a check's message, which would then never show. So a login that still waits for a check
+    /// gets its `-R` refused at once (OpenSSH warns, or ends with `ExitOnForwardFailure`); the
+    /// session goes on, and a new connection after the check gets it.
     async fn tcpip_forward(
         &mut self,
         address: &str,
@@ -528,12 +555,16 @@ impl Handler for Connection {
         if self.listening.len() >= LISTENING {
             return Ok(false);
         }
-        self.started.send_replace(true);
-        let mut login = self.login.subscribe();
-        let decided = timeout(self.settings.login, granted(&mut login)).await;
-        let Ok(Some(grant)) = decided.map(|g| g.filter(|g| g.remote_forwarding)) else {
-            return Ok(false);
+        let login = self.login.subscribe();
+        let grant = match &*login.borrow() {
+            Some(Login::Allowed(grant)) if grant.remote_forwarding => grant.clone(),
+            Some(Login::Waiting(_)) => {
+                tracing::info!(peer = %self.peer, "SSH remote forwarding refused: the login waits for a check");
+                return Ok(false);
+            }
+            _ => return Ok(false),
         };
+        self.started.send_replace(true);
         let op = Op::Listen {
             address: bind.to_owned(),
             port: asked,
@@ -558,6 +589,7 @@ impl Handler for Connection {
             address.clone(),
             if asked == 0 { bound } else { u32::from(asked) },
         );
+        let ends = grant.forwarding_until();
         let task = self.channels.spawn(async move {
             let mut carried = JoinSet::new();
             let refused = login.clone();
@@ -583,14 +615,16 @@ impl Handler for Connection {
                     let login = refused.clone();
                     carried.spawn(async move {
                         let _place = place;
-                        carry(channel, stream, login).await;
+                        carry(channel, stream, login, ends).await;
                     });
                 }
             };
             let mut ended = login;
+            // The listener and what it carries end with this.
             tokio::select! {
                 () = accepting => {}
                 _ = ended.wait_for(|login| matches!(login, Some(Login::Refused(_)))) => {}
+                () = until(ends) => {}
             }
         });
         self.listening.insert(key, task);
@@ -1544,6 +1578,28 @@ mod tests {
                         local_forwarding: true,
                         remote_forwarding: true,
                     }],
+                    Request::Ssh { user, .. } if user == "late-forwarder" => vec![
+                        Verdict::Wait {
+                            message: "open https://example.com/a/3".into(),
+                        },
+                        Verdict::Yes {
+                            local_user: "root".into(),
+                            message: String::new(),
+                            session_secs: 0,
+                            accept_env: Vec::new(),
+                            local_forwarding: true,
+                            remote_forwarding: true,
+                        },
+                    ],
+                    // Forwarding that the policy lets last a second.
+                    Request::Ssh { user, .. } if user == "brief" => vec![Verdict::Yes {
+                        local_user: "nobody".into(),
+                        message: String::new(),
+                        session_secs: 1,
+                        accept_env: Vec::new(),
+                        local_forwarding: true,
+                        remote_forwarding: true,
+                    }],
                     Request::Ssh { user, .. } if user == "late" => vec![
                         Verdict::Wait {
                             message: "open https://example.com/a/1".into(),
@@ -1672,6 +1728,12 @@ mod tests {
         assert_eq!((ran.code, ran.out.as_str()), (255, ""), "{ran:?}");
         let ran = client.run(&[], "late", "id -un", "").await;
         assert_eq!(ran.out, "root\n", "{ran:?}");
+        // `-R` while the login waits for its check: refused at once, so the session's message
+        // shows and the session runs, instead of the connection hanging on the request.
+        let options = ["-R", "127.0.0.1:0:127.0.0.1:9"];
+        let ran = client.run(&options, "late-forwarder", "echo ran", "").await;
+        assert_eq!(ran.out, "ran\n", "{ran:?}");
+        assert!(ran.err.contains("https://example.com/a/3"), "{ran:?}");
 
         // A file transfer.
         let (from, to) = (dir.path().join("from"), dir.path().join("to"));
@@ -1692,6 +1754,7 @@ mod tests {
         assert_eq!(ran.out, "yes//\n", "{ran:?}");
 
         forwarding_as_the_user(&client, port).await;
+        forwarding_ends_with_the_policy_s_time(&client, port).await;
 
         // Forwarding is refused: TCP and Unix sockets, either way (Go's TS-2026-004 and -014).
         let ran = client.run(&["-W", "127.0.0.1:9"], "root", "", "").await;
@@ -1821,6 +1884,55 @@ mod tests {
             let ran = client.run(&options, "forwarder", "", "").await;
             assert_eq!(ran.code, 255, "{forward}: {ran:?}");
         }
+    }
+
+    /// The policy's time for a login ends what it forwards, with `ssh -N` too: `-W`'s connection
+    /// and `-R`'s port, counted from when the login was allowed.
+    async fn forwarding_ends_with_the_policy_s_time(client: &Client, ssh_port: u16) {
+        // A target that holds every connection open and says nothing.
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = target.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = target.accept().await {
+                held.push(stream);
+            }
+        });
+        let start = Instant::now();
+        let ran = client
+            .run(&["-W", &format!("127.0.0.1:{to}")], "brief", "", "")
+            .await;
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(8), "{took:?} {ran:?}");
+
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listened = free.local_addr().unwrap().port();
+        drop(free);
+        let mut forward = Command::new("ssh")
+            .args(["-F", "none", "-o", "UserKnownHostsFile=/dev/null"])
+            .args(["-o", "StrictHostKeyChecking=no", "-o", "LogLevel=ERROR"])
+            .args(["-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes"])
+            .args(["-p", &ssh_port.to_string(), "-N", "-R"])
+            .arg(format!("127.0.0.1:{listened}:127.0.0.1:{to}"))
+            .arg("brief@127.0.0.1")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut listening = false;
+        for _ in 0..40 {
+            if TcpStream::connect(("127.0.0.1", listened)).await.is_ok() {
+                listening = true;
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert!(listening, "ssh -R listens");
+        sleep(Duration::from_secs(2)).await;
+        assert!(
+            TcpStream::connect(("127.0.0.1", listened)).await.is_err(),
+            "the port is still listened on after the policy's time"
+        );
+        forward.kill().await.unwrap();
     }
 
     /// Many window changes leave one size, the last (as Go's TS-2026-015, where they piled up).
