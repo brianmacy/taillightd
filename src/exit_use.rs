@@ -840,13 +840,25 @@ mod tests {
         sysctl("ipv4/conf/c0/rp_filter", "1");
 
         // The TUN, held by a child as the daemon holds it, and nobody reading it.
-        let mut holder = Command::new("python3")
-            .args(["-c", "import fcntl, os, struct, sys, time\nf = os.open('/dev/net/tun', os.O_RDWR)\nfcntl.ioctl(f, 0x400454ca, struct.pack('16sH', b'tl52', 0x1001))\nprint('held', flush=True)\ntime.sleep(3600)"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        // Killed and waited for when the test ends, whether it passes or not.
+        struct Holder(std::process::Child);
+        impl Drop for Holder {
+            fn drop(&mut self) {
+                _ = self.0.kill();
+                _ = self.0.wait();
+            }
+        }
+        let mut holder = Holder(
+            Command::new("python3")
+                .args(["-c", "import fcntl, os, struct, sys, time\nf = os.open('/dev/net/tun', os.O_RDWR)\nfcntl.ioctl(f, 0x400454ca, struct.pack('16sH', b'tl52', 0x1001))\nprint('held', flush=True)\ntime.sleep(600)"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         let mut said = String::new();
-        BufReader::new(holder.stdout.take().unwrap())
+        BufReader::new(holder.0.stdout.take().unwrap())
             .read_line(&mut said)
             .unwrap();
         assert_eq!(said, "held\n");
@@ -1045,8 +1057,8 @@ mod tests {
         let kept6 = keep("fd00:19::1", tcp6);
 
         // The daemon killed: its TUN goes with it, and the drop link stands behind.
-        holder.kill().unwrap();
-        holder.wait().unwrap();
+        holder.0.kill().unwrap();
+        holder.0.wait().unwrap();
         settle();
         assert!(
             Command::new("ip")

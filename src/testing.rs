@@ -6,11 +6,11 @@ pub const OWN_PROCESS: &str = "TAILLIGHTD_TEST_OWN_PROCESS";
 /// Runs the ignored test `test` in a process of its own, as one that changes the whole process must
 /// be, and checks that it passed.
 pub fn in_own_process(test: &str) {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
         .args([test, "--exact", "--ignored", "--nocapture"])
-        .env(OWN_PROCESS, "1")
-        .output()
-        .unwrap();
+        .env(OWN_PROCESS, "1");
+    let out = within_limit(command, test);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),
@@ -40,14 +40,14 @@ pub fn in_own_namespace_with(test: &str, env: &[(&str, &str)]) {
             .unwrap()
             .success()
     );
-    let out = std::process::Command::new("ip")
+    let mut command = std::process::Command::new("ip");
+    command
         .args(["netns", "exec", ns])
         .arg(std::env::current_exe().unwrap())
         .args([test, "--exact", "--ignored", "--nocapture"])
         .env(OWN_PROCESS, "1")
-        .envs(env.iter().copied())
-        .output()
-        .unwrap();
+        .envs(env.iter().copied());
+    let out = within_limit(command, test);
     _ = sh(&["netns", "del", ns]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -56,6 +56,58 @@ pub fn in_own_namespace_with(test: &str, env: &[(&str, &str)]) {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(text.contains("1 passed"), "{text}");
+}
+
+/// How long a test in a process of its own may take.
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(240);
+
+/// Runs `command` in a process group of its own and returns its output. Past `LIMIT`, or once it
+/// has ended, all that is left of the group is killed: so a helper that the test started and
+/// left running can't hold its output open, and the wait always ends.
+fn within_limit(mut command: std::process::Command, test: &str) -> std::process::Output {
+    use std::{io::Read, os::unix::process::CommandExt, process::Stdio};
+    command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let read = |mut from: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            _ = from.read_to_end(&mut all);
+            all
+        })
+    };
+    let stdout = read(Box::new(child.stdout.take().unwrap()));
+    let stderr = read(Box::new(child.stderr.take().unwrap()));
+    let group = child.id() as libc::pid_t;
+    let end = std::time::Instant::now() + LIMIT;
+    let (status, late) = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break (status, false);
+        }
+        if std::time::Instant::now() > end {
+            // SAFETY: a plain kill(2) of the group this function made.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+            break (child.wait().unwrap(), true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    // SAFETY: as above; the group may be gone already, which is all right.
+    unsafe { libc::killpg(group, libc::SIGKILL) };
+    let out = std::process::Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    };
+    assert!(
+        !late,
+        "{test} took more than {LIMIT:?}: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
 }
 
 /// Whether this is the process that `in_own_process` started.
