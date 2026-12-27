@@ -692,8 +692,14 @@ mod tests {
         assert_eq!(via("198.18.5.1", 0), "up0", "the LAN with allow_lan");
         assert!(in_place(52).await.unwrap());
 
-        // The TUN gone, as at a stop: nothing leaves.
+        // The TUN gone, as at a stop: nothing leaves, into the drop link, or with that gone too,
+        // nowhere.
         ip("link del tl52");
+        let drop = crate::exit_use::DROP_LINK;
+        assert_eq!(via("192.0.2.9", 0), drop);
+        assert_eq!(via("2001:db8:99::9", 0), drop);
+        assert_eq!(via("192.0.2.9", MARK), "up0");
+        ip(&format!("link del {drop}"));
         assert_eq!(via("192.0.2.9", 0), "unreachable");
         assert_eq!(via("2001:db8:99::9", 0), "unreachable");
         assert_eq!(via("192.0.2.9", MARK), "up0");
@@ -703,6 +709,7 @@ mod tests {
 
         remove(52).await.unwrap();
         assert!(!in_place(52).await.unwrap());
+        assert!(!crate::tun::has_link(drop), "the drop link taken away");
         let left = Command::new("ip")
             .args(["-4", "route", "show", "table", "52"])
             .output()
