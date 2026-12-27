@@ -370,19 +370,22 @@ mod linux {
             }
             return Ok(None);
         }
-        // No IPv6 address of its own, a link-local either, so nothing is sent from it; and its
-        // routes used though it has no carrier, wherever the kernel takes that per device (the
-        // `unreachable` behind it holds where it doesn't).
-        let mut settings = vec![("ipv4", "ignore_routes_with_linkdown", "0")];
+        // No IPv6 address of its own, a link-local either, so nothing is sent from it (set over
+        // netlink, as /proc/sys may be read-only in a container); and its routes used though it
+        // has no carrier, wherever the kernel takes that per device (the `unreachable` behind it
+        // holds where it doesn't).
+        let mut families = vec!["ipv4"];
         if std::path::Path::new("/proc/sys/net/ipv6/conf").exists() {
-            settings.push(("ipv6", "ignore_routes_with_linkdown", "0"));
+            families.push("ipv6");
             if fresh {
-                settings.push(("ipv6", "addr_gen_mode", "1"));
+                ip(&["link", "set", "dev", DROP_LINK, "addrgenmode", "none"]).await?;
             }
         }
-        for (family, name, value) in settings {
-            let path = format!("/proc/sys/net/{family}/conf/{DROP_LINK}/{name}");
-            std::fs::write(&path, value).with_context(|| format!("writing {path}"))?;
+        for family in families {
+            set(
+                &format!("/proc/sys/net/{family}/conf/{DROP_LINK}/ignore_routes_with_linkdown"),
+                "0",
+            )?;
         }
         crate::tun::set_up(DROP_LINK)?;
         Ok(Some(DROP_LINK))
@@ -958,6 +961,15 @@ mod tests {
         // nowhere.
         ip("link del tl52");
         let drop = crate::exit_use::DROP_LINK;
+        let addresses = Command::new("ip")
+            .args(["-6", "addr", "show", "dev", drop])
+            .output()
+            .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&addresses.stdout).contains("inet6"),
+            "the drop link has no IPv6 address: {}",
+            String::from_utf8_lossy(&addresses.stdout)
+        );
         assert_eq!(via("192.0.2.9", 0), drop);
         assert_eq!(via("2001:db8:99::9", 0), drop);
         assert_eq!(via("192.0.2.9", MARK), "up0");
