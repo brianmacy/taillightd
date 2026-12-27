@@ -52,8 +52,12 @@ const SESSIONS: usize = 10;
 const FORWARDED: usize = 64;
 /// Ports listened on for one connection (`ssh -R`).
 const LISTENING: usize = 16;
-/// How long a client may take to log in and start its first session, a check included.
+/// How long a client may take to log in and start its first session.
 const LOGIN: Duration = Duration::from_secs(60);
+/// How long a login may wait for its check, from the connection's start: a sign-in with a second
+/// factor, perhaps on another device, may take minutes (#35). Meanwhile the connection holds a
+/// place, of `PER_PEER` for its device.
+const CHECK: Duration = Duration::from_secs(10 * 60);
 /// How long a connection whose login was refused has to end by itself, with the sessions' last words.
 const LAST_WORDS: Duration = Duration::from_secs(2);
 /// How long sessions live on without the daemon, such as while it restarts for an update that somebody
@@ -107,6 +111,7 @@ pub async fn run(config: &Config) -> anyhow::Result<()> {
         sftp_server,
         without_daemon: WITHOUT_DAEMON,
         login: LOGIN,
+        check: CHECK,
     });
     let addresses = tailnet_addresses(&settings.socket).await;
     let server = Arc::new(server_config(host_key(config, ssh)?));
@@ -138,6 +143,8 @@ struct Settings {
     without_daemon: Duration,
     /// How long a client may take to log in and start its first session.
     login: Duration,
+    /// How long a login may wait for its check, from the connection's start.
+    check: Duration,
 }
 
 fn server_config(key: PrivateKey) -> russh::server::Config {
@@ -251,7 +258,7 @@ async fn connection(
     let (login, mut told) = watch::channel(None);
     let (started, mut sessions) = watch::channel(false);
     let wait = settings.login;
-    let deadline = Instant::now() + wait;
+    let deadline = Instant::now() + settings.check.max(wait);
     let handler = Connection {
         peer,
         own: conn.local_addr()?,
@@ -1255,6 +1262,8 @@ mod tests {
             sftp_server: None,
             without_daemon: WITHOUT_DAEMON,
             login,
+            // Longer than the login, as in the service.
+            check: login * 3,
         });
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let server = Arc::new(server_config(key));
@@ -1383,16 +1392,26 @@ mod tests {
     }
 
     /// A connection keeps its place only while its login is allowed: one still waiting for a check
-    /// at the end of `login`, or refused later, is closed, sessions or not.
+    /// at the end of its time for that, or refused later, is closed, sessions or not. A check may
+    /// take longer than the login itself (#35).
     #[tokio::test]
     async fn a_login_not_allowed_lets_its_connection_go() {
         let dir = tempfile::tempdir().unwrap();
         let login = Duration::from_millis(500);
         let (at, allow) = serving_on(dir.path(), login, &["127.0.0.1:0"]).await;
+        let (slow, _channel) = logged_in(at[0], "slow-check").await;
         let (waiting, _channel) = logged_in(at[0], "waits").await;
+        assert!(
+            !gone(&waiting, login * 2).await,
+            "a check let go in the login's time"
+        );
         assert!(
             gone(&waiting, Duration::from_secs(3)).await,
             "a check nobody did keeps its place"
+        );
+        assert!(
+            !slow.is_closed(),
+            "a check done after the login's time was let go"
         );
         let (allowed, _channel) = logged_in(at[0], "root").await;
         assert!(
@@ -1600,6 +1619,13 @@ mod tests {
                         local_forwarding: true,
                         remote_forwarding: true,
                     }],
+                    // Done after twice the tests' login time, within the time for a check.
+                    Request::Ssh { user, .. } if user == "slow-check" => {
+                        let line = serde_json::to_string(&wait()).unwrap() + "\n";
+                        out.write_all(line.as_bytes()).await.unwrap();
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        vec![yes]
+                    }
                     Request::Ssh { user, .. } if user == "late" => vec![
                         Verdict::Wait {
                             message: "open https://example.com/a/1".into(),
@@ -1679,6 +1705,7 @@ mod tests {
                 .find(|path| path.exists()),
             without_daemon: WITHOUT_DAEMON,
             login: LOGIN,
+            check: CHECK,
         };
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let server = Arc::new(server_config(key));

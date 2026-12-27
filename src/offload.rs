@@ -26,8 +26,10 @@ pub const MOST_SEGMENTS: usize = if MOST_TCP_SEGMENTS > MOST_UDP_SEGMENTS {
 } else {
     MOST_UDP_SEGMENTS
 };
-/// The least segment size Linux sends with (`TCP_MIN_SND_MSS`): a smaller one is no TCP packet
-/// of the kernel's, and would be cut into up to 65,535 segments, each a buffer of the tunnel's.
+/// The least segment size Linux sends with (`TCP_MIN_SND_MSS`), and the least that a packet is
+/// cut into: one that the kernel joined from smaller segments of another sender (#35), legal if
+/// rare, is cut into segments of this size, larger than they came but still far below the
+/// tunnel's MTU, rather than into up to 65,535 segments, each a buffer of the tunnel's.
 const LEAST_MSS: usize = 48;
 
 const NEEDS_CSUM: u8 = 1;
@@ -211,10 +213,11 @@ fn split_tcp<B: Buffers>(
         _ => return Err(Malformed("not the TCP packet that its header says")),
     }
     let hdrs = l4 + usize::from(packet[l4 + 12] >> 4) * 4;
-    let mss = usize::from(hdr.gso_size);
-    if hdrs < l4 + 20 || hdrs > packet.len() || mss < LEAST_MSS {
+    if hdrs < l4 + 20 || hdrs > packet.len() || hdr.gso_size == 0 {
         return Err(Malformed("a bad TCP header or segment size"));
     }
+    // TCP's segments may be cut anywhere: the receiver sees the same bytes.
+    let mss = usize::from(hdr.gso_size).max(LEAST_MSS);
     let seq = u32::from_be_bytes(packet[l4 + 4..l4 + 8].try_into().unwrap());
     let flags = packet[l4 + 13];
     let id = u16::from_be_bytes([packet[4], packet[5]]);
@@ -1662,15 +1665,6 @@ mod tests {
                 gso_size: 0,
                 ..tcp4
             },
-            // At most 1,366 segments from one read, not 65,535.
-            VnetHdr {
-                gso_size: 1,
-                ..tcp4
-            },
-            VnetHdr {
-                gso_size: LEAST_MSS as u16 - 1,
-                ..tcp4
-            },
             VnetHdr {
                 csum_start: 24,
                 ..tcp4
@@ -1696,6 +1690,24 @@ mod tests {
         split(least, &packet, &mut Fresh, &mut out).unwrap();
         assert_eq!(out.len(), 3000_usize.div_ceil(LEAST_MSS));
         out.clear();
+        // Joined from smaller segments of another sender: cut into the least size, every byte
+        // there in order, at most 1,366 segments from one read, not 65,535 (#35).
+        for gso_size in [1, 20, LEAST_MSS as u16 - 1] {
+            let small = VnetHdr { gso_size, ..tcp4 };
+            split(small, &packet, &mut Fresh, &mut out).unwrap();
+            assert_eq!(out.len(), 3000_usize.div_ceil(LEAST_MSS), "{gso_size}");
+            let mut bytes = Vec::new();
+            let first = u32::from_be_bytes(packet[24..28].try_into().unwrap());
+            for (i, segment) in out.iter().enumerate() {
+                let seq = u32::from_be_bytes(segment[24..28].try_into().unwrap());
+                assert_eq!(seq, first + bytes.len() as u32, "segment {i}");
+                // 20 bytes of IPv4, 32 of TCP with its options.
+                assert!(segment.len() <= 52 + LEAST_MSS);
+                bytes.extend_from_slice(&segment[52..]);
+            }
+            assert_eq!(bytes, packet[52..], "{gso_size}");
+            out.clear();
+        }
         split(
             VnetHdr {
                 gso_type: GSO_TCPV4 | GSO_ECN,

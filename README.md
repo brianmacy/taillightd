@@ -231,8 +231,12 @@ sudo systemctl restart taillightd && sudo systemctl enable --now taillightd-ssh
 - Sessions end within a few seconds when the policy no longer allows them, and within a minute when taillightd
   can't check them any more, as when it keeps restarting without the tailnet's rules.
 - One device may hold 8 of the 64 connections at once, over both of its addresses. A connection is closed when it
-  hasn't logged in, been allowed (a check done) and started a session within a minute, or when its login is
-  refused later, so nobody can keep the others out.
+  hasn't logged in and started a session within a minute, or been allowed within 10 minutes (a check done, which
+  may need a second factor), or when its login is refused later, so nobody can keep the others out.
+- An allowed connection keeps its place while it is idle, as OpenSSH's does by default: it is somebody the policy
+  let in, and its 8 places are its device's own, so it keeps out only that device's further connections. A
+  client that has gone stops answering the keepalives sent every 30 seconds, and its connection is closed within
+  two minutes.
 - It offers shells, commands, `scp` and `sftp` (which needs `openssh-sftp-server`; it finds the server where Debian,
   Alpine, Fedora, Arch and Gentoo keep it, or where `sftp_server` says).
 - Port forwarding works where the rule's action allows it, as in Go: `ssh -L` and `-W` with
@@ -245,7 +249,7 @@ sudo systemctl restart taillightd && sudo systemctl enable --now taillightd-ssh
 - While a `check` waits for its sign-in, `ssh -R` is refused at once (OpenSSH warns, or ends with
   `ExitOnForwardFailure=yes`), so that the session can show its link; connect again once signed in. `-L`
   and `-W` wait for the check. `ssh -N` opens no session, so it shows no link either: it waits silently,
-  and its connection is closed if the check isn't done within a minute.
+  and its connection is closed if the check isn't done within 10 minutes.
 - The client's environment variables (`SendEnv`, `SetEnv`) go through only where the rule's `acceptEnv` names
   them (`*` and `?` match), and never those that steer the dynamic linker, glibc or the resolver (`LD_*`,
   `GLIBC_TUNABLES`, `GCONV_PATH`, `RES_OPTIONS` and the like), as in Go. `su` sets `HOME`, `SHELL`, `USER`,

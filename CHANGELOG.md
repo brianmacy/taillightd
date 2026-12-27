@@ -41,6 +41,10 @@
 - **Fixed:** a reset sent for a connection the table doesn't know no longer makes the table look
   changed, which put it back with a warning and started every client's reset count again; only the
   counts' elements are left out of the comparison. (#34)
+- **Fixed:** a TCP flow that the kernel joined from segments under 48 bytes, which a sender other
+  than Linux may send, is cut into 48-byte segments; it was dropped. (#35)
+- **Changed:** SSH: a `check` may take 10 minutes from the connection's start, for a sign-in with a
+  second factor; logging in and starting a session still has to be done within a minute. (#35)
 - **Changed:** only the first three `nameserver` lines of `resolv.conf` are asked, as glibc does;
   a fourth or later one used to be asked too.
 - Built on tailscale-rs `0.8.0+brianmacy.37`. Control sees the node's version as

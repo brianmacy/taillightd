@@ -974,4 +974,196 @@ mod tests {
     fn udp_crosses_the_tun_with_offload() {
         crate::testing::in_own_namespace("tun::tests::udp_in_this_namespace");
     }
+
+    /// A flow of TCP segments under 48 bytes, legal from a sender other than Linux, that the
+    /// kernel's GRO joins on the way in and forwards into the TUN device with offload, arrives
+    /// whole: every byte, in order (#35). Sent raw, as Linux's own TCP sends no segment that small.
+    #[test]
+    #[ignore = "needs root, /dev/net/tun, BPF and python3"]
+    fn small_segments_cross_the_tun_whole() {
+        crate::testing::in_own_namespace("tun::tests::small_segments_in_this_namespace");
+    }
+
+    #[tokio::test]
+    #[ignore = "run by small_segments_cross_the_tun_whole, in a namespace of its own"]
+    async fn small_segments_in_this_namespace() {
+        const SEGMENT: usize = 20;
+        const SEGMENTS: usize = 400;
+        if !crate::testing::own_process() {
+            return;
+        }
+        ip("link set lo up");
+        let _ = std::process::Command::new("ip")
+            .args(["netns", "del", "tlsend"])
+            .status();
+        ip("netns add tlsend");
+        ip("link add s0 type veth peer name s1 netns tlsend");
+        ip("addr add 198.51.100.1/24 dev s0");
+        ip("link set s0 up");
+        ip("-n tlsend addr add 198.51.100.2/24 dev s1");
+        ip("-n tlsend link set s1 up");
+        ip("-n tlsend route add default via 198.51.100.1");
+        // GRO where the segments come in, over a few sends: the kernel joins them.
+        gro_on("s0");
+        let _xdp = xdp_pass("s0");
+        std::fs::write("/sys/class/net/s0/gro_flush_timeout", "2000000").unwrap();
+        std::fs::write("/sys/class/net/s0/napi_defer_hard_irqs", "2").unwrap();
+        std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").unwrap();
+        let tun = Tun::open("tl35", true).unwrap();
+        assert!(tun.offload());
+        ip("link set tl35 up");
+        ip("route add 10.35.0.0/24 dev tl35");
+        // A segment of each 20 bytes, in order, in bursts that GRO meets in one poll.
+        let sender = std::process::Command::new("ip")
+            .args(["netns", "exec", "tlsend", "python3", "-c", SMALL_SEGMENTS])
+            .args([SEGMENT.to_string(), SEGMENTS.to_string()])
+            .status();
+        let counters = OffloadCounters::default();
+        let (mut got, mut big, mut batch) =
+            (std::collections::BTreeMap::new(), Vec::new(), Vec::new());
+        let until = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut fresh = Fresh;
+        while got
+            .values()
+            .map(|bytes: &Vec<u8>| bytes.len())
+            .sum::<usize>()
+            < SEGMENT * SEGMENTS
+        {
+            let read = tun.read_batch(&mut fresh, &mut batch, 64, 1280, &counters, &mut big);
+            let Ok(read) = tokio::time::timeout_at(until, read).await else {
+                break;
+            };
+            read.unwrap();
+            for packet in batch.drain(..) {
+                let packet: Vec<u8> = packet;
+                if packet[9] != 6 {
+                    continue;
+                }
+                let seq = u32::from_be_bytes(packet[24..28].try_into().unwrap());
+                got.insert(seq, packet[40..].to_vec());
+            }
+        }
+        assert!(sender.unwrap().success());
+        let mut sizes = std::collections::BTreeMap::new();
+        for payload in got.values() {
+            *sizes.entry(payload.len()).or_insert(0) += 1;
+        }
+        println!(
+            "segments by size {sizes:?}; {} cut, {} dropped",
+            counters.cut.load(Relaxed),
+            counters.dropped.load(Relaxed)
+        );
+        let mut bytes = Vec::new();
+        for (seq, payload) in &got {
+            assert_eq!(*seq as usize, 1000 + bytes.len(), "a gap before {seq}");
+            bytes.extend_from_slice(payload);
+        }
+        let sent: Vec<u8> = (0..SEGMENT * SEGMENTS).map(|i| (i % 251) as u8).collect();
+        assert_eq!(bytes.len(), sent.len(), "bytes that arrived");
+        assert_eq!(bytes, sent);
+        assert!(
+            counters.cut.load(Relaxed) > 0,
+            "no joined packet came: GRO didn't join, and this tested nothing"
+        );
+        assert_eq!(counters.dropped.load(Relaxed), 0);
+        println!(
+            "{} joined packets cut, {} segments read",
+            counters.cut.load(Relaxed),
+            got.len()
+        );
+        ip("netns del tlsend");
+    }
+
+    /// Turns GRO on for `dev`, off by default on a veth device: `ethtool -K dev gro on`.
+    fn gro_on(dev: &str) {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        const SIOCETHTOOL: libc::c_ulong = 0x8946;
+        const ETHTOOL_SGRO: u32 = 0x2c;
+        #[repr(C)]
+        struct Request {
+            name: [u8; libc::IFNAMSIZ],
+            data: *mut [u32; 2],
+            _pad: [u8; 16],
+        }
+        let mut value = [ETHTOOL_SGRO, 1];
+        let mut req = Request {
+            name: [0; libc::IFNAMSIZ],
+            data: &mut value,
+            _pad: [0; 16],
+        };
+        req.name[..dev.len()].copy_from_slice(dev.as_bytes());
+        // SAFETY: a socket of our own, closed by the `OwnedFd`.
+        let socket =
+            unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(socket >= 0);
+        // SAFETY: open, and owned by nothing else.
+        let socket = unsafe { std::os::fd::OwnedFd::from_raw_fd(socket) };
+        // SAFETY: an `ifreq` pointing to a `struct ethtool_value`, both alive for the call.
+        let done = unsafe { libc::ioctl(socket.as_raw_fd(), SIOCETHTOOL, &mut req) };
+        assert_eq!(done, 0, "GRO on {dev}: {}", std::io::Error::last_os_error());
+    }
+
+    /// Attaches to `dev` an XDP program that lets every packet through, for as long as the returned
+    /// link is open: what gives a veth device its NAPI, and with it GRO. Two instructions, loaded
+    /// with `bpf()` itself.
+    fn xdp_pass(dev: &str) -> std::os::fd::OwnedFd {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        const BPF_PROG_LOAD: libc::c_long = 5;
+        const BPF_LINK_CREATE: libc::c_long = 28;
+        const BPF_PROG_TYPE_XDP: u32 = 6;
+        const BPF_XDP: u32 = 37;
+        // `r0 = 2` (XDP_PASS), `exit`; little-endian, as on x86-64 and arm64.
+        let insns: [u8; 16] = [0xb7, 0, 0, 0, 2, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0];
+        let licence = c"MIT";
+        let bpf = |cmd: libc::c_long, attr: &[u8]| {
+            // SAFETY: `attr` is a `bpf_attr` for `cmd`, and the pointers in it outlive the call.
+            let fd = unsafe { libc::syscall(libc::SYS_bpf, cmd, attr.as_ptr(), attr.len()) };
+            assert!(fd >= 0, "bpf {cmd}: {}", std::io::Error::last_os_error());
+            // SAFETY: a new descriptor of ours.
+            unsafe { OwnedFd::from_raw_fd(fd as i32) }
+        };
+        let mut load = [0u8; 128];
+        load[0..4].copy_from_slice(&BPF_PROG_TYPE_XDP.to_ne_bytes());
+        load[4..8].copy_from_slice(&2u32.to_ne_bytes());
+        load[8..16].copy_from_slice(&(insns.as_ptr() as u64).to_ne_bytes());
+        load[16..24].copy_from_slice(&(licence.as_ptr() as u64).to_ne_bytes());
+        load[68..72].copy_from_slice(&BPF_XDP.to_ne_bytes());
+        let program = bpf(BPF_PROG_LOAD, &load);
+        let name = std::ffi::CString::new(dev).unwrap();
+        // SAFETY: a C string.
+        let ifindex = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        assert_ne!(ifindex, 0, "{dev}");
+        let mut link = [0u8; 64];
+        link[0..4].copy_from_slice(&(program.as_raw_fd() as u32).to_ne_bytes());
+        link[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+        link[8..12].copy_from_slice(&BPF_XDP.to_ne_bytes());
+        bpf(BPF_LINK_CREATE, &link)
+    }
+
+    /// Sends `count` TCP segments of `size` bytes, an ACK each, of one flow from 198.51.100.2 to
+    /// 10.35.0.2, raw, with checksums, in bursts of 16: no more than a packet's page fragments hold, so
+    /// that GRO's joined packet goes to the TUN device as it is, and isn't cut again by the kernel
+    /// for want of support for fragment lists.
+    const SMALL_SEGMENTS: &str = r#"
+import socket, struct, sys, time
+size, count = int(sys.argv[1]), int(sys.argv[2])
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    while s >> 16: s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+src, dst = socket.inet_aton("198.51.100.2"), socket.inet_aton("10.35.0.2")
+raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+data = bytes(i % 251 for i in range(size * count))
+for burst in range(0, count, 16):
+    for i in range(burst, min(count, burst + 16)):
+        payload = data[i * size:(i + 1) * size]
+        tcp = struct.pack("!HHIIBBHHH", 40000, 7, 1000 + i * size, 1, 5 << 4, 0x10, 502, 0, 0) + payload
+        pseudo = src + dst + struct.pack("!BBH", 0, 6, len(tcp))
+        tcp = tcp[:16] + struct.pack("!H", csum(pseudo + tcp)) + tcp[18:]
+        ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp), i & 0xffff, 0x4000, 64, 6, 0, src, dst)
+        ip = ip[:10] + struct.pack("!H", csum(ip)) + ip[12:]
+        raw.sendto(ip + tcp, ("10.35.0.2", 0))
+    time.sleep(0.01)
+"#;
 }
