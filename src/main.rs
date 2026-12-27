@@ -327,6 +327,16 @@ async fn stop_using(config: &Config, exit: &config::ExitNode) {
     }
 }
 
+/// The uplinks whose strict reverse-path check keeps their neighbours out (ADR 0002, 5), read
+/// from `/proc`. None where there is no such check, as on a Mac.
+fn strict_rp_filter(tun: &str) -> Vec<String> {
+    let conf = std::path::Path::new("/proc/sys/net/ipv4/conf");
+    match std::fs::read_to_string("/proc/net/route") {
+        Ok(routes) => exit_use::strict_rp_filter(conf, &routes, &[tun, exit_use::DROP_LINK]),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Warns if the machine's resolvers are on its own networks, which without `allow_lan` go into the
 /// tunnel, where the exit node doesn't let them through: the machine's names then go unanswered.
 /// The node's own lookups are not affected: they go past the tunnel.
@@ -445,9 +455,17 @@ async fn use_exit_node(
         } else {
             Vec::new()
         };
-        let now = (wanted.clone(), there, direct, lan);
+        let strict = strict_rp_filter(tun);
+        let now = (wanted.clone(), there, direct, lan, strict);
         if last.as_ref() != Some(&now) {
-            let (wanted, there, direct, lan) = &now;
+            let (wanted, there, direct, lan, strict) = &now;
+            if !strict.is_empty() && last.as_ref().is_none_or(|(.., before)| before != strict) {
+                tracing::warn!(
+                    interfaces = ?strict,
+                    "{}",
+                    exit_use::strict_rp_filter_text(strict)
+                );
+            }
             let prefs = tailscale::RoutePrefs {
                 exit_node: there.clone(),
                 accept_subnet_routes: true,
@@ -469,6 +487,7 @@ async fn use_exit_node(
                 node: wanted.clone(),
                 there: there.is_some(),
                 direct_when_gone: exit.when_gone == config::WhenGone::Direct,
+                strict_rp_filter: strict.clone(),
             });
             last = Some(now);
         }

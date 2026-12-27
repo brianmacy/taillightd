@@ -159,6 +159,9 @@ pub struct Using {
     pub there: bool,
     /// Whether the host's traffic goes out directly while it isn't, instead of nowhere.
     pub direct_when_gone: bool,
+    /// The interfaces whose strict reverse-path check keeps machines on their networks from
+    /// reaching this one (ADR 0002, 5).
+    pub strict_rp_filter: Vec<String>,
 }
 
 impl Using {
@@ -882,6 +885,12 @@ impl Status {
         line("Exit node", self.exit_node_text());
         if let Some(using) = &self.using {
             line("Using", using.text());
+            if !using.strict_rp_filter.is_empty() {
+                line(
+                    "Neighbours",
+                    crate::exit_use::strict_rp_filter_text(&using.strict_rp_filter),
+                );
+            }
         }
         if self.held_down {
             line("Down", "offers nothing until `taillightd up`".into());
@@ -1220,6 +1229,7 @@ mod tests {
                 node: "egress-2".into(),
                 there: true,
                 direct_when_gone: false,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -1236,6 +1246,30 @@ mod tests {
         assert!(using(&status).contains("goes out directly until it is"));
         status.using = None;
         assert_eq!(using(&status), "");
+    }
+
+    #[test]
+    fn status_says_which_neighbours_may_not_reach_this_machine() {
+        let mut status = Status {
+            using: Some(Using {
+                node: "egress-2".into(),
+                there: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!status.text().contains("Neighbours"));
+        status.using.as_mut().unwrap().strict_rp_filter = vec!["eth0".into()];
+        let text = status.text();
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("Neighbours"))
+            .unwrap();
+        assert!(line.contains("same network as eth0"), "{line}");
+        assert!(
+            line.contains("`sysctl -w net.ipv4.conf.eth0.rp_filter=2`"),
+            "{line}"
+        );
     }
 
     #[test]

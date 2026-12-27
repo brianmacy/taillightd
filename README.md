@@ -186,7 +186,10 @@ and also while taillightd is stopped, when what isn't routed past the tunnel goe
 its own, `taillight-drop`, that nobody reads, or nowhere. Connections from other interfaces are still
 answered then; a UDP server bound to the wildcard address without `IP_PKTINFO` may not be, at any time,
 as its answers can leave from another address. Where that device can't be made, a log line says that
-nothing coming in is answered while taillightd is stopped.
+nothing coming in is answered while taillightd is stopped. On an interface whose reverse-path check is
+strict (`rp_filter` 1), the machine doesn't answer its neighbours' ARP requests while it uses an exit
+node, so machines on that network may not reach it: `status` and the log say so and name the sysctl that
+lets them, `net.ipv4.conf.<interface>.rp_filter=2`.
 `sudo taillightd exit-node off`, with taillightd stopped, lets the machine out directly again and takes
 that link away; removing the package does it too. With `direct`, the machine goes out
 directly while the node is gone, and when taillightd stops. `status` says which node it uses and whether

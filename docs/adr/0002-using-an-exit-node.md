@@ -185,6 +185,19 @@ answer is no reply of its connection to conntrack, so it is never routed again a
 while taillightd runs and while it is stopped; it never takes the uplink with a wrong source. Servers
 bound to their address, and TCP, are not affected. Go has the same limit, and none of these replies at
 all.
+
+**Strict reverse-path checks and ARP.** Where an uplink's effective `rp_filter` (the larger of
+`all`'s and its own) is 1, the host doesn't answer its neighbours' ARP requests while it uses an
+exit node: ARP has no connection mark, so the check looks the neighbour up by rule 5270 in table 52,
+finds the tunnel, and fails. A machine on that network that hasn't the host's address in its
+neighbour table can't reach it; one that has reaches it, by the marks, until its entry is gone. Shown
+in a namespace test: strict, the client's entry for the host stays incomplete; with `rp_filter=2`, or
+with the entries already there, its connection is answered. Go's rules have the same limit without
+`--exit-node-allow-lan-access`. taillightd changes no host setting for it, and throwing the LAN out
+of table 52 would let the host's traffic to the LAN past the tunnel: instead `status` and a log line
+name the interfaces and the sysctl that lifts the limit (`net.ipv4.conf.<interface>.rp_filter=2`),
+from `/proc`. The namespace test fixes both neighbour entries, so that it tests the IP path under a
+strict check.
 - The log says so at `systemctl stop`: "exit node: blocking; this host has no internet until
   taillightd runs again or `taillightd exit-node off`".
 - **`taillightd exit-node off`** removes the rules, table 52, the drop link and the marks' chains.

@@ -7,7 +7,8 @@
   `allow_lan`, and `when_gone: block` (the default: nothing leaves but through the exit node,
   also while taillightd is stopped, until `taillightd exit-node off`) or `direct`. Connections
   that come in on other interfaces are answered past the tunnel. `systemctl reload` follows a
-  change of node; `status` says which it uses. (#31)
+  change of node; `status` says which it uses, and names the interfaces whose strict
+  reverse-path check keeps machines on their network from reaching this one meanwhile. (#31)
 - **Changed:** `exit_node` is a table now, `exit_node: { offer: true }`; `exit_node: true` and
   `false` still work until 1.0, with a warning. (#31)
 

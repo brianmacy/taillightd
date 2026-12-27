@@ -365,6 +365,44 @@ mod linux {
     }
 }
 
+/// The interfaces with a route in the main table whose reverse-path check is strict: the larger
+/// of `all`'s `rp_filter` and their own is 1. Their neighbours' ARP requests are checked without a
+/// mark, find table 52's way into the tunnel and go unanswered (ADR 0002, 5), so machines on those
+/// networks may not reach this one while it uses an exit node. `conf` is `/proc/sys/net/ipv4/conf`
+/// and `routes` `/proc/net/route` as read; `ours` the interfaces of taillightd's own.
+pub fn strict_rp_filter(conf: &std::path::Path, routes: &str, ours: &[&str]) -> Vec<String> {
+    let value = |dev: &str| -> u8 {
+        std::fs::read_to_string(conf.join(dev).join("rp_filter"))
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    let all = value("all");
+    let devs: BTreeSet<&str> = routes
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|dev| *dev != "lo" && !ours.contains(dev))
+        .collect();
+    devs.into_iter()
+        .filter(|dev| all.max(value(dev)) == 1)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What `status` and the log say of [`strict_rp_filter`]'s interfaces.
+pub fn strict_rp_filter_text(devs: &[String]) -> String {
+    let sysctls: Vec<String> = devs
+        .iter()
+        .map(|dev| format!("`sysctl -w net.ipv4.conf.{dev}.rp_filter=2`"))
+        .collect();
+    format!(
+        "machines on the same network as {} may not reach this one while it uses the exit node, as the reverse-path check is strict there; {} lets them",
+        devs.join(", "),
+        sysctls.join(" and ")
+    )
+}
+
 /// The mark of the daemon's own sockets, or 0 for none: [`MARK`] while it uses an exit node.
 static OWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -840,9 +878,33 @@ mod tests {
         ip("-n tlc -6 addr add fd00:19::2/64 dev c1 nodad");
         ip("-n tlc route add default via 198.19.1.1");
         ip("-n tlc -6 route add default via fd00:19::1");
+        // Each side's neighbour entry for the other, fixed: under a strict reverse-path check the
+        // host doesn't answer its neighbours' ARP requests while it uses an exit node (ADR 0002,
+        // 5), which `status` says. What is tested here is the IP path.
+        let host_mac = std::fs::read_to_string("/sys/class/net/c0/address").unwrap();
+        let client_mac = run("ip", "netns exec tlc cat /sys/class/net/c1/address");
+        let (host_mac, client_mac) = (host_mac.trim(), client_mac.trim());
+        ip(&format!(
+            "neigh replace 198.19.1.2 lladdr {client_mac} dev c0 nud permanent"
+        ));
+        ip(&format!(
+            "-n tlc neigh replace 198.19.1.1 lladdr {host_mac} dev c1 nud permanent"
+        ));
         sysctl("ipv4/ip_forward", "1");
         sysctl("ipv6/conf/all/forwarding", "1");
         // A strict reverse-path check where the client's packets come in.
+        sysctl("ipv4/conf/all/rp_filter", "1");
+        sysctl("ipv4/conf/c0/rp_filter", "1");
+        // Found as `status` finds it, from this namespace's /proc: strict with 1, not with 2.
+        let strict = || {
+            let routes = std::fs::read_to_string("/proc/net/route").unwrap();
+            let conf = std::path::Path::new("/proc/sys/net/ipv4/conf");
+            strict_rp_filter(conf, &routes, &["tl52", DROP_LINK])
+        };
+        assert!(strict().contains(&"c0".to_owned()), "{:?}", strict());
+        sysctl("ipv4/conf/all/rp_filter", "2");
+        sysctl("ipv4/conf/c0/rp_filter", "2");
+        assert!(!strict().contains(&"c0".to_owned()), "{:?}", strict());
         sysctl("ipv4/conf/all/rp_filter", "1");
         sysctl("ipv4/conf/c0/rp_filter", "1");
 
@@ -1191,6 +1253,41 @@ mod tests {
 
     /// What `ip -j` lists reads back as what was written, so that nothing is added twice and
     /// only what isn't wanted is taken away.
+    /// rp_filter as the kernel takes it: the larger of `all`'s and the interface's, so strict (1)
+    /// where either is 1 and neither 2; loose (2) and off (0) are left alone, and so are the
+    /// interfaces without a route and taillightd's own.
+    #[test]
+    fn strict_reverse_path_checks_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = |dev: &str, value: &str| {
+            std::fs::create_dir_all(dir.path().join(dev)).unwrap();
+            std::fs::write(dir.path().join(dev).join("rp_filter"), format!("{value}\n")).unwrap();
+        };
+        let routes = "Iface\tDestination\tGateway\tFlags\n\
+            eth0\t00000000\t0101A8C0\t0003\n\
+            eth0\t0001A8C0\t00000000\t0001\n\
+            eth1\t000A0A0A\t00000000\t0001\n\
+            tl0\t00004064\t00000000\t0001\n\
+            lo\t0000007F\t00000000\t0001\n";
+        for dev in ["eth0", "eth1", "eth2", "tl0", "lo"] {
+            set(dev, "1");
+        }
+        set("all", "0");
+        let strict = |routes: &str| strict_rp_filter(dir.path(), routes, &["tl0"]);
+        assert_eq!(strict(routes), ["eth0", "eth1"]);
+        set("eth1", "2");
+        assert_eq!(strict(routes), ["eth0"]);
+        set("eth0", "0");
+        set("all", "1");
+        assert_eq!(strict(routes), ["eth0"], "all's 1 with the interface's 0");
+        set("eth0", "2");
+        assert!(strict(routes).is_empty(), "2 on each, with all's 1");
+        assert!(strict("Iface\tDestination\n").is_empty());
+        let text = strict_rp_filter_text(&["eth0".into(), "eth1".into()]);
+        assert!(text.contains("same network as eth0, eth1"), "{text}");
+        assert!(text.contains("`sysctl -w net.ipv4.conf.eth0.rp_filter=2` and `sysctl -w net.ipv4.conf.eth1.rp_filter=2`"), "{text}");
+    }
+
     #[test]
     fn ip_s_lists_read_back() {
         let rules = parse_rules(
