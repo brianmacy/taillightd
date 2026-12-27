@@ -312,6 +312,98 @@ fn cut<B: Buffers>(
     }
 }
 
+const TUNSETPERSIST: libc::c_ulong = 0x4004_54cb;
+const SIOCGIFFLAGS: libc::c_ulong = 0x8913;
+const SIOCSIFFLAGS: libc::c_ulong = 0x8914;
+
+/// Attaches to the TUN device `name`, made if it isn't there: plain, without offload.
+fn attach(name: &str) -> anyhow::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_CLOEXEC)
+        .open("/dev/net/tun")
+        .context("opening /dev/net/tun")?;
+    let mut req = if_req(name, IFF_TUN | IFF_NO_PI)?;
+    // SAFETY: TUNSETIFF reads and writes one `struct ifreq`; `req` has its layout and size and
+    // lives for the whole call. The fd is open.
+    if unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF as _, &mut req) } < 0 {
+        return Err(io::Error::last_os_error()).with_context(|| format!("TUNSETIFF {name}"));
+    }
+    Ok(file)
+}
+
+fn if_req(name: &str, flags: libc::c_short) -> anyhow::Result<IfReq> {
+    if name.len() >= libc::IFNAMSIZ {
+        bail!("{name} is too long for an interface name");
+    }
+    let mut req = IfReq {
+        name: [0; libc::IFNAMSIZ],
+        flags,
+        _pad: [0; 22],
+    };
+    req.name[..name.len()].copy_from_slice(name.as_bytes());
+    Ok(req)
+}
+
+/// Makes `name` a TUN device that stays when no program has it open, as the drop link of ADR
+/// 0002 (5) is: what the kernel sends to it, nobody reads, and it drops. Leaves it as it is if it
+/// is there already.
+pub fn make_persistent(name: &str) -> anyhow::Result<()> {
+    let file = attach(name)?;
+    // SAFETY: TUNSETPERSIST takes an int by value. The fd is open.
+    if unsafe { libc::ioctl(file.as_raw_fd(), TUNSETPERSIST as _, 1 as libc::c_int) } < 0 {
+        return Err(io::Error::last_os_error()).with_context(|| format!("making {name} stay"));
+    }
+    Ok(())
+}
+
+/// Takes a TUN device that [`make_persistent`] made away, if it is there.
+pub fn remove_persistent(name: &str) -> anyhow::Result<()> {
+    if !has_link(name) {
+        return Ok(());
+    }
+    let file = attach(name)?;
+    // SAFETY: as in make_persistent. The device goes when the fd is closed, at the end.
+    if unsafe { libc::ioctl(file.as_raw_fd(), TUNSETPERSIST as _, 0 as libc::c_int) } < 0 {
+        return Err(io::Error::last_os_error()).with_context(|| format!("letting {name} go"));
+    }
+    Ok(())
+}
+
+/// Whether there is a network interface of that name.
+pub fn has_link(name: &str) -> bool {
+    std::path::Path::new("/sys/class/net").join(name).exists()
+}
+
+/// Sets the interface up, by `SIOCSIFFLAGS`.
+pub fn set_up(name: &str) -> anyhow::Result<()> {
+    use std::os::fd::FromRawFd as _;
+    #[cfg(target_os = "linux")]
+    let kind = libc::SOCK_DGRAM | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let kind = libc::SOCK_DGRAM;
+    // SAFETY: a plain socket call; the fd is checked and owned at once.
+    let fd = unsafe { libc::socket(libc::AF_INET, kind, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error()).context("a socket for SIOCSIFFLAGS");
+    }
+    // SAFETY: `fd` is a new socket that nothing else owns.
+    let socket = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    let mut req = if_req(name, 0)?;
+    // SAFETY: SIOCGIFFLAGS and SIOCSIFFLAGS read and write one `struct ifreq`, which `req` is,
+    // for the whole call. The fd is open.
+    if unsafe { libc::ioctl(socket.as_raw_fd(), SIOCGIFFLAGS as _, &mut req) } < 0 {
+        return Err(io::Error::last_os_error()).with_context(|| format!("the flags of {name}"));
+    }
+    req.flags |= libc::IFF_UP as libc::c_short;
+    // SAFETY: as above.
+    if unsafe { libc::ioctl(socket.as_raw_fd(), SIOCSIFFLAGS as _, &mut req) } < 0 {
+        return Err(io::Error::last_os_error()).with_context(|| format!("setting {name} up"));
+    }
+    Ok(())
+}
+
 /// Needs Linux's namespaces, which the tests on a Mac lack.
 #[cfg(all(test, target_os = "linux"))]
 mod tests {

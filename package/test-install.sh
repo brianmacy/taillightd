@@ -77,12 +77,17 @@ sudo journalctl -u taillightd --no-pager | grep -q "Watchdog timeout"
 # An exit node's rules left in place by a stop with `when_gone: block` (with an empty table here,
 # so that nothing goes anywhere else) stay through an upgrade, and go with the package (ADR 0002).
 sudo ip rule add pref 5270 lookup 52
+sudo ip tuntap add dev taillight-drop mode tun
 exit_rule() { ip rule show pref 5270 | grep -q 'lookup 52'; }
+drop_link() { ip link show dev taillight-drop >/dev/null 2>&1; }
 sudo apt-get install -y --reinstall "$DEB"
-exit_rule || { echo "an upgrade took the exit node's rules away" >&2; exit 1; }
+if ! exit_rule || ! drop_link; then
+    echo "an upgrade took the exit node's rules or drop link away" >&2
+    exit 1
+fi
 sudo apt-get purge -y taillightd
-if exit_rule; then
-    echo "removing the package left the exit node's rules" >&2
+if exit_rule || drop_link; then
+    echo "removing the package left the exit node's rules or drop link" >&2
     exit 1
 fi
 [[ ! -e /var/lib/taillightd && ! -e /usr/bin/taillightd ]]

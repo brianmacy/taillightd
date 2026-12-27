@@ -182,8 +182,13 @@ answered past the tunnel too, and what the machine forwards (containers, VMs) go
 the node. Link-local addresses (a cloud's metadata service), multicast and broadcast never go into it.
 
 With `when_gone: block`, nothing leaves the machine but through the exit node: while that node is gone,
-and also while taillightd is stopped. `sudo taillightd exit-node off`, with taillightd stopped, lets the
-machine out directly again; removing the package does it too. With `direct`, the machine goes out
+and also while taillightd is stopped, when what isn't routed past the tunnel goes into a TUN device of
+its own, `taillight-drop`, that nobody reads, or nowhere. Connections from other interfaces are still
+answered then; a UDP server bound to the wildcard address without `IP_PKTINFO` may not be, at any time,
+as its answers can leave from another address. Where that device can't be made, a log line says that
+nothing coming in is answered while taillightd is stopped.
+`sudo taillightd exit-node off`, with taillightd stopped, lets the machine out directly again and takes
+that link away; removing the package does it too. With `direct`, the machine goes out
 directly while the node is gone, and when taillightd stops. `status` says which node it uses and whether
 it is there. `systemctl reload taillightd` reads `use`, `allow_lan` and `when_gone` again; starting or
 stopping to use one takes a restart. The node's own names are looked up with the uplink's resolvers

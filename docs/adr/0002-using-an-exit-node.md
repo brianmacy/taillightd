@@ -105,9 +105,10 @@ the tunnel; the node reaches control and DERP.
 When an exit node is in use:
 
 - `0.0.0.0/0` and `::/0` go into table 52 (`exit_node.table`, default 52), through the TUN, with
-  the rules above at the same preferences. Behind them, at a higher metric, **`unreachable
-  default`** for both versions: when the TUN goes, as at a stop or a crash, its routes go with it
-  and the unreachable ones remain.
+  the rules above at the same preferences. Behind them, at a higher metric, a **default into the
+  drop link** `taillight-drop`, and behind that, at a higher one still, **`unreachable`**, for both
+  versions (5): when the TUN goes, as at a stop or a crash, its routes go with it and these
+  remain.
 - Subnet routes and peers' addresses stay in the main table, as now.
 - **Always off the tunnel**, whatever `allow_lan` says, as `throw` routes in table 52:
   link-local (`169.254.0.0/16`, `fe80::/10`, which covers a cloud's metadata address
@@ -147,12 +148,47 @@ Go lacks this (above).
 With `block`, nothing may leak between a stop and the next start (a restart, an upgrade, a
 crash). So at a stop with `block`:
 
-- The rules (5210 to 5270), table 52's `unreachable` and `throw` routes, and the marks' chains
-  **stay**. The TUN's routes go with the TUN. Between stop and start the host has no internet but
-  its LAN (with `allow_lan`); connections in from the uplink still get their replies.
+- The rules (5210 to 5270), table 52's defaults behind the TUN's and `throw` routes, the drop link and the
+  marks' chains **stay**. The TUN's routes go with the TUN. Between stop and start the host has no
+  internet but its LAN (with `allow_lan`); connections in from the uplink still get their replies.
+
+**Why a drop link, not `unreachable`.** With only `unreachable` behind the TUN, a reply to a
+connection from another interface finds no route at its first lookup, which is by the socket's
+mark, 0: a TCP SYN-ACK, an established connection's next segment, a UDP answer. The kernel gives
+up before the output chain could put the connection's mark on it and route it again, so while
+taillightd is stopped the owner's SSH to a server is cut off. The drop link gives that first
+lookup a route: a TUN device of our own that no program reads, made to stay (`TUNSETPERSIST`), up,
+with no address. The kernel drops what it sends there. A TUN, and not a `dummy`, because taillightd
+needs the TUN driver anyway and some kernels (Kata's among them) have no `dummy`: one path, the one
+that the tests run. The output
+chain then marks the reply and the kernel routes it again by the main table, as while the TUN is
+there. What nothing routes again goes into the drop link and nowhere else, also once nftables is
+flushed: the block doesn't depend on nftables. A rule in the marks table refuses what goes into
+the drop link (a TCP reset, an ICMP error to the host itself), so that the host's own programs
+fail at once instead of waiting; that is a courtesy, not the block.
+
+The two others were worse. Leaving `unreachable` and saying so locks the owner out of SSH on a
+server whose daemon stops or is being upgraded. `net.ipv4.tcp_fwmark_accept=1` changes how every
+program's accepted sockets in the namespace are routed, whoever set the mark, and leaves UDP out.
+
+With nobody attached, the drop link has no carrier, and its routes are marked `linkdown`. A host
+with `ignore_routes_with_linkdown=1` skips them, so taillightd sets it to 0 for the drop link
+itself. Where the kernel goes by `all` anyway, or somebody deletes the link, `unreachable` stands
+behind it: the lookup never goes on to the main table, and only the answers to connections from
+elsewhere are lost while taillightd is stopped. Where the link can't be made, `unreachable` stands
+alone, and the log says once that connections from other interfaces aren't answered while
+taillightd is stopped.
+
+A UDP server bound to the wildcard address, without `IP_PKTINFO`, answers from whatever source the
+first lookup picks for the TUN or the drop link. Unless that is the address it was asked at, the
+answer is no reply of its connection to conntrack, so it is never routed again and goes nowhere,
+while taillightd runs and while it is stopped; it never takes the uplink with a wrong source. Servers
+bound to their address, and TCP, are not affected. Go has the same limit, and none of these replies at
+all.
 - The log says so at `systemctl stop`: "exit node: blocking; this host has no internet until
   taillightd runs again or `taillightd exit-node off`".
-- **`taillightd exit-node off`** removes the rules, table 52 and the marks' chains. The next start
+- **`taillightd exit-node off`** removes the rules, table 52, the drop link and the marks' chains.
+  The next start
   with `exit_node.use` set puts them back. Removing the package runs it (`prerm`).
 - With `direct`, a stop removes everything at once, as the firewall's table is removed now.
 
@@ -194,8 +230,8 @@ the node's address, and the exit node drops them. Decision: they follow the host
 
 - taillightd's table masquerades what leaves through the TUN from any source but the node's
   addresses to the node's address on the TUN (`oifname <tun> masquerade`).
-- Under `block` they never leave directly: the `unreachable` default holds for forwarded packets
-  as for the host's own.
+- Under `block` they never leave directly: the drop link default holds for forwarded packets as
+  for the host's own. They get no mark: only connections to the host itself do (4).
 - Test: a network namespace that the host forwards for reaches the internet with the exit node's
   address, and nothing at all with the exit node gone and `block`.
 
@@ -231,6 +267,11 @@ the node's address, and the exit node drops them. Decision: they follow the host
   it is back.
 - Start with `block` and the chosen node absent (2).
 - An SSH session in from the uplink survives choosing an exit node, a stop and a restart (4, 5).
+  In a namespace, with a real TUN whose holder is killed with SIGKILL and a strict reverse-path
+  check: a TCP connection from another interface made before goes on, new ones and UDP to a server
+  bound to its address are answered with the right source, IPv4 and IPv6; nothing new from the
+  host or a forwarded namespace leaves by the uplink, also after `nft flush ruleset`; `exit-node
+  off` takes the drop link away.
 - A stop with `block` leaves the host with no internet, `exit-node off` gives it back, and a
   restart leaks nothing in between (5).
 - A reload switches nodes without a restart (6).

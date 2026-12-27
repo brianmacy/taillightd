@@ -95,7 +95,8 @@ Each of these is a rule of taillightd's own table. Leaving one out has the effec
 ## Using an exit node
 
 With `exit_node: { use: ... }` ([ADR 0002](adr/0002-using-an-exit-node.md)), taillightd still puts its own
-routing rules and table 52 in place (`ip rule`, `ip route`), as those are what using an exit node is;
+routing rules, table 52 and its drop link `taillight-drop` in place (`ip rule`, `ip route`, a TUN device), as
+those are what using an exit node is;
 everything else in this list stays the host's, and so does this, which `firewall: own` does itself with a
 table `inet taillightd_marks` and two sysctls:
 
@@ -104,7 +105,9 @@ table `inet taillightd_marks` and two sysctls:
    of its packets gets that meta mark back, in prerouting (before DNAT) and in an output chain of
    `type route`, which routes the host's replies again by it. Without it, the host answers them into
    the tunnel: an admin's SSH from the LAN hangs, and with `when_gone: block` nothing answers at all.
-   `exit_use::marks_ruleset` in the source is the reference.
+   Refusing what goes into `taillight-drop` in output, as `firewall: own` does, lets the host's programs
+   fail at once; it is not needed for the block. `exit_use::marks_ruleset` in the source is the
+   reference.
 2. **Masquerade into the tunnel** what the host forwards there (containers, VMs) to the node's
    addresses, and let it through: the exit node takes only the node's own.
 3. **`net.ipv4.conf.<tunnel>.rp_filter = 2`** and **`net.ipv4.conf.all.src_valid_mark = 1`**: the
