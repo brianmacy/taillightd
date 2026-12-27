@@ -6,8 +6,8 @@
   node, by Go's table 52 and rules, with the node's own sockets past it by the mark `0x80000`.
   `allow_lan`, and `when_gone: block` (the default: nothing leaves but through the exit node,
   also while taillightd is stopped, until `taillightd exit-node off`) or `direct`. Connections
-  that come in on other interfaces are answered past the tunnel. `status` says which it
-  uses. (#31)
+  that come in on other interfaces are answered past the tunnel. `systemctl reload` follows a
+  change of node; `status` says which it uses. (#31)
 - **Changed:** `exit_node` is a table now, `exit_node: { offer: true }`; `exit_node: true` and
   `false` still work until 1.0, with a warning. (#31)
 

@@ -14,6 +14,8 @@ NotifyAccess=main
 WatchdogSec=30
 ExecStart=/usr/bin/taillightd run /etc/taillightd/taillightd.yaml
 ExecStartPre=/usr/bin/taillightd check /etc/taillightd/taillightd.yaml
+# Reads the exit node it uses again: `use`, `allow_lan` and `when_gone`.
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=1
 # The node stops within 3 s; the runtime gets 1 s more.

@@ -179,7 +179,7 @@ fn main() -> anyhow::Result<()> {
         "run" => {
             let config = Config::load(&path)?;
             log();
-            block_on(run(config))
+            block_on(run(config, &path))
         }
         "ssh" => {
             let config = Config::load(&path)?;
@@ -227,7 +227,7 @@ fn block_on<T>(work: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<
     result
 }
 
-async fn run(config: Config) -> anyhow::Result<()> {
+async fn run(config: Config, path: &std::path::Path) -> anyhow::Result<()> {
     // Before anything that another one would lose: its socket, its table, its node.
     let _only = only_instance(state_dir(&config), std::path::Path::new(RUN_DIR))?;
     let mut terminate = signal(SignalKind::terminate())?;
@@ -249,14 +249,16 @@ async fn run(config: Config) -> anyhow::Result<()> {
     if config.exit_node.use_node.is_some() {
         own_sockets_past_the_tunnel(&config)?;
     }
+    let (exit_node, exit_node_now) = tokio::sync::watch::channel(config.exit_node.clone());
     let work = async {
         let device = start_device(&config, name, &daemon).await?;
-        serve(&config, &device, &daemon).await
+        serve(&config, &device, &daemon, exit_node_now).await
     };
     let result = tokio::select! {
         result = work => result,
         result = local => result,
         () = watchdog(&config, &daemon) => unreachable!(),
+        result = reloads(path, &exit_node) => result,
         _ = terminate.recv() => Ok(()),
         _ = interrupt.recv() => Ok(()),
     };
@@ -275,7 +277,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         stop(&device).await;
     }
     if config.exit_node.use_node.is_some() {
-        stop_using(&config, &config.exit_node).await;
+        stop_using(&config, &exit_node.borrow()).await;
     }
     // The next one replaces it, but until then nobody should wait at it.
     if let Err(e) = std::fs::remove_file(&config.socket) {
@@ -350,6 +352,38 @@ fn warn_of_lan_resolvers(config: &Config, lan: &[IpNet]) {
     }
 }
 
+/// On SIGHUP, reads the settings again for the exit node that this machine uses: which one, and
+/// `allow_lan` and `when_gone`, are followed at once. Nothing else is: to start or stop using one,
+/// offering, or another table, taillightd starts again. Settings that don't load change nothing.
+async fn reloads(
+    path: &std::path::Path,
+    exit_node: &tokio::sync::watch::Sender<config::ExitNode>,
+) -> anyhow::Result<()> {
+    let mut hangup = signal(SignalKind::hangup()).context("listening for SIGHUP")?;
+    loop {
+        hangup.recv().await;
+        let new = match Config::load(path) {
+            Ok(config) => config.exit_node,
+            Err(e) => {
+                tracing::error!(error = %format!("{e:#}"), "the settings don't load; nothing changes");
+                continue;
+            }
+        };
+        let old = exit_node.borrow().clone();
+        match exit_use::reloadable(&old, &new) {
+            Ok(true) => {
+                tracing::info!(?new, "the exit node's settings, read again");
+                exit_node.send_replace(new);
+            }
+            Ok(false) => tracing::info!("the exit node's settings are as they were"),
+            Err(why) => tracing::error!(
+                why,
+                "taillightd has to start again for that; nothing changes"
+            ),
+        }
+    }
+}
+
 /// `taillightd exit-node off`: what a stop under `when_gone: block` left, taken away.
 async fn exit_node_off(config: &Config) -> anyhow::Result<()> {
     let table = config.exit_node.table;
@@ -369,7 +403,12 @@ async fn exit_node_off(config: &Config) -> anyhow::Result<()> {
 /// traffic goes into the TUN by the exit node's table, and the device sends it to that node while
 /// the node is there and offers itself. While it isn't, the traffic goes nowhere, or out directly
 /// with `when_gone: direct`. With no exit node to use, it waits for ever.
-async fn use_exit_node(config: &Config, device: &Device, daemon: &Daemon) -> anyhow::Result<()> {
+async fn use_exit_node(
+    config: &Config,
+    device: &Device,
+    daemon: &Daemon,
+    mut exit_node: tokio::sync::watch::Receiver<config::ExitNode>,
+) -> anyhow::Result<()> {
     if config.exit_node.use_node.is_none() {
         return std::future::pending().await;
     }
@@ -387,7 +426,7 @@ async fn use_exit_node(config: &Config, device: &Device, daemon: &Daemon) -> any
     let mut every = tokio::time::interval(config.uplink.interval());
     let mut last = None;
     loop {
-        let exit = &config.exit_node;
+        let exit = exit_node.borrow_and_update().clone();
         let wanted = exit.use_node.as_ref().context("no exit node to use")?;
         let peer = match wanted.parse::<std::net::IpAddr>() {
             Ok(ip) => device.peer_by_tailnet_ip(ip).await?,
@@ -435,6 +474,7 @@ async fn use_exit_node(config: &Config, device: &Device, daemon: &Daemon) -> any
         }
         tokio::select! {
             changed = changes.changed() => changed.context("following the peers")?,
+            changed = exit_node.changed() => changed.context("following the settings")?,
             _ = every.tick() => {}
         }
     }
@@ -641,7 +681,12 @@ async fn enrolled_key(config: &Config, secret: &str, daemon: &Daemon) -> String 
     }
 }
 
-async fn serve(config: &Config, device: &Arc<Device>, daemon: &Arc<Daemon>) -> anyhow::Result<()> {
+async fn serve(
+    config: &Config,
+    device: &Arc<Device>,
+    daemon: &Arc<Daemon>,
+    exit_node: tokio::sync::watch::Receiver<config::ExitNode>,
+) -> anyhow::Result<()> {
     // The addresses come with the first netmap, after sign-in.
     let (v4, v6) = loop {
         match (device.ipv4_addr().await, device.ipv6_addr().await) {
@@ -751,7 +796,7 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Arc<Daemon>) -> a
         result = watch_uplink(config, device, daemon) => result.context("watching the uplink"),
         result = peer_api => result.context("the peer api"),
         result = keep_rules(config, kept, &destinations, daemon) => result.context("keeping the firewall rules"),
-        result = use_exit_node(config, device, daemon) => result.context("using the exit node"),
+        result = use_exit_node(config, device, daemon, exit_node) => result.context("using the exit node"),
         () = report => unreachable!(),
     }
 }

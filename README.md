@@ -185,7 +185,8 @@ With `when_gone: block`, nothing leaves the machine but through the exit node: w
 and also while taillightd is stopped. `sudo taillightd exit-node off`, with taillightd stopped, lets the
 machine out directly again; removing the package does it too. With `direct`, the machine goes out
 directly while the node is gone, and when taillightd stops. `status` says which node it uses and whether
-it is there. A change of the settings takes a restart. The node's own names are looked up with the uplink's resolvers
+it is there. `systemctl reload taillightd` reads `use`, `allow_lan` and `when_gone` again; starting or
+stopping to use one takes a restart. The node's own names are looked up with the uplink's resolvers
 (systemd-resolved's own ones, past its stub), and the last addresses found are kept for when none answers.
 DNS for the rest of the machine is left as it is: resolvers on the machine's own networks (a home
 router) need `allow_lan`, or they go into the tunnel, where the exit node doesn't let them through; the log

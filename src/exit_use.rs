@@ -338,6 +338,25 @@ pub fn own(socket: &impl std::os::fd::AsRawFd) -> std::io::Result<()> {
     }
 }
 
+/// Whether `new` settings can replace `old` while the node runs, and whether they change anything:
+/// which node is used, `allow_lan` and `when_gone` can; starting or stopping to use one, offering
+/// one, and the table can't, as the node's sockets and the firewall are set up for them at start.
+pub fn reloadable(
+    old: &crate::config::ExitNode,
+    new: &crate::config::ExitNode,
+) -> Result<bool, &'static str> {
+    if old.use_node.is_some() != new.use_node.is_some() {
+        return Err("starting or stopping to use an exit node");
+    }
+    if old.offer != new.offer {
+        return Err("offering an exit node or no longer");
+    }
+    if old.table != new.table || old.external_marks != new.external_marks {
+        return Err("another table, or marks of the firewall's own");
+    }
+    Ok(old != new)
+}
+
 /// The nft table of the connection marks (ADR 0002, 4), apart from the firewall's: it stays while
 /// the node is stopped under `block`, so that connections that came in on another interface, an
 /// admin's SSH among them, are still answered past the tunnel.
@@ -437,6 +456,50 @@ mod tests {
                 "52"
             ]
         );
+    }
+
+    #[test]
+    fn only_some_settings_change_while_it_runs() {
+        use crate::config::{ExitNode, WhenGone};
+        let old = ExitNode {
+            offer: false,
+            use_node: Some("egress-2".into()),
+            ..ExitNode::default()
+        };
+        assert_eq!(reloadable(&old, &old.clone()), Ok(false));
+        for new in [
+            ExitNode {
+                use_node: Some("egress-3".into()),
+                ..old.clone()
+            },
+            ExitNode {
+                allow_lan: true,
+                ..old.clone()
+            },
+            ExitNode {
+                when_gone: WhenGone::Direct,
+                ..old.clone()
+            },
+        ] {
+            assert_eq!(reloadable(&old, &new), Ok(true), "{new:?}");
+        }
+        for new in [
+            ExitNode {
+                use_node: None,
+                offer: true,
+                ..old.clone()
+            },
+            ExitNode {
+                table: 53,
+                ..old.clone()
+            },
+            ExitNode {
+                external_marks: true,
+                ..old.clone()
+            },
+        ] {
+            assert!(reloadable(&old, &new).is_err(), "{new:?}");
+        }
     }
 
     /// In a namespace: unmarked traffic goes into the "TUN", marked traffic and what never enters

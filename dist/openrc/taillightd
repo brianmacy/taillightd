@@ -22,6 +22,15 @@ no_new_privs="yes"
 output_logger="logger -t taillightd -p daemon.info"
 error_logger="logger -t taillightd -p daemon.err"
 
+# Reads the exit node it uses again: `use`, `allow_lan` and `when_gone`.
+extra_started_commands="reload"
+
+reload() {
+	ebegin "Reloading ${RC_SVCNAME}"
+	supervise-daemon "${RC_SVCNAME}" --signal HUP
+	eend $?
+}
+
 depend() {
 	need net
 	after firewall nftables iptables ip6tables
