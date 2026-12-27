@@ -22,9 +22,11 @@ mod config;
 mod control;
 mod doh;
 mod enroll;
+mod exit_use;
 mod firewall;
 mod forward;
 mod host;
+mod lookup;
 mod notify;
 mod offload;
 mod pass;
@@ -67,6 +69,9 @@ usage: taillightd <command> [config.yaml]
   check    check the settings
   run      run the node (the service taillightd does)
   ssh      let the tailnet log in (the service taillightd-ssh does)
+  exit-node off
+           while taillightd is stopped, let this machine out directly again, where
+           `exit_node: { use: ..., when_gone: block }` left it going nowhere
   version  print the version
 
 The settings are in /etc/taillightd/taillightd.yaml unless another file is given.";
@@ -89,6 +94,12 @@ fn main() -> anyhow::Result<()> {
         Some("ping") if args.len() >= 2 => Some(args.remove(1)),
         _ => None,
     };
+    if args.first().map(String::as_str) == Some("exit-node") {
+        if args.get(1).map(String::as_str) != Some("off") {
+            bail!(USAGE);
+        }
+        args.remove(1);
+    }
     let (command, path) = match args.as_slice() {
         [command] => (command.as_str(), PathBuf::from(DEFAULT_CONFIG)),
         [command, path] => (command.as_str(), PathBuf::from(path)),
@@ -108,6 +119,11 @@ fn main() -> anyhow::Result<()> {
         "version" | "--version" | "-V" => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             Ok(())
+        }
+        "exit-node" => {
+            let config = Config::load(&path)?;
+            let _only = only_instance(state_dir(&config), std::path::Path::new(RUN_DIR))?;
+            block_on(exit_node_off(&config))
         }
         "check" => {
             let config = Config::load(&path)?;
@@ -221,10 +237,18 @@ async fn run(config: Config) -> anyhow::Result<()> {
         Some(name) => name.clone(),
         None => host::name()?,
     };
+    if config.exit_node.old_form {
+        tracing::warn!(
+            "`exit_node: true` and `false` mean `exit_node: {{ offer: ... }}` now; the old form goes at 1.0"
+        );
+    }
     let daemon = Arc::new(Daemon::new(&config, name.clone()));
     let local = control::serve(control::listen(&config.socket)?, daemon.clone());
     // Ready once `status` can answer: signing in may wait for long, on control or on a person.
     notify::send("READY=1");
+    if config.exit_node.use_node.is_some() {
+        own_sockets_past_the_tunnel(&config)?;
+    }
     let work = async {
         let device = start_device(&config, name, &daemon).await?;
         serve(&config, &device, &daemon).await
@@ -250,11 +274,170 @@ async fn run(config: Config) -> anyhow::Result<()> {
     if let Some(device) = daemon.take_device() {
         stop(&device).await;
     }
+    if config.exit_node.use_node.is_some() {
+        stop_using(&config, &config.exit_node).await;
+    }
     // The next one replaces it, but until then nobody should wait at it.
     if let Err(e) = std::fs::remove_file(&config.socket) {
         tracing::warn!(error = %e, "taking the local socket away");
     }
     result
+}
+
+/// Before the node: its sockets and the daemon's own get the mark, and its names are looked up
+/// past the tunnel (ADR 0002, 1 and 2), which may be gone, from the last run.
+fn own_sockets_past_the_tunnel(config: &Config) -> anyhow::Result<()> {
+    exit_use::mark_own();
+    tailscale::set_socket_mark(exit_use::MARK).context("marking the node's sockets")?;
+    let resolv_conf = config
+        .peer_api
+        .as_ref()
+        .map_or_else(config::PeerApi::default_resolv_conf, |api| {
+            api.resolv_conf.clone()
+        });
+    let uplink = lookup::uplink_resolv_conf(&resolv_conf);
+    let names = state_dir(config).join(OWN_NAMES);
+    let lookup = lookup::Lookup::new(&uplink, names)
+        .with_context(|| format!("the node's own lookups, with {}", uplink.display()))?;
+    tailscale::set_resolver(Some(Arc::new(lookup).into_resolver()));
+    tracing::info!(resolvers = %uplink.display(), "the node's own names are looked up past the tunnel");
+    Ok(())
+}
+
+/// What stays of using an exit node when the daemon stops (ADR 0002, 5): with `when_gone: block`,
+/// the rules and the table's unreachable route, so the machine's traffic still goes nowhere but
+/// through the exit node, and the connection marks, so connections from elsewhere are still
+/// answered; with `direct`, nothing.
+async fn stop_using(config: &Config, exit: &config::ExitNode) {
+    if exit.when_gone == config::WhenGone::Block {
+        tracing::warn!(
+            "this machine reaches the internet only through the exit node, also while taillightd is stopped: `taillightd exit-node off` lets it out directly"
+        );
+        return;
+    }
+    if let Err(e) = exit_use::remove(exit.table).await {
+        tracing::warn!(error = %e, "taking the exit node's table away");
+    }
+    if config.firewall == config::Firewall::Own
+        && let Err(e) = exit_use::unmark_connections().await
+    {
+        tracing::warn!(error = %e, "taking the connection marks away");
+    }
+}
+
+/// Warns if the machine's resolvers are on its own networks, which without `allow_lan` go into the
+/// tunnel, where the exit node doesn't let them through: the machine's names then go unanswered.
+/// The node's own lookups are not affected: they go past the tunnel.
+fn warn_of_lan_resolvers(config: &Config, lan: &[IpNet]) {
+    let resolv_conf = config
+        .peer_api
+        .as_ref()
+        .map_or_else(config::PeerApi::default_resolv_conf, |api| {
+            api.resolv_conf.clone()
+        });
+    let uplink = lookup::uplink_resolv_conf(&resolv_conf);
+    let resolvers = doh::resolvers_in(&uplink, 53).unwrap_or_default();
+    let local: Vec<_> = resolvers
+        .iter()
+        .map(|resolver| resolver.ip())
+        .filter(|ip| lan.iter().any(|net| net.contains(ip)))
+        .collect();
+    if !local.is_empty() {
+        tracing::warn!(
+            resolvers = ?local,
+            "this machine's resolvers are on its own network, which goes into the tunnel without `exit_node.allow_lan: true`: its names go unanswered"
+        );
+    }
+}
+
+/// `taillightd exit-node off`: what a stop under `when_gone: block` left, taken away.
+async fn exit_node_off(config: &Config) -> anyhow::Result<()> {
+    let table = config.exit_node.table;
+    let was = exit_use::in_place(table).await?;
+    exit_use::remove(table).await?;
+    if config.firewall == config::Firewall::Own {
+        exit_use::unmark_connections().await?;
+    }
+    match was {
+        true => println!("this machine goes out directly again"),
+        false => println!("nothing to take away: this machine already goes out directly"),
+    }
+    Ok(())
+}
+
+/// Uses the exit node that the configuration names while the node runs (ADR 0002): the host's
+/// traffic goes into the TUN by the exit node's table, and the device sends it to that node while
+/// the node is there and offers itself. While it isn't, the traffic goes nowhere, or out directly
+/// with `when_gone: direct`. With no exit node to use, it waits for ever.
+async fn use_exit_node(config: &Config, device: &Device, daemon: &Daemon) -> anyhow::Result<()> {
+    if config.exit_node.use_node.is_none() {
+        return std::future::pending().await;
+    }
+    let tun = &config.tun.name;
+    // With `firewall: external`, the host's own (docs/firewall.md).
+    if config.firewall == config::Firewall::Own {
+        exit_use::loosen(tun)?;
+        exit_use::mark_connections(tun).await?;
+    }
+    if !config.exit_node.allow_lan {
+        warn_of_lan_resolvers(config, &host::lan_subnets(tun).await?);
+    }
+    let mut changes = device.peer_changes().await?;
+    // The host's networks change without the peers: looked at again as often as the uplink.
+    let mut every = tokio::time::interval(config.uplink.interval());
+    let mut last = None;
+    loop {
+        let exit = &config.exit_node;
+        let wanted = exit.use_node.as_ref().context("no exit node to use")?;
+        let peer = match wanted.parse::<std::net::IpAddr>() {
+            Ok(ip) => device.peer_by_tailnet_ip(ip).await?,
+            Err(_) => device.peer_by_name(wanted).await?,
+        };
+        let there = peer
+            .filter(|peer| {
+                peer.offers_exit_node()
+                    && !peer.expired
+                    && !matches!(peer.status, tailscale::NodeStatus::Offline(_))
+            })
+            .map(|peer| peer.stable_id);
+        let direct = there.is_none() && exit.when_gone == config::WhenGone::Direct;
+        let lan = if exit.allow_lan {
+            host::lan_subnets(tun).await?
+        } else {
+            Vec::new()
+        };
+        let now = (wanted.clone(), there, direct, lan);
+        if last.as_ref() != Some(&now) {
+            let (wanted, there, direct, lan) = &now;
+            let prefs = tailscale::RoutePrefs {
+                exit_node: there.clone(),
+                accept_subnet_routes: true,
+            };
+            device.set_route_prefs(prefs).await?;
+            exit_use::apply(tun, exit.table, *direct, lan).await?;
+            match (there, direct) {
+                (Some(_), _) => tracing::info!(node = wanted, ?lan, "using the exit node"),
+                (None, true) => tracing::warn!(
+                    node = wanted,
+                    "the exit node is not there: going out directly"
+                ),
+                (None, false) => tracing::warn!(
+                    node = wanted,
+                    "the exit node is not there: this machine's traffic goes nowhere until it is"
+                ),
+            }
+            daemon.using(control::Using {
+                node: wanted.clone(),
+                there: there.is_some(),
+                direct_when_gone: exit.when_gone == config::WhenGone::Direct,
+            });
+            last = Some(now);
+        }
+        tokio::select! {
+            changed = changes.changed() => changed.context("following the peers")?,
+            _ = every.tick() => {}
+        }
+    }
 }
 
 /// Tells systemd, if it watches, that the daemon is alive: while the uplink watcher's rounds keep
@@ -423,6 +606,8 @@ const INSTANCE_LOCK: &str = "taillightd.lock";
 const RUN_DIR: &str = "/run/taillightd";
 
 const TAILNET_LOCK_FOLDER: &str = "tailnet-lock";
+/// The last addresses found for the node's own names, while it uses an exit node.
+const OWN_NAMES: &str = "own-names.json";
 
 async fn new_device(
     ts: &tailscale::Config,
@@ -566,6 +751,7 @@ async fn serve(config: &Config, device: &Arc<Device>, daemon: &Arc<Daemon>) -> a
         result = watch_uplink(config, device, daemon) => result.context("watching the uplink"),
         result = peer_api => result.context("the peer api"),
         result = keep_rules(config, kept, &destinations, daemon) => result.context("keeping the firewall rules"),
+        result = use_exit_node(config, device, daemon) => result.context("using the exit node"),
         () = report => unreachable!(),
     }
 }
@@ -600,6 +786,7 @@ async fn set_up_firewall(
         offered: config.advertise_routes.clone(),
         clamp_mss: config.clamp_mss,
         ssh_port: config.ssh.as_ref().map(|ssh| ssh.port),
+        using: config.exit_node.use_node.is_some(),
     };
     if config.firewall == config::Firewall::External {
         let off = host::forwarding_off();

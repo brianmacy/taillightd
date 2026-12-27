@@ -3,3 +3,8 @@ set -e
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
     systemctl disable --now taillightd.service taillightd-ssh.service
 fi
+# A node that used an exit node with `when_gone: block` leaves the machine going nowhere but
+# through it when it stops: once taillightd is gone, nothing would let it out again.
+if [ "$1" = remove ] && [ -f /etc/taillightd/taillightd.yaml ]; then
+    /usr/bin/taillightd exit-node off /etc/taillightd/taillightd.yaml
+fi

@@ -531,7 +531,12 @@ mod netlink {
     }
 }
 
-async fn ip(args: &[&str]) -> anyhow::Result<()> {
+pub(crate) async fn ip(args: &[&str]) -> anyhow::Result<()> {
+    ip_output(args).await.map(|_| ())
+}
+
+/// What `ip` writes, as text.
+pub(crate) async fn ip_output(args: &[&str]) -> anyhow::Result<String> {
     let out = output(Command::new("ip").args(args), None)
         .await
         .context("running ip")?;
@@ -542,7 +547,7 @@ async fn ip(args: &[&str]) -> anyhow::Result<()> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(test)]

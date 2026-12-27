@@ -129,6 +129,8 @@ pub struct Status {
     pub key_expires: Option<String>,
     /// Whether it is meant to be an exit node.
     pub exit_node: bool,
+    /// The exit node this host uses, if it uses one.
+    pub using: Option<Using>,
     /// What it offers now.
     pub offered: Vec<IpNet>,
     /// What of that an admin has approved.
@@ -145,6 +147,34 @@ pub struct Status {
     /// What Tailnet Lock does; nothing while it is off.
     pub tailnet_lock: Option<TailnetLock>,
     pub peers: Vec<Peer>,
+}
+
+/// The exit node this host uses (ADR 0002).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Using {
+    /// As the configuration names it.
+    pub node: String,
+    /// Whether it is there and offers itself: then the host's traffic goes through it.
+    pub there: bool,
+    /// Whether the host's traffic goes out directly while it isn't, instead of nowhere.
+    pub direct_when_gone: bool,
+}
+
+impl Using {
+    fn text(&self) -> String {
+        match (self.there, self.direct_when_gone) {
+            (true, _) => format!("{}: this machine's traffic goes through it", self.node),
+            (false, false) => format!(
+                "{} is not there: this machine reaches the internet only once it is",
+                self.node
+            ),
+            (false, true) => format!(
+                "{} is not there: this machine goes out directly until it is",
+                self.node
+            ),
+        }
+    }
 }
 
 /// Tailnet Lock, as far as this node is concerned. The fork checks the signatures and leaves out
@@ -244,6 +274,7 @@ struct Now {
     offered: Vec<IpNet>,
     uplink: Option<bool>,
     dns: Option<String>,
+    using: Option<Using>,
 }
 
 impl Daemon {
@@ -251,7 +282,7 @@ impl Daemon {
         Self {
             started: Instant::now(),
             name,
-            exit_node: config.exit_node,
+            exit_node: config.exit_node.offer,
             ssh: config.ssh.is_some(),
             counters: Arc::default(),
             now: Mutex::default(),
@@ -336,6 +367,11 @@ impl Daemon {
         self.change(|now| now.uplink = Some(up));
     }
 
+    /// How the exit node that this host uses is.
+    pub fn using(&self, using: Using) {
+        self.change(|now| now.using = Some(using));
+    }
+
     fn current_device(&self) -> Option<Arc<Device>> {
         let now = self.now.lock().unwrap_or_else(|e| e.into_inner());
         now.device.clone()
@@ -358,6 +394,7 @@ impl Daemon {
             status.offered = now.offered.clone();
             status.uplink = now.uplink;
             status.dns.clone_from(&now.dns);
+            status.using.clone_from(&now.using);
         });
         let Some(device) = self.current_device() else {
             return status;
@@ -843,6 +880,9 @@ impl Status {
             line("Addresses", join(&self.addresses));
         }
         line("Exit node", self.exit_node_text());
+        if let Some(using) = &self.using {
+            line("Using", using.text());
+        }
         if self.held_down {
             line("Down", "offers nothing until `taillightd up`".into());
         }
@@ -1171,6 +1211,31 @@ mod tests {
         assert!(status.text().contains("offered and approved"));
         status.offered.remove(0);
         assert!(status.text().contains("not offered now"));
+    }
+
+    #[test]
+    fn status_says_which_exit_node_is_used() {
+        let mut status = Status {
+            using: Some(Using {
+                node: "egress-2".into(),
+                there: true,
+                direct_when_gone: false,
+            }),
+            ..Default::default()
+        };
+        let using = |status: &Status| {
+            let text = status.text();
+            let line = text.lines().find(|line| line.starts_with("Using"));
+            line.map(str::to_owned).unwrap_or_default()
+        };
+        assert!(using(&status).ends_with("egress-2: this machine's traffic goes through it"));
+        let gone = status.using.as_mut().unwrap();
+        gone.there = false;
+        assert!(using(&status).contains("reaches the internet only once it is"));
+        status.using.as_mut().unwrap().direct_when_gone = true;
+        assert!(using(&status).contains("goes out directly until it is"));
+        status.using = None;
+        assert_eq!(using(&status), "");
     }
 
     #[test]

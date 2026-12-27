@@ -2,6 +2,15 @@
 
 ## Unreleased (after 0.1.0)
 
+- Using an exit node: `exit_node: { use: <node> }` sends the machine's traffic through another
+  node, by Go's table 52 and rules, with the node's own sockets past it by the mark `0x80000`.
+  `allow_lan`, and `when_gone: block` (the default: nothing leaves but through the exit node,
+  also while taillightd is stopped, until `taillightd exit-node off`) or `direct`. Connections
+  that come in on other interfaces are answered past the tunnel. `status` says which it
+  uses. (#31)
+- **Changed:** `exit_node` is a table now, `exit_node: { offer: true }`; `exit_node: true` and
+  `false` still work until 1.0, with a warning. (#31)
+
 - DNS for exit node clients follows `resolv.conf` when it changes, and doesn't wait out a dead
   first resolver for every query. `taillightd status` says when no resolver answers. (#23)
 - `taillightd down` and `up` answer once control has been told of the routes, and don't wait for an

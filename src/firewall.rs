@@ -53,6 +53,11 @@ pub struct Rules {
     pub clamp_mss: bool,
     /// Where the SSH service listens, if there is one: clients' port 22 is redirected there.
     pub ssh_port: Option<u16>,
+    /// Whether this host uses another node as its exit node (ADR 0002): then it offers none, the
+    /// tunnel reaches only its own address and the subnets it offers, what the host forwards
+    /// (containers, VMs) goes out through the tunnel as the node's address, and connections that
+    /// come in on another interface are answered past the tunnel.
+    pub using: bool,
 }
 
 impl Rules {
@@ -100,6 +105,29 @@ impl Rules {
             None => String::new(),
         };
 
+        // Using an exit node: the tunnel leads nowhere but to the node and what it offers, the host's
+        // forwarded traffic may go into it as the node's address (but not to the tailnet, which
+        // it would reach as this node). The connection marks of ADR 0002, 4 are `exit_use`'s.
+        let (using_forward, using_masquerade) = if self.using {
+            (
+                // Replies to what the host forwarded come back to its own address, which conntrack
+                // has changed back by now.
+                format!(
+                    "\t\tiifname \"{tun}\" ct state {{ established, related }} accept\n\
+                     \t\tiifname \"{tun}\" ip daddr != @offered_v4 drop\n\
+                     \t\tiifname \"{tun}\" ip6 daddr != @offered_v6 drop\n\
+                     \t\tiifname != \"{tun}\" oifname \"{tun}\" ip daddr != {TAILNET_V4} ct state new accept\n\
+                     \t\tiifname != \"{tun}\" oifname \"{tun}\" ip6 daddr != {TAILNET_V6} ct state new accept\n"
+                ),
+                format!(
+                    "\t\toifname \"{tun}\" ip saddr != {self_v4} masquerade\n\
+                     \t\toifname \"{tun}\" ip6 saddr != {self_v6} masquerade\n"
+                ),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+
         // `add` then `delete` makes the delete safe when the table does not exist yet.
         format!(
             "add table inet {TABLE}\n\
@@ -133,6 +161,7 @@ impl Rules {
              {clamp}\
              {host_scoped}\
              \t\tiifname \"{tun}\" ct state invalid drop\n\
+             {using_forward}\
              \t\tiifname != \"{tun}\" oifname \"{tun}\" ct state != {{ established, related }} drop\n\
              \t\tiifname \"{tun}\" ip daddr @offered_v4 {stale} goto stale\n\
              \t\tiifname \"{tun}\" ip6 daddr @offered_v6 {stale} goto stale\n\
@@ -150,6 +179,7 @@ impl Rules {
              \tchain postrouting {{\n\
              \t\ttype nat hook postrouting priority srcnat; policy accept;\n\
              \t\tiifname \"{tun}\" oifname != \"{tun}\" masquerade\n\
+             {using_masquerade}\
              \t}}\n\
              }}\n"
         )
@@ -238,6 +268,8 @@ pub struct Destinations {
     offered_v6: Vec<(u128, u128)>,
     blocked_v4: Vec<(u32, u32)>,
     blocked_v6: Vec<(u128, u128)>,
+    /// Only the node and the offered subnets, while the host uses an exit node.
+    only_offered: bool,
 }
 
 impl Destinations {
@@ -260,6 +292,7 @@ impl Destinations {
             offered_v6: masks_v6(v6(&rules.offered)),
             blocked_v4: masks_v4(v4(&never_v4).chain(v4(&rules.lan))),
             blocked_v6: masks_v6(v6(&never_v6).chain(v6(&rules.lan))),
+            only_offered: rules.using,
         }
     }
 
@@ -272,14 +305,18 @@ impl Destinations {
                 let to = u32::from_be_bytes(packet[16..20].try_into().expect("4 bytes"));
                 let within = |nets: &[(u32, u32)]| nets.iter().any(|&(net, mask)| to & mask == net);
                 !within(&self.host_scoped_v4)
-                    && (to == self.self_v4 || within(&self.offered_v4) || !within(&self.blocked_v4))
+                    && (to == self.self_v4
+                        || within(&self.offered_v4)
+                        || !self.only_offered && !within(&self.blocked_v4))
             }
             Some(6) if packet.len() >= 40 => {
                 let to = u128::from_be_bytes(packet[24..40].try_into().expect("16 bytes"));
                 let within =
                     |nets: &[(u128, u128)]| nets.iter().any(|&(net, mask)| to & mask == net);
                 !within(&self.host_scoped_v6)
-                    && (to == self.self_v6 || within(&self.offered_v6) || !within(&self.blocked_v6))
+                    && (to == self.self_v6
+                        || within(&self.offered_v6)
+                        || !self.only_offered && !within(&self.blocked_v6))
             }
             _ => false,
         }
@@ -480,7 +517,7 @@ fn set<N: std::fmt::Display>(nets: impl Iterator<Item = N>) -> String {
         .join(", ")
 }
 
-async fn nft(ruleset: &str) -> anyhow::Result<()> {
+pub(crate) async fn nft(ruleset: &str) -> anyhow::Result<()> {
     let out = crate::host::output(
         Command::new("nft").args(["-f", "-"]),
         Some(ruleset.as_bytes()),
@@ -511,6 +548,7 @@ mod tests {
             offered: vec!["192.168.7.0/24".parse().unwrap()],
             clamp_mss: true,
             ssh_port: Some(5253),
+            using: false,
         }
     }
 
@@ -619,6 +657,7 @@ mod tests {
         let ruleset = Rules {
             clamp_mss: false,
             ssh_port: None,
+            using: false,
             ..rules()
         }
         .ruleset();
@@ -626,13 +665,65 @@ mod tests {
         assert!(!ruleset.contains("maxseg"));
     }
 
-    /// The real nft accepts the ruleset. Needs root and nftables: run in the bench with
-    /// `cargo test -- --ignored`.
+    /// A host that uses an exit node: the tunnel reaches the node and what it offers, and replies;
+    /// what the host forwards goes into the tunnel as the node, but not to the tailnet.
+    #[test]
+    fn using_an_exit_node_the_tunnel_reaches_only_the_node() {
+        let rules = Rules {
+            using: true,
+            ..rules()
+        };
+        let ruleset = rules.ruleset();
+        for expected in [
+            "iifname \"taillight0\" ct state { established, related } accept\n\t\tiifname \"taillight0\" ip daddr != @offered_v4 drop\n\t\tiifname \"taillight0\" ip6 daddr != @offered_v6 drop",
+            "iifname != \"taillight0\" oifname \"taillight0\" ip daddr != 100.64.0.0/10 ct state new accept",
+            "iifname != \"taillight0\" oifname \"taillight0\" ip6 daddr != fd7a:115c:a1e0::/48 ct state new accept",
+            "oifname \"taillight0\" ip saddr != 100.64.0.9 masquerade",
+            "oifname \"taillight0\" ip6 saddr != fd7a:115c:a1e0::9 masquerade",
+        ] {
+            assert!(ruleset.contains(expected), "{expected}\n{ruleset}");
+        }
+        assert!(
+            !super::Rules {
+                using: false,
+                ..rules.clone()
+            }
+            .ruleset()
+            .contains("saddr != 100.64.0.9 masquerade")
+        );
+        let destinations = Destinations::of(&rules);
+        for (address, allowed) in [
+            ("100.64.0.9", true),
+            ("192.168.7.40", true),
+            ("1.1.1.1", false),
+            ("2606:4700::1111", false),
+            ("fd7a:115c:a1e0::9", true),
+            ("127.0.0.1", false),
+        ] {
+            assert_eq!(destinations.allows(&to(address)), allowed, "{address}");
+        }
+    }
+
+    /// The real nft accepts the ruleset, also for a host that uses an exit node, and the table of
+    /// connection marks. Needs root and nftables: run in the bench with `cargo test -- --ignored`.
     #[tokio::test]
     #[ignore = "needs root and nftables"]
     async fn nft_accepts_the_ruleset() {
         rules().apply().await.unwrap();
         rules().apply().await.unwrap();
+        let using = Rules {
+            using: true,
+            ..rules()
+        };
+        using.apply().await.unwrap();
+        crate::exit_use::mark_connections("taillight0")
+            .await
+            .unwrap();
+        crate::exit_use::mark_connections("taillight0")
+            .await
+            .unwrap();
+        crate::exit_use::unmark_connections().await.unwrap();
+        crate::exit_use::unmark_connections().await.unwrap();
         remove().await.unwrap();
         remove().await.unwrap();
         assert_eq!(listing().await.unwrap(), None);
@@ -854,6 +945,7 @@ mod tests {
             offered: vec![],
             clamp_mss: true,
             ssh_port: None,
+            using: false,
         };
         rules.apply().await.unwrap();
         // The client still reaches this node, and the neighbour the LAN's address.
@@ -1003,6 +1095,7 @@ mod tests {
             offered: vec![],
             clamp_mss: true,
             ssh_port: None,
+            using: false,
         };
         // Connections opened without the table, which the table then meets in the middle.
         let fates = async |rules: &Rules, to: &[&'static str]| {

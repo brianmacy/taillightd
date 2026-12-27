@@ -28,9 +28,23 @@ auth_key_file: /etc/taillightd/auth-key
 # such as ["tag:exit"]. The tailnet's policy must name the tag and who may use it.
 tags: []
 
-# Offer this node as an exit node (0.0.0.0/0 and ::/0). An admin still has to approve it,
-# unless an autoApprovers rule in the tailnet's policy does.
-exit_node: true
+exit_node:
+  # Offer this node as an exit node (0.0.0.0/0 and ::/0). An admin still has to approve it,
+  # unless an autoApprovers rule in the tailnet's policy does. (`exit_node: true` and `false`,
+  # as before 0.2, still mean this, with a warning, until 1.0.)
+  offer: true
+  # Or send this host's own internet traffic out through another exit node: its name or
+  # tailnet address. Not both: offering and using at once is refused, as in Go. See
+  # docs/adr/0002-using-an-exit-node.md.
+  # use: egress-2
+  # Whether the host's LANs stay off the tunnel. Link-local addresses (a cloud's metadata
+  # service), multicast and broadcast always do.
+  # allow_lan: false
+  # While the exit node is gone: `block` drops the host's traffic, `direct` sends it out
+  # directly until it is back.
+  # when_gone: block
+  # The routing table for the default routes, as Go's.
+  # table: 52
 
 # Subnets to offer as well, as `tailscale set --advertise-routes`. Clients of the exit node can
 # reach this machine's LANs only through routes offered here ("guest Wi-Fi", as in Go).

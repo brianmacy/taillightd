@@ -5,7 +5,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::{net::TcpStream, task::JoinSet, time::timeout};
+use tokio::{
+    net::{TcpSocket, TcpStream},
+    task::JoinSet,
+    time::timeout,
+};
 
 /// Whether any of `targets` accepts a TCP connection within `wait`. With no targets, the uplink
 /// is taken to work.
@@ -16,7 +20,7 @@ pub async fn reachable(targets: &[SocketAddr], wait: Duration) -> bool {
     let mut attempts = JoinSet::new();
     for &target in targets {
         attempts.spawn(async move {
-            match timeout(wait, TcpStream::connect(target)).await {
+            match timeout(wait, connect(target)).await {
                 Ok(Ok(_)) => true,
                 Ok(Err(e)) => {
                     tracing::debug!(%target, error = %e, "uplink check");
@@ -36,6 +40,17 @@ pub async fn reachable(targets: &[SocketAddr], wait: Duration) -> bool {
         }
     }
     false
+}
+
+/// A connection to `target` from one of the daemon's own sockets, past the tunnel while it uses
+/// an exit node: the uplink is what is checked.
+async fn connect(target: SocketAddr) -> std::io::Result<TcpStream> {
+    let socket = match target {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    crate::exit_use::own(&socket)?;
+    socket.connect(target).await
 }
 
 /// Whether the uplink counts as up, with hysteresis: it goes down only after `down_after` failed

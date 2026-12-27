@@ -28,8 +28,9 @@ pub struct Config {
     pub hostname: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
-    #[serde(default = "yes")]
-    pub exit_node: bool,
+    /// Offering this node as an exit node, or using another one.
+    #[serde(default, deserialize_with = "ExitNode::from_yaml")]
+    pub exit_node: ExitNode,
     #[serde(default)]
     pub advertise_routes: Vec<IpNet>,
     #[serde(default)]
@@ -55,6 +56,97 @@ pub struct Config {
     /// still send to it reach the node again as soon as it restarts. 0 means any.
     #[serde(default = "Config::default_udp_port")]
     pub udp_port: u16,
+}
+
+/// Whether this node offers itself as an exit node, or uses another one (ADR 0002). Not both, as
+/// Go refuses that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitNode {
+    pub offer: bool,
+    /// The exit node to use: a node's name or a tailnet address.
+    pub use_node: Option<String>,
+    /// Whether the host's LANs stay off the tunnel.
+    pub allow_lan: bool,
+    pub when_gone: WhenGone,
+    /// The routing table for the default routes, Go's 52.
+    pub table: u32,
+    /// With `firewall: external`: the host's firewall marks connections as ADR 0002 says.
+    pub external_marks: bool,
+    /// Given as the old `exit_node: true` or `false`, which means `offer` until 1.0.
+    pub old_form: bool,
+}
+
+impl Default for ExitNode {
+    fn default() -> Self {
+        Self {
+            offer: true,
+            use_node: None,
+            allow_lan: false,
+            when_gone: WhenGone::Block,
+            table: 52,
+            external_marks: false,
+            old_form: false,
+        }
+    }
+}
+
+/// What happens to the host's traffic while the exit node it uses is gone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WhenGone {
+    /// It is dropped: nothing leaves directly.
+    #[default]
+    Block,
+    /// It leaves directly until the exit node is back.
+    Direct,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExitNodeTable {
+    #[serde(default)]
+    offer: Option<bool>,
+    #[serde(default, rename = "use")]
+    use_node: Option<String>,
+    #[serde(default)]
+    allow_lan: bool,
+    #[serde(default)]
+    when_gone: WhenGone,
+    #[serde(default)]
+    table: Option<u32>,
+    #[serde(default)]
+    external_marks: bool,
+}
+
+impl ExitNode {
+    fn from_yaml<'de, D: serde::Deserializer<'de>>(yaml: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Form {
+            Old(bool),
+            Table(ExitNodeTable),
+        }
+        Ok(match Form::deserialize(yaml)? {
+            Form::Old(offer) => Self {
+                offer,
+                old_form: true,
+                ..Self::default()
+            },
+            Form::Table(table) => {
+                let use_node = table.use_node.filter(|name| !name.trim().is_empty());
+                Self {
+                    // Offering is the default only for a node that uses none.
+                    offer: table.offer.unwrap_or(use_node.is_none()),
+                    use_node,
+                    allow_lan: table.allow_lan,
+                    when_gone: table.when_gone,
+                    table: table.table.unwrap_or(52),
+                    external_marks: table.external_marks,
+                    old_form: false,
+                }
+            }
+        })
+    }
 }
 
 /// Who keeps the rules that an exit node needs.
@@ -146,7 +238,7 @@ pub struct PeerApi {
 }
 
 impl PeerApi {
-    fn default_resolv_conf() -> PathBuf {
+    pub fn default_resolv_conf() -> PathBuf {
         "/etc/resolv.conf".into()
     }
 }
@@ -427,8 +519,30 @@ impl Config {
         {
             bail!("ssh.port must be above 0 and differ from peer_api.port");
         }
-        if !self.exit_node && self.advertise_routes.is_empty() {
-            bail!("nothing to offer: set `exit_node: true` or `advertise_routes`");
+        let exit_node = &self.exit_node;
+        if exit_node.offer && exit_node.use_node.is_some() {
+            bail!(
+                "exit_node: offering and using an exit node at once is refused, as Go refuses it"
+            );
+        }
+        if exit_node.use_node.as_deref() == Some("auto") {
+            bail!("exit_node.use: `auto` is not built yet; name the exit node");
+        }
+        // 0 is none, 253 to 255 are the kernel's default, main and local tables.
+        if exit_node.table == 0 || (253..=255).contains(&exit_node.table) {
+            bail!("exit_node.table must not be 0, 253, 254 or 255: those are the kernel's");
+        }
+        if exit_node.use_node.is_some()
+            && self.firewall == Firewall::External
+            && !exit_node.external_marks
+        {
+            bail!(
+                "exit_node.use with `firewall: external` needs the host's firewall to mark connections \
+                 as docs/adr/0002-using-an-exit-node.md says, and `exit_node.external_marks: true`"
+            );
+        }
+        if !exit_node.offer && exit_node.use_node.is_none() && self.advertise_routes.is_empty() {
+            bail!("nothing to do: set `exit_node.offer`, `exit_node.use` or `advertise_routes`");
         }
         Ok(())
     }
@@ -445,7 +559,7 @@ impl Config {
 
     fn routes_with(&self, uplink: bool) -> Vec<IpNet> {
         let exit = EXIT_ROUTES.map(|route| route.parse().expect("a valid route"));
-        let exit = (self.exit_node && uplink)
+        let exit = (self.exit_node.offer && uplink)
             .then_some(exit)
             .into_iter()
             .flatten();
@@ -554,6 +668,52 @@ mod tests {
         assert_eq!(Config::parse(&text).unwrap().changes.check_secs, 300);
     }
 
+    /// `exit_node` as the boolean of before (`offer`), or as a table; using another node turns
+    /// offering off unless it is asked for, which is refused.
+    #[test]
+    fn exit_node_takes_both_forms() {
+        let with = |exit_node: &str| {
+            let text = EXAMPLE.replace(
+                &EXAMPLE[EXAMPLE.find("exit_node:\n").unwrap()..EXAMPLE.find("# Subnets").unwrap()],
+                exit_node,
+            );
+            Config::parse(&text).map(|c| c.exit_node)
+        };
+        let old = with("exit_node: true\n").unwrap();
+        assert!(old.offer && old.old_form && old.use_node.is_none());
+        let routes = with("exit_node: false\n").map(|_| ());
+        assert!(routes.is_err(), "nothing to do");
+        let using = with("exit_node:\n  use: egress-2\n  allow_lan: true\n").unwrap();
+        assert_eq!(
+            using,
+            ExitNode {
+                offer: false,
+                use_node: Some("egress-2".into()),
+                allow_lan: true,
+                ..ExitNode::default()
+            }
+        );
+        let direct = with("exit_node:\n  use: 100.64.0.9\n  when_gone: direct\n  table: 60\n");
+        let direct = direct.unwrap();
+        assert_eq!((direct.when_gone, direct.table), (WhenGone::Direct, 60));
+        // An empty name is none.
+        assert!(with("exit_node:\n  use: \"\"\n").unwrap().offer);
+        let both = with("exit_node:\n  offer: true\n  use: egress-2\n").unwrap_err();
+        assert!(format!("{both:#}").contains("at once"), "{both:#}");
+        let external = |exit_node: &str| {
+            let text = EXAMPLE
+                .replace("firewall: own", "firewall: external")
+                .replace(
+                    &EXAMPLE
+                        [EXAMPLE.find("exit_node:\n").unwrap()..EXAMPLE.find("# Subnets").unwrap()],
+                    exit_node,
+                );
+            Config::parse(&text).map(|c| c.exit_node)
+        };
+        assert!(external("exit_node:\n  use: egress-2\n").is_err());
+        assert!(external("exit_node:\n  use: egress-2\n  external_marks: true\n").is_ok());
+    }
+
     #[test]
     fn mistakes_are_refused() {
         for (from, to) in [
@@ -566,7 +726,22 @@ mod tests {
             ("name: taillight0", "name: tl 0"),
             ("name: taillight0", "name: .."),
             ("name: taillight0", "name: default"),
-            ("exit_node: true", "exit_node: false"),
+            ("  offer: true", "  offer: false"),
+            ("  # use: egress-2", "  use: egress-2"),
+            ("  offer: true", "  offer: false\n  use: auto"),
+            (
+                "  offer: true",
+                "  offer: false\n  use: egress-2\n  table: 254",
+            ),
+            (
+                "  offer: true",
+                "  offer: false\n  use: egress-2\n  table: 0",
+            ),
+            ("  offer: true", "  offer: true\n  exit: true"),
+            (
+                "  offer: true",
+                "  offer: false\n  use: egress-2\n  when_gone: leak",
+            ),
             ("clamp_mss: true", "clamp_mss: true\nunknown: 1"),
             ("firewall: own", "firewall: none"),
             ("down_after: 2", "down_after: 0"),

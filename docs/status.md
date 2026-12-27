@@ -16,7 +16,8 @@ it doesn't know. A field that the running daemon is too old to send has its empt
 | `tags` | array of strings | Its ACL tags. |
 | `up_secs` | number | Seconds since the daemon started. |
 | `key_expires` | string or null | When the node has to sign in again (RFC 3339), if it does. |
-| `exit_node` | bool | Whether it is meant to be an exit node (`exit_node` in the settings). |
+| `exit_node` | bool | Whether it is meant to be an exit node (`exit_node.offer` in the settings). |
+| `using` | object or null | The exit node this machine uses (`exit_node.use`), or `null` if it uses none: `node` (string, as the settings name it), `there` (bool: it is in the tailnet and offers itself, so this machine's traffic goes through it) and `direct_when_gone` (bool: while it isn't there, this machine goes out directly instead of nowhere). |
 | `offered` | array of strings | The routes it offers now, as CIDR. Less than the settings while its uplink is down or it is held down. |
 | `approved` | array of strings | Those of `offered` that an admin has approved. |
 | `uplink` | bool or null | Whether it reaches the internet; `null` while it doesn't forward. |
@@ -42,6 +43,7 @@ An example:
   "up_secs": 3600,
   "key_expires": null,
   "exit_node": true,
+  "using": null,
   "offered": ["0.0.0.0/0", "::/0"],
   "approved": ["0.0.0.0/0", "::/0"],
   "uplink": true,

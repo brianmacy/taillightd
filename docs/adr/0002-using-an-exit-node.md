@@ -1,0 +1,247 @@
+# ADR 0002: Using an exit node
+
+**Status:** accepted, for #31.
+
+## Context
+
+taillightd offers itself as an exit node. #31 asks for the other half: send this host's own
+internet traffic out through another node, as `tailscale set --exit-node=<node>` does.
+
+Hosts that need this include servers whose traffic must leave from a fixed, allow-listed address,
+and workstations under an "exit node required" policy. Today they have to keep Go's
+`tailscaled`.
+
+What exists:
+
+- **The fork** routes a chosen peer's default routes: `Device::set_route_prefs(RoutePrefs {
+  exit_node: Some(id), .. })` sends packets for any address to that peer, and accepts packets from
+  any address from it. This is the dataplane half.
+- **The fork marks its own sockets** with `tailscale::set_socket_mark` (Linux's `SO_MARK`): the
+  tunnel's UDP sockets, STUN, control, DERP, netcheck's HTTPS and port mapping, and the socket that
+  finds the route its connections take. It is the process's, as Go's `netns` is. Names are still
+  looked up by the system's resolver, without the mark.
+- **The fork does not report `Hostinfo.ExitNodeID`** (capability 2025-07-21). Without it, the
+  admin console doesn't show which exit node the node uses. The node works without it.
+- **taillightd** puts the tailnet's routes in the main table, and its firewall accepts what
+  arrives on the TUN for its own tailnet address (`chain input`), which covers the replies to the
+  host's own flows. It does not manage the host's DNS (`/etc/resolv.conf`).
+
+## How Go does it (BSD, read for behaviour)
+
+Go's Linux router (`wgengine/router/osrouter/router_linux.go`) and `ipn/ipnlocal`:
+
+- It puts every tailnet route, the default routes included, in **table 52**.
+- It marks its own sockets with fwmark `0x80000` (mask `0xff0000`), and has these rules:
+
+  | pref | rule |
+  |---|---|
+  | 5210 | `fwmark 0x80000/0xff0000 lookup main` |
+  | 5230 | `fwmark 0x80000/0xff0000 lookup default` |
+  | 5250 | `fwmark 0x80000/0xff0000 unreachable` |
+  | 5270 | `lookup 52` |
+
+  So its own traffic never enters the tunnel, and everything else meets table 52 before the
+  main table (32766).
+- **Off the tunnel:** prefixes of loopback interfaces always, as `throw` routes in table 52. The
+  LAN's prefixes only with `--exit-node-allow-lan-access`; without it they are routed into the
+  tunnel as well, "so that we do not leak". Nothing else: link-local, multicast and broadcast
+  follow the default route, unless a socket is bound to an interface (DHCP and neighbour
+  discovery are).
+- **Connection marks:** with netfilter on, it saves the mark of new connections in `mangle
+  OUTPUT` and restores it in `mangle PREROUTING`, and sets `net.ipv4.conf.all.src_valid_mark=1`,
+  so that rp_filter's reverse-path check uses the mark and passes the replies to its own
+  sockets. It does **not** mark connections that come in on the uplink: replies to an SSH session
+  to the host's public address go into the tunnel once an exit node is in use.
+- When the exit node goes away, the default route in table 52 still points at the tunnel, and
+  traffic is dropped: Go **blocks**. `auto:any` chooses another exit node.
+- Offering and using an exit node at once is refused.
+- **Its own lookups:** the system's resolver first, then the last good answers, then the DERP
+  servers' `/bootstrap-dns` over HTTPS, at DERP addresses from a DERP map built in or cached
+  (`net/dnsfallback`). The bootstrap is being replaced by answers cached on disk
+  (`feature/dnsresolvecache`).
+- DNS for the host: it points the host at `100.100.100.100`, which forwards to the exit node's DNS
+  over the peer API (DoH at `/dns-query`) when the tailnet names no resolvers for the purpose.
+
+## Decision
+
+### 1. Marking: the fork's, with Go's value
+
+taillightd calls `tailscale::set_socket_mark(0x80000)` before the device is made, with Go's mask
+`0xff0000` in its rules. Hosts that already have rules for Go's mark treat both alike. Setting it
+needs `CAP_NET_ADMIN`, which the unit grants.
+
+Rejected alternatives:
+
+- **A rule by uid** (`uidrange 0-0 lookup main`): the daemon runs as root, and so do most of the
+  services whose traffic has to go through the exit node.
+- **Marking by cgroup in nftables**: depends on systemd's cgroup path (not OpenRC's), and routes
+  each packet twice.
+- **Exceptions by destination** (DERP servers, control, the exit node's endpoint): they change as
+  the netmap does, and a missed one sends the tunnel into itself.
+
+### 2. Its own lookups: never through the tunnel
+
+The daemon's lookups (control's name, DERP names where the map has no address) go through the
+system's resolver, whose sockets have no mark. With `block` and the exit node gone, or at a start
+after a crash, they would go into the tunnel, and the node could never reach control again. So:
+
+1. **A resolver hook in the fork** (a fork change before #31's routing): `tailscale::set_resolver`
+   with a function that looks a name up. taillightd's looks names up itself, from marked sockets,
+   at the uplink's resolvers: those of `resolv.conf`, or, when that names only systemd-resolved's
+   stub (`127.0.0.53`), those of `/run/systemd/resolve/resolv.conf`, which are its upstreams. A
+   resolver on the LAN is reached past the tunnel, as the mark sends it by the main table,
+   whatever `allow_lan` says.
+2. **The last good answers** for control's name, kept in the state directory and used when a
+   lookup fails, as Go's `dnsresolvecache`.
+3. **DERP by address:** the DERP map's addresses, kept from the last netmap, are used before a
+   lookup, as the fork already does for addresses that the map fixes.
+
+Go's DERP `/bootstrap-dns` is not ported: Go is moving off it, and 1 and 2 cover a start without a
+working resolver. Test: start with `block`, the chosen node absent, a resolver reachable only past
+the tunnel; the node reaches control and DERP.
+
+### 3. Routing: table 52, rules as Go's
+
+When an exit node is in use:
+
+- `0.0.0.0/0` and `::/0` go into table 52 (`exit_node.table`, default 52), through the TUN, with
+  the rules above at the same preferences. Behind them, at a higher metric, **`unreachable
+  default`** for both versions: when the TUN goes, as at a stop or a crash, its routes go with it
+  and the unreachable ones remain.
+- Subnet routes and peers' addresses stay in the main table, as now.
+- **Always off the tunnel**, whatever `allow_lan` says, as `throw` routes in table 52:
+  link-local (`169.254.0.0/16`, `fe80::/10`, which covers a cloud's metadata address
+  `169.254.169.254`), multicast (`224.0.0.0/4`, `ff00::/8`), the limited broadcast
+  `255.255.255.255/32`, and the loopback interface's prefixes as Go has them. This is more than
+  Go: there, a VM's metadata service is cut off once an exit node is in use.
+- **LAN access** (`exit_node.allow_lan`, default false): `throw` routes for the host's local
+  subnets, the list that the firewall already keeps from the kernel's reports. Without it, the
+  LAN is reached through the exit node, or not at all, as in Go.
+
+### 4. Not locking anyone out
+
+Replies to connections that came in on the uplink, as an SSH session to a server's public
+address, have to leave the way they came, or choosing an exit node cuts its admin off.
+A table of its own, `inet taillightd_marks`, apart from the firewall's, as it outlives a stop (5),
+gets two chains:
+
+- `arriving` (filter, prerouting, priority mangle, so before DNAT): a new connection that arrives
+  on any interface but the TUN and loopback, for one of the host's addresses, gets
+  `ct mark 0x80000/0xff0000`. Replies to the node's marked sockets come back
+  on the uplink too: their connection's mark is restored (`meta mark set ct mark and 0xff0000`)
+  for rp_filter, with `src_valid_mark=1`, as Go does.
+- `leaving` (`type route`, output): a connection's saved mark is put on its packets (`meta mark set ct mark
+  and 0xff0000`), so the kernel routes them again by rule 5210, through the main table; the mark
+  of a new connection from a marked socket is saved to it.
+
+So a reply goes out where its connection came in, through the main table, never into the tunnel.
+
+With `firewall: external`, taillightd installs neither table and sets neither sysctl (9): the start
+refuses an exit node unless `exit_node.external_marks: true` says the host's own firewall does the
+same; docs/firewall.md says what that is.
+
+Go lacks this (above).
+
+### 5. A stop and a restart
+
+With `block`, nothing may leak between a stop and the next start (a restart, an upgrade, a
+crash). So at a stop with `block`:
+
+- The rules (5210 to 5270), table 52's `unreachable` and `throw` routes, and the marks' chains
+  **stay**. The TUN's routes go with the TUN. Between stop and start the host has no internet but
+  its LAN (with `allow_lan`); connections in from the uplink still get their replies.
+- The log says so at `systemctl stop`: "exit node: blocking; this host has no internet until
+  taillightd runs again or `taillightd exit-node off`".
+- **`taillightd exit-node off`** removes the rules, table 52 and the marks' chains. The next start
+  with `exit_node.use` set puts them back. Removing the package runs it (`prerm`).
+- With `direct`, a stop removes everything at once, as the firewall's table is removed now.
+
+The README says this under the exit node, with how to undo it.
+
+### 6. Choice and settings
+
+In YAML (config, not state, as everything else here):
+
+```yaml
+exit_node:
+  offer: true        # was `exit_node: true`
+  use: ""            # a node's name, a tailnet address, "auto", or empty for none
+  allow_lan: false
+  when_gone: block   # or "direct"
+```
+
+- **The rename now, before 1.0:** `exit_node: true` and `false` still mean `offer`, with a warning
+  at each start, until 1.0.
+- **Refused at start:** `offer` and `use` at once, as Go refuses.
+- **When the exit node goes away** (offline, removed, or no longer offering):
+  - `block` (default): the default routes stay, and traffic is dropped.
+  - `direct`: the routes are taken away until it is back. An explicit choice to leak.
+  - `taillightd status` says which applies, and since when.
+- **`auto`**: among peers that offer an exit node and are online, the one with the lowest
+  measured latency. Chosen again only when it goes away, not on every change in latency, so
+  that flows aren't moved. In the same release as the named choice, in a commit of its own after
+  it.
+- **Changing the choice while running:** `systemctl reload` (SIGHUP) reads `exit_node.use`,
+  `allow_lan` and `when_gone` again and applies them without a restart: table 52's routes stay
+  on the TUN, and only the peer that the fork routes to changes, so there is no gap but the new
+  path's setup. Other changes to the YAML still need a restart; a reload says so in the log.
+  `taillightd status` shows the choice, its state, `allow_lan` and `when_gone`.
+
+### 7. Containers and VMs that this host forwards for
+
+Their packets meet table 52 too, as forwarded packets follow the same rules. Their sources aren't
+the node's address, and the exit node drops them. Decision: they follow the host's policy.
+
+- taillightd's table masquerades what leaves through the TUN from any source but the node's
+  addresses to the node's address on the TUN (`oifname <tun> masquerade`).
+- Under `block` they never leave directly: the `unreachable` default holds for forwarded packets
+  as for the host's own.
+- Test: a network namespace that the host forwards for reaches the internet with the exit node's
+  address, and nothing at all with the exit node gone and `block`.
+
+### 8. DNS for the host: explicit, and no DNS manager for now
+
+`exit_node.dns: system | exit_node`, default `system`:
+
+- **`system`:** the host's resolvers as they are. Queries to a public resolver go through the
+  exit node like any traffic. Queries to a LAN resolver need `allow_lan`; if a nameserver in
+  `resolv.conf` (or systemd-resolved's upstreams behind its stub) is in a local subnet and
+  `allow_lan` is off, taillightd warns at the start, in its log. (The daemon's own lookups don't depend on this: 2.)
+- **`exit_node`:** a stub on the TUN address at port 53 forwards to the exit node's peer API DoH,
+  as Go does. The host's `resolv.conf` still has to point at it. A second phase: it needs the
+  fork's peer API client side.
+
+### 9. Kernel settings
+
+- **rp_filter:** a strict `rp_filter` (1) on the TUN drops the exit node's replies, whose sources
+  are internet addresses that the main table routes elsewhere. taillightd sets
+  `net.ipv4.conf.<tun>.rp_filter=2` (loose) for the TUN only while using an exit node, and logs it.
+- **`src_valid_mark=1`** for 4, as Go sets it.
+- **Forward and masquerade** for clients are for offering only, which is off while using.
+- With `firewall: external` neither sysctl is set: the host's (4).
+
+### 10. Failure checks (tests)
+
+- The chosen node: `curl` from the host leaves with the exit node's address; the tailnet still
+  answers; the LAN answers only with `allow_lan`; `169.254.169.254` and multicast never enter the
+  tunnel.
+- The exit node stopped, with `block`: no cleartext egress on the WAN (`tcpdump`); the node's own
+  UDP, DERP, control and lookups still leave, marked.
+- With `direct`: traffic leaves directly within a few seconds, and returns to the exit node when
+  it is back.
+- Start with `block` and the chosen node absent (2).
+- An SSH session in from the uplink survives choosing an exit node, a stop and a restart (4, 5).
+- A stop with `block` leaves the host with no internet, `exit-node off` gives it back, and a
+  restart leaks nothing in between (5).
+- A reload switches nodes without a restart (6).
+- A forwarded namespace (7).
+- Offering and using at once is refused at start, with a clear error.
+
+## Consequences
+
+- Fork changes before the routing: the socket mark (done) and the resolver hook (2).
+- taillightd gains a second routing mode, with rules, a table and chains that outlive a stop
+  under `block`, and a command to remove them.
+- DNS through the exit node waits for the fork's peer API client. Until then, `system` with a
+  public resolver, or with `allow_lan`, covers the cases in #31.
+- `Hostinfo.ExitNodeID` is reported once the fork sends it: a separate fork issue.

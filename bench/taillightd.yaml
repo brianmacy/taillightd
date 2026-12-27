@@ -2,7 +2,8 @@ key_file: /var/lib/taillightd/keys.json
 auth_key_file: /root/authkey
 control_url: http://10.99.0.1:8080
 hostname: exit-rs
-exit_node: true
+exit_node:
+  offer: true
 tun:
   name: taillight0
   mtu: 1280

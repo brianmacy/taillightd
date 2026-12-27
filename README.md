@@ -49,6 +49,7 @@ tailnet. What it does:
 - A second `taillightd run` refuses to start
   beside a running one, whatever its state folder: they would share the firewall rules.
 - Lets the tailnet log in with SSH, as its policy allows, if you turn that on.
+- Or uses another node as this machine's exit node, instead of being one (see below).
 - Uses post-quantum handshakes only, checked at compile time. Tailscale clients older than 1.106, or
   with hybrid handshakes turned off by the tailnet's policy, can't connect.
 - Checks Tailnet Lock's signatures and leaves out peers without a good one. It keeps the lock's chain in
@@ -161,6 +162,37 @@ On a Mac, Apple's `container` runs each container in a small Linux VM, but its o
 the kernel of Kata Containers with `-k` (as `bench/container.sh` does), and `--cap-add NET_ADMIN`. Nothing is
 published to the Mac, so its firewall can keep blocking all incoming connections. Tested so far only in the bench
 below, not on a real tailnet.
+
+### Using an exit node
+
+Instead of offering itself, taillightd can send the whole machine's traffic through another node,
+as `tailscale set --exit-node` does ([ADR 0002](docs/adr/0002-using-an-exit-node.md)):
+
+```yaml
+exit_node:
+  use: egress-2         # its name, its full name or its tailnet address
+  allow_lan: false      # true: the machine's own networks stay reachable directly
+  when_gone: block      # or direct: out directly while that node is gone
+```
+
+The machine's traffic goes into the tunnel by routing table 52 (`table`), with Go's rules; the node's
+own traffic (control, DERP, its peers, its uplink checks and its own DNS) goes past it by the main table,
+by the mark `0x80000`. Connections that come in on another interface, an admin's SSH among them, are
+answered past the tunnel too, and what the machine forwards (containers, VMs) goes through the tunnel as
+the node. Link-local addresses (a cloud's metadata service), multicast and broadcast never go into it.
+
+With `when_gone: block`, nothing leaves the machine but through the exit node: while that node is gone,
+and also while taillightd is stopped. `sudo taillightd exit-node off`, with taillightd stopped, lets the
+machine out directly again; removing the package does it too. With `direct`, the machine goes out
+directly while the node is gone, and when taillightd stops. `status` says which node it uses and whether
+it is there. A change of the settings takes a restart. The node's own names are looked up with the uplink's resolvers
+(systemd-resolved's own ones, past its stub), and the last addresses found are kept for when none answers.
+DNS for the rest of the machine is left as it is: resolvers on the machine's own networks (a home
+router) need `allow_lan`, or they go into the tunnel, where the exit node doesn't let them through; the log
+warns of that at start.
+
+With `firewall: external`, the host's firewall has to keep those connections' marks itself
+([docs/firewall.md](docs/firewall.md)): say so with `external_marks: true`. Not tested on a real tailnet yet.
 
 ## SSH
 

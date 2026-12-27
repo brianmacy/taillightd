@@ -42,6 +42,8 @@ SystemCallArchitectures=native
 # Of /run only the lock of iptables-legacy, which tmpfiles.d/taillightd.conf makes at boot and the package when
 # installed: the service could not make it.
 ReadWritePaths=-/run/xtables.lock /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv6/conf/all/forwarding
+# Using an exit node: the TUN's reverse-path check and `src_valid_mark` (docs/adr/0002).
+ReadWritePaths=/proc/sys/net/ipv4/conf
 
 [Install]
 WantedBy=multi-user.target

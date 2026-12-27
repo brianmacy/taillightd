@@ -19,7 +19,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, header};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, UdpSocket},
     sync::Semaphore,
     time::{sleep, timeout},
 };
@@ -146,6 +146,12 @@ impl Resolvers {
     ) -> anyhow::Result<Self> {
         let named = resolvers_in(path, port)?;
         Ok(Self::of(path, port, named, report))
+    }
+
+    /// Only `resolver`, for tests: `path` need not name it.
+    #[cfg(test)]
+    pub fn with(path: &Path, resolver: SocketAddr) -> Self {
+        Self::of(path, resolver.port(), vec![resolver], |_| {})
     }
 
     fn of(
@@ -623,6 +629,7 @@ async fn over_udp(query: &[u8], resolver: SocketAddr) -> anyhow::Result<Vec<u8>>
         SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
     };
     let socket = UdpSocket::bind(any).await?;
+    crate::exit_use::own(&socket)?;
     socket.connect(resolver).await?;
     socket.send(query).await?;
     // One byte more, to tell an answer that didn't fit.
@@ -638,7 +645,12 @@ async fn over_udp(query: &[u8], resolver: SocketAddr) -> anyhow::Result<Vec<u8>>
 }
 
 async fn over_tcp(query: &[u8], resolver: SocketAddr) -> anyhow::Result<Vec<u8>> {
-    let mut stream = TcpStream::connect(resolver).await?;
+    let socket = match resolver {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    crate::exit_use::own(&socket)?;
+    let mut stream = socket.connect(resolver).await?;
     let len = u16::try_from(query.len()).context("query too large for TCP")?;
     stream.write_all(&len.to_be_bytes()).await?;
     stream.write_all(query).await?;
@@ -650,6 +662,8 @@ async fn over_tcp(query: &[u8], resolver: SocketAddr) -> anyhow::Result<Vec<u8>>
 
 #[cfg(test)]
 mod tests {
+    use tokio::net::TcpStream;
+
     use super::*;
 
     /// A query for `example.com` A, with ID 0x1234.

@@ -74,5 +74,15 @@ restarted
 sudo journalctl -u taillightd --no-pager | grep -q "Watchdog timeout"
 # The keys are only root's.
 [[ $(sudo stat -c '%a %U' /var/lib/taillightd) == "700 root" ]]
+# An exit node's rules left in place by a stop with `when_gone: block` (with an empty table here,
+# so that nothing goes anywhere else) stay through an upgrade, and go with the package (ADR 0002).
+sudo ip rule add pref 5270 lookup 52
+exit_rule() { ip rule show pref 5270 | grep -q 'lookup 52'; }
+sudo apt-get install -y --reinstall "$DEB"
+exit_rule || { echo "an upgrade took the exit node's rules away" >&2; exit 1; }
 sudo apt-get purge -y taillightd
+if exit_rule; then
+    echo "removing the package left the exit node's rules" >&2
+    exit 1
+fi
 [[ ! -e /var/lib/taillightd && ! -e /usr/bin/taillightd ]]

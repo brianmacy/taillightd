@@ -92,6 +92,27 @@ Each of these is a rule of taillightd's own table. Leaving one out has the effec
     `ssh.port`. Without the first, peers reach the node only through DERP relays; without the
     others, Go clients lose DNS through the exit node, and SSH doesn't work.
 
+## Using an exit node
+
+With `exit_node: { use: ... }` ([ADR 0002](adr/0002-using-an-exit-node.md)), taillightd still puts its own
+routing rules and table 52 in place (`ip rule`, `ip route`), as those are what using an exit node is;
+everything else in this list stays the host's, and so does this, which `firewall: own` does itself with a
+table `inet taillightd_marks` and two sysctls:
+
+1. **Mark arriving connections.** A new connection that comes in on any interface but `lo` and the
+   tunnel to one of this host's addresses gets the conntrack mark `0x80000` within `0xff0000`, and each
+   of its packets gets that meta mark back, in prerouting (before DNAT) and in an output chain of
+   `type route`, which routes the host's replies again by it. Without it, the host answers them into
+   the tunnel: an admin's SSH from the LAN hangs, and with `when_gone: block` nothing answers at all.
+   `exit_use::marks_ruleset` in the source is the reference.
+2. **Masquerade into the tunnel** what the host forwards there (containers, VMs) to the node's
+   addresses, and let it through: the exit node takes only the node's own.
+3. **`net.ipv4.conf.<tunnel>.rp_filter = 2`** and **`net.ipv4.conf.all.src_valid_mark = 1`**: the
+   replies from the internet come in on the tunnel from addresses the main table routes elsewhere,
+   and those to the node's own sockets have the mark.
+
+Say that the host does so with `exit_node.external_marks: true`; without it, taillightd doesn't start.
+
 ## Checking it
 
 `taillightd status` shows whether the node offers its routes. From a client using the node as its
