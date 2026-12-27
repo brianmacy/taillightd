@@ -221,25 +221,69 @@ may be a joined packet of 64 KiB, so that the queue holds many times the time it
 packets. The fork's queues are bounded in bytes and are not the cause. With `txqueuelen` 20 the wait
 was 10-11 ms, and throughput no lower.
 
-So the queue is bounded by time, not by a count picked for one machine: every 250 ms the daemon reads
-how many packets the busiest queue handed over and sets `txqueuelen` to what is read in `tun.queue_ms`
-(5 ms by default) at that rate, from 16 up to the device's own length, if that changes it by more
-than a quarter. 0 leaves the kernel's length. Measured as in the eighth pass, after-0.1.0 with the
-bound (q18) against it without (h17) and 0.1.0 (v010), medians of 3 rounds in turned orders, 7 for
-one client with GSO:
+So a standing queue is bounded by time, not by a count picked for one machine. A first version set
+`txqueuelen` every 250 ms from the packets handed over in that time. But on a quiet or bursty link
+that is the arrival rate, not what the reader can take, so an idle node sat at 16 packets and the next
+burst found room for 16 where it had 500 (measured below). Now, as CoDel looks at the least delay
+over an interval, only a queue that stands is shortened:
 
-| Download, Gbit/s, ping p99 ms | v010 | h17 | q18 |
+- The readers count their reads, and those after which they found the queue empty. Windows of
+  250 ms run while packets come; the first packet after a quiet window wakes them, and nothing runs
+  on an idle node.
+- A busy queue that fewer than one in four of its reads emptied stands: the others found more than
+  a batch (64) waiting. "Never emptied" was not enough: under overload with four queues, each reader
+  still emptied its own now and then, and the length swung between 85 and 340 every second
+  (measured). The rate it handed over is then what the reader takes, and the length becomes what
+  it takes in `tun.queue_ms` (5 ms), from 16 up to the device's own. It is shortened only after two
+  such windows, by more than a quarter, and not in the second after it grew. Shortening a full ring
+  drops what is beyond the new length, which then waited longer than allowed anyway.
+- Emptied, but the device dropped packets (`tx_dropped`): too short, so it doubles.
+- Emptied without drops, or idle: the device's own length again.
+- If the length can't be read or set, or the drops can't be read, the log says so once and the
+  length is left as it is. 0 leaves the kernel's length.
+
+Measured as in the eighth pass: after-0.1.0 without the bound (h17), with the first version (q18)
+and with this one (q20).
+
+Bursts after 2 s idle, 6 of each size over 3 rounds: datagrams of 1200 bytes back to back from the
+internet to one client, and TCP downloads over 20 ms more delay (`bench/burst.sh`):
+
+| | h17 | q18 | q20 |
 |---|---|---|---|
-| TCP, 1 client | 9.42, 2.1 | 9.98, 2.3 | 10.00, 2.3 |
-| TCP, 4 clients | 11.80, 16.0 | 11.86, 13.1 | 11.72, 15.5 |
-| UDP one datagram a send, 1 client | 3.67, 11.6 | 3.70, 13.3 | 3.65, 11.5 |
-| UDP with GSO, 1 client | 8.35, 19.2 | 8.16, 39.9 | 8.09, 22.7 |
-| UDP one a send, 4 clients | 7.46, 24.3 | 6.89, 20.9 | 7.45, 30.8 |
-| UDP with GSO, 4 clients | 5.94, 24.0 | 5.99, 64.6 | 6.38, 9.6 |
+| queue length when the burst came | 500 | 16 | 500 |
+| 50 / 200 / 500 datagrams: arrived | all | 16-38 / 36-168 / 197-411 | all |
+| dropped by the TUN device | 0 | 12-34 / 32-164 / 89-303 | 0 |
+| 64 KiB / 256 KiB / 1 MiB, s (medians) | 0.35 / 1.27 / 4.92 | 0.35 / 1.27 / 4.89 | 0.34 / 1.27 / 4.94 |
+| TCP resends | 0 | 0 | 0 |
 
-- Throughput is nowhere more than 2 % below h17's. The UDP cases are overload, 50-98 % lost; their
-  p99 spreads over a factor of two between rounds, so only the large differences are measured: four
-  clients with GSO come back from 64.6 to 9.6 ms, one client with GSO from 39.9 to 22.7.
+TCP never filled the queue from idle, so the first version cost only datagram bursts.
+
+The length over one run (sampled every 20 ms, `qtrace`): idle 500; under four clients' UDP overload
+67-107, with one fall to 20; one client's 164-174; 500 again within 0.5 s of the end of each load,
+and unchanged by TCP downloads.
+
+The download table, 3 rounds in turned orders and 7 for the two cases where 3 didn't settle it;
+medians, then the range:
+
+| Download | v010 Gbit/s | p99 ms | h17 Gbit/s | p99 ms | q20 Gbit/s | p99 ms |
+|---|---|---|---|---|---|---|
+| TCP, 1 client | 9.89 (9.76-9.99) | 2.3 (1.8-2.4) | 9.92 (9.74-10.05) | 2.1 (2.0-2.2) | 10.01 (10.01-10.09) | 2.3 (2.0-2.5) |
+| TCP, 4 clients | 11.92 (11.80-12.03) | 12.6 (11.8-13.6) | 11.78 (11.69-12.28) | 12.0 (10.8-13.8) | 12.02 (12.00-12.05) | 14.3 (13.6-14.8) |
+| UDP one a send, 1 client | 3.65 (3.62-3.67) | 12.4 (11.1-12.9) | 3.63 (3.63-3.65) | 12.7 (11.7-12.7) | 3.67 (3.65-3.67) | 12.5 (10.8-13.1) |
+| UDP with GSO, 4 clients | 6.48 (6.12-6.67) | 29.0 (11.2-55.1) | 7.02 (6.38-7.19) | 62.4 (21.2-77.1) | 7.40 (7.13-7.44) | 19.4 (18.7-22.5) |
+| UDP with GSO, 1 client, 7 | 8.32 (8.03-10.11) | 19.5 (16.7-22.8) | 8.16 (7.43-9.53) | 29.9 (21.7-76.0) | 7.99 (7.92-8.06) | 22.3 (19.7-27.9) |
+| UDP one a send, 4 clients, 7 | 7.18 (6.55-7.60) | 27.1 (20.2-49.2) | 7.25 (6.35-7.51) | 30.4 (21.9-41.2) | 7.39 (5.00-7.66) | 32.8 (19.1-340) |
+
+- Against 0.1.0 the pass mark (p99 no more than 10 % worse in at most one case, throughput within
+  3 %) is not met: p99 is 13.5 % worse with four TCP clients, 14 % with one UDP client with GSO and
+  21 % with four sending one datagram a time, and one client with GSO is 4 % slower. Against h17 q20
+  is better or the same everywhere but in the four TCP clients' p99.
+- One client with GSO: 0.1.0 ran at 10.1 Gbit/s in 3 of 7 rounds and at about 8.2 in the others; q20
+  ran at 7.9-8.1 in all 7. The median there is the slower mode for both.
+- Four clients sending one datagram a time: one round of q20 ran at 5.00 Gbit/s with a p99 of
+  340 ms; its other six were 7.33-7.66 and 19.1-38.0 ms. Not explained yet.
+- The UDP cases are overload (50-94 % lost), and their p99 spreads over a factor of two between
+  rounds in all three builds.
 - Not measured: a slower machine, where the same time is fewer packets, and upload, whose queue is
   the fork's.
 

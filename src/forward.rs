@@ -31,6 +31,9 @@ pub struct Counters {
     pub offload: OffloadCounters,
     /// Each TUN queue's packets, by its number.
     pub queues: [QueueCounters; MOST_QUEUES],
+    /// Wakes [`bound_queue`] when packets come while it sleeps (`bound_asleep`).
+    pub bound_wake: tokio::sync::Notify,
+    pub bound_asleep: std::sync::atomic::AtomicBool,
 }
 
 /// The most TUN queues that are opened.
@@ -44,6 +47,11 @@ pub struct QueueCounters {
     pub handed: AtomicU64,
     /// Packets handed to the queue's writer, before joining.
     pub written: AtomicU64,
+    /// Batches read from the queue.
+    pub reads: AtomicU64,
+    /// Batches after which the reader found the queue empty. A read that fills its batch found
+    /// more than a batch waiting: a queue that few reads empty stands.
+    pub emptied: AtomicU64,
 }
 
 /// From the internet (through the kernel's NAT) into the tailnet. Ends with an error only when
@@ -62,7 +70,7 @@ pub async fn tun_to_tailnet(
         // Each batch is handed over, with its packets, to be sealed where they are. Reading stops
         // at BATCH packets, and the last read may add a whole cut packet's segments.
         let mut batch = Vec::with_capacity(BATCH + crate::offload::MOST_SEGMENTS);
-        let handed = tun
+        let read = tun
             .read_batch(
                 &mut buffers,
                 &mut batch,
@@ -72,13 +80,17 @@ pub async fn tun_to_tailnet(
                 &mut big,
             )
             .await?;
-        counters.queues[queue]
-            .handed
-            .fetch_add(handed as u64, Relaxed);
+        let counted = &counters.queues[queue];
+        counted.handed.fetch_add(read.handed as u64, Relaxed);
+        counted.reads.fetch_add(1, Relaxed);
+        if read.emptied {
+            counted.emptied.fetch_add(1, Relaxed);
+        }
         counters.to_tailnet.fetch_add(batch.len() as u64, Relaxed);
-        counters.queues[queue]
-            .read
-            .fetch_add(batch.len() as u64, Relaxed);
+        counted.read.fetch_add(batch.len() as u64, Relaxed);
+        if counters.bound_asleep.load(Relaxed) && counters.bound_asleep.swap(false, Relaxed) {
+            counters.bound_wake.notify_one();
+        }
         buffers.0.send_packets(batch).await?;
     }
 }
@@ -179,8 +191,16 @@ impl Fill for PacketMut {
 /// is found again.
 const SHORTEST_QUEUE: u32 = 16;
 
-/// How long the readers' rate is measured before the queue's length follows it.
+/// How long the queues are watched before their length follows what was seen.
 const QUEUE_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Windows after a queue grew in which it isn't shortened again, so that a load near the reader's
+/// capacity doesn't swing it between the two.
+const QUEUE_HOLD: u32 = 4;
+
+/// A queue stands where fewer than one in this many of its reads emptied it: the others found
+/// more than a batch waiting. Under overload a reader still empties its queue now and then.
+const STANDING_READS: u64 = 4;
 
 /// The length of the TUN device's queue to a reader that takes `per_second` packets from it:
 /// what it reads in `wait`, so that a packet waits that long at most, from [`SHORTEST_QUEUE`] to
@@ -191,40 +211,147 @@ pub fn queue_len(per_second: f64, wait: std::time::Duration, longest: u32) -> u3
     (len as u32).clamp(SHORTEST_QUEUE.min(longest), longest)
 }
 
-/// Keeps the TUN device `name`'s queue to its readers as long as `wait` at their rate (ADR 0001,
-/// the TUN's queue): the kernel counts it in packets, and with offload each may be a joined
-/// 64 KiB, so that a count fit for single packets holds many times the time. The busiest of the
-/// `queues` sets it, as an idle one holds nothing. A length that changes by a quarter or less
-/// stays.
+/// What one window saw of the TUN's queues.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct QueueWindow {
+    /// Whether any queue handed packets over.
+    pub busy: bool,
+    /// The rate of the busiest queue that stood in the window (its reader rarely emptied it),
+    /// packets a second: the rate is then what the reader can take.
+    pub standing: Option<f64>,
+    /// Packets the device dropped, its queue being full.
+    pub dropped: u64,
+}
+
+/// The TUN's queue length, as the windows show it should be (ADR 0001, the TUN's queue): as CoDel
+/// does, only a standing queue is shortened, to what its reader takes in the time allowed; a
+/// queue that is emptied but dropped packets was too short and grows; one that is emptied without
+/// drops, or idle, is the device's own length again.
+#[derive(Debug)]
+pub struct QueueBound {
+    pub now: u32,
+    longest: u32,
+    wait: std::time::Duration,
+    standing: u32,
+    hold: u32,
+}
+
+impl QueueBound {
+    pub fn new(longest: u32, wait: std::time::Duration) -> Self {
+        Self {
+            now: longest,
+            longest,
+            wait,
+            standing: 0,
+            hold: 0,
+        }
+    }
+
+    /// The length after `window`, if it changes.
+    pub fn next(&mut self, window: QueueWindow) -> Option<u32> {
+        self.hold = self.hold.saturating_sub(1);
+        let want = match window.standing {
+            Some(rate) if window.busy => {
+                self.standing += 1;
+                let want = queue_len(rate, self.wait, self.longest);
+                // Shortened only when the queue stood for two windows, by more than a quarter,
+                // and not just after it grew.
+                if want < self.now
+                    && (self.standing < 2 || self.hold > 0 || (self.now - want) * 4 <= self.now)
+                {
+                    self.now
+                } else {
+                    want
+                }
+            }
+            _ => {
+                self.standing = 0;
+                if window.busy && window.dropped > 0 {
+                    self.hold = QUEUE_HOLD;
+                    self.now.saturating_mul(2).min(self.longest)
+                } else {
+                    self.longest
+                }
+            }
+        };
+        (want != self.now).then(|| {
+            self.now = want;
+            want
+        })
+    }
+}
+
+/// Keeps the TUN device `name`'s queue as [`QueueBound`] says, from what its `queues` handed
+/// over and the device's drops: the kernel counts it in packets, and with offload each may be a
+/// joined 64 KiB, so that a count fit for single packets holds many times the time. It sleeps
+/// while no packets come. It never ends: where the length can't be read or set, it warns once and
+/// leaves it.
 pub async fn bound_queue(
     name: String,
     queues: usize,
     wait: std::time::Duration,
     counters: Arc<Counters>,
 ) -> anyhow::Result<()> {
-    let longest = crate::tun::Tun::queue_len(&name)
-        .with_context(|| format!("reading {name}'s queue length"))?;
-    let mut now = longest;
-    let mut before = vec![0u64; queues];
-    let mut every = tokio::time::interval(QUEUE_WINDOW);
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut at = tokio::time::Instant::now();
-    loop {
-        every.tick().await;
-        let secs = at.elapsed().as_secs_f64();
-        at = tokio::time::Instant::now();
-        let mut busiest = 0u64;
-        for (queue, before) in before.iter_mut().enumerate() {
-            let handed = counters.queues[queue].handed.load(Relaxed);
-            busiest = busiest.max(handed - *before);
-            *before = handed;
+    let leave = |what: &str, e: &dyn std::fmt::Display| {
+        tracing::warn!(error = %e, "{what} the TUN's queue length: leaving it as it is");
+    };
+    let longest = match crate::tun::Tun::queue_len(&name) {
+        Ok(longest) => longest,
+        Err(e) => {
+            leave("reading", &e);
+            return std::future::pending().await;
         }
-        let want = queue_len(busiest as f64 / secs.max(1e-3), wait, longest);
-        if want.abs_diff(now) * 4 > now {
-            crate::tun::Tun::set_queue_len(&name, want)
-                .with_context(|| format!("setting {name}'s queue length"))?;
-            tracing::debug!(from = now, to = want, "the TUN's queue length");
-            now = want;
+    };
+    let drops = format!("/sys/class/net/{name}/statistics/tx_dropped");
+    let dropped = || -> anyhow::Result<u64> {
+        let text = std::fs::read_to_string(&drops).with_context(|| format!("reading {drops}"))?;
+        Ok(text.trim().parse()?)
+    };
+    if let Err(e) = dropped() {
+        leave("not bounding", &e);
+        return std::future::pending().await;
+    }
+    let mut bound = QueueBound::new(longest, wait);
+    let counts = || -> Vec<[u64; 3]> {
+        counters.queues[..queues]
+            .iter()
+            .map(|q| [&q.handed, &q.reads, &q.emptied].map(|counter| counter.load(Relaxed)))
+            .collect()
+    };
+    loop {
+        // Asleep until a reader takes packets.
+        counters.bound_asleep.store(true, Relaxed);
+        counters.bound_wake.notified().await;
+        let (mut before, mut dropped_before) = (counts(), dropped().unwrap_or_default());
+        let mut at = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep(QUEUE_WINDOW).await;
+            let secs = at.elapsed().as_secs_f64().max(1e-3);
+            at = tokio::time::Instant::now();
+            let (after, dropped_after) = (counts(), dropped().unwrap_or(dropped_before));
+            let mut window = QueueWindow {
+                dropped: dropped_after.saturating_sub(dropped_before),
+                ..QueueWindow::default()
+            };
+            for (was, is) in before.iter().zip(&after) {
+                let [handed, reads, emptied] = [0, 1, 2].map(|i| is[i] - was[i]);
+                window.busy |= handed > 0;
+                if handed > 0 && emptied * STANDING_READS < reads {
+                    let rate = handed as f64 / secs;
+                    window.standing = Some(window.standing.map_or(rate, |r: f64| r.max(rate)));
+                }
+            }
+            (before, dropped_before) = (after, dropped_after);
+            if let Some(want) = bound.next(window) {
+                if let Err(e) = crate::tun::Tun::set_queue_len(&name, want) {
+                    leave("setting", &e);
+                    return std::future::pending().await;
+                }
+                tracing::debug!(to = want, ?window, "the TUN's queue length");
+            }
+            if !window.busy {
+                break;
+            }
         }
     }
 }
@@ -233,7 +360,7 @@ pub async fn bound_queue(
 mod tests {
     use std::time::Duration;
 
-    use super::queue_len;
+    use super::{QueueBound, QueueWindow, queue_len};
 
     /// What the readers take in the time allowed, from the shortest queue to the device's own.
     #[test]
@@ -250,5 +377,91 @@ mod tests {
             "never more than the device's"
         );
         assert_eq!(queue_len(f64::INFINITY, five, 500), 500);
+    }
+
+    fn standing(rate: f64, dropped: u64) -> QueueWindow {
+        QueueWindow {
+            busy: true,
+            standing: Some(rate),
+            dropped,
+        }
+    }
+
+    fn emptied(dropped: u64) -> QueueWindow {
+        QueueWindow {
+            busy: true,
+            standing: None,
+            dropped,
+        }
+    }
+
+    /// Only a queue that stood for two windows is shortened; an emptied one that dropped grows and
+    /// isn't shortened again at once; emptied without drops, or idle, it is the device's own.
+    #[test]
+    fn only_a_standing_queue_is_shortened() {
+        let mut bound = QueueBound::new(500, Duration::from_millis(5));
+        assert_eq!(
+            bound.next(QueueWindow::default()),
+            None,
+            "idle stays as made"
+        );
+        assert_eq!(
+            bound.next(emptied(0)),
+            None,
+            "a burst that the reader empties"
+        );
+        assert_eq!(
+            bound.next(standing(10_000.0, 0)),
+            None,
+            "one window is no standing queue"
+        );
+        assert_eq!(bound.next(standing(10_000.0, 30)), Some(50));
+        for _ in 0..20 {
+            assert_eq!(
+                bound.next(standing(10_000.0, 900)),
+                None,
+                "overload: no swing"
+            );
+        }
+        assert_eq!(
+            bound.next(emptied(12)),
+            Some(100),
+            "emptied with drops: too short"
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                bound.next(standing(10_000.0, 0)),
+                None,
+                "held after growing"
+            );
+        }
+        assert_eq!(bound.next(standing(10_000.0, 0)), Some(50));
+        assert_eq!(
+            bound.next(standing(40_000.0, 0)),
+            Some(200),
+            "a faster reader at once"
+        );
+        assert_eq!(
+            bound.next(emptied(0)),
+            Some(500),
+            "emptied, nothing dropped"
+        );
+        assert_eq!(bound.next(standing(10_000.0, 0)), None);
+        assert_eq!(bound.next(standing(10_000.0, 0)), Some(50));
+        assert_eq!(
+            bound.next(QueueWindow::default()),
+            Some(500),
+            "idle: the device's own"
+        );
+    }
+
+    /// Growing stops at the device's own length.
+    #[test]
+    fn a_queue_grows_to_the_device_s_length_at_most() {
+        let mut bound = QueueBound::new(500, Duration::from_millis(5));
+        bound.next(standing(3_200.0, 0));
+        assert_eq!(bound.next(standing(3_200.0, 0)), Some(16));
+        let grown: Vec<_> = (0..8).filter_map(|_| bound.next(emptied(5))).collect();
+        assert_eq!(grown, [32, 64, 128, 256, 500]);
     }
 }

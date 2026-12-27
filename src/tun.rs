@@ -93,6 +93,15 @@ struct IfReq {
     _pad: [u8; 22],
 }
 
+/// What one [`Tun::read_batch`] took from its queue.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Taken {
+    /// Packets the kernel handed over, before cutting: what its ring counts.
+    pub handed: usize,
+    /// Whether the reader found the queue empty before the batch was full.
+    pub emptied: bool,
+}
+
 pub struct Tun {
     fd: AsyncFd<File>,
     /// Whether a virtio-net header goes before each packet, and the kernel offloads.
@@ -218,7 +227,8 @@ impl Tun {
     /// Read as many packets as are waiting, up to about `max`, into `batch`, each in a buffer of
     /// `buffers`, cut to fit the tunnel. Waits for at least one. With offload, the kernel's packets
     /// land in `big` first, and are cut from there into their buffers. Gives how many packets the
-    /// kernel handed over, before cutting: what its queue to this reader counts.
+    /// kernel handed over, before cutting (what its queue to this reader counts), and whether the
+    /// queue was emptied.
     pub async fn read_batch<B: Buffers>(
         &self,
         buffers: &mut B,
@@ -227,15 +237,15 @@ impl Tun {
         mtu: usize,
         counters: &OffloadCounters,
         big: &mut Vec<u8>,
-    ) -> io::Result<usize> {
+    ) -> io::Result<Taken> {
         if self.offload {
             big.resize(VNET_HDR_LEN + MAX_PACKET, 0);
         }
-        let mut handed = 0;
+        let mut read = Taken::default();
         loop {
             let mut guard = self.fd.readable().await?;
             while batch.len() < max {
-                let read = if self.offload {
+                let read_one = if self.offload {
                     guard.get_inner().read(big).map(|n| {
                         cut(&big[..n], buffers, batch, counters);
                     })
@@ -243,17 +253,18 @@ impl Tun {
                     let mut packet = buffers.get(mtu);
                     read_into(guard.get_inner(), &mut packet, mtu).map(|()| batch.push(packet))
                 };
-                match read {
-                    Ok(()) => handed += 1,
+                match read_one {
+                    Ok(()) => read.handed += 1,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         guard.clear_ready();
+                        read.emptied = true;
                         break;
                     }
                     Err(e) => return Err(e),
                 }
             }
             if !batch.is_empty() {
-                return Ok(handed);
+                return Ok(read);
             }
         }
     }
