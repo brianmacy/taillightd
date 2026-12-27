@@ -756,13 +756,18 @@ mod tests {
 
     /// UDP sent in one go with `UDP_SEGMENT`, as QUIC sends it, crosses two TUN devices with
     /// offload, over IPv4 and IPv6: where the kernel offloads UDP it hands the datagrams over
-    /// joined, they are cut, joined again for the far end, and arrive as they were sent.
+    /// joined, they are cut, joined again for the far end, and arrive as they were sent. So do as
+    /// many small datagrams in one send as the kernel takes: 128, or 64 before Linux raised
+    /// `UDP_MAX_SEGMENTS`.
     #[test]
     #[ignore = "run by udp_crosses_the_tun_with_offload, in a namespace of its own"]
     fn udp_in_this_namespace() {
         const UDP_SEGMENT: libc::c_int = 103;
         const SIZE: usize = 1200;
         const SENDS: usize = 5;
+        const SMALL: usize = 20;
+        let small =
+            |count: usize| -> Vec<u8> { (0..SMALL * count).map(|i| (i % 251) as u8).collect() };
         let message =
             |n: usize| -> Vec<u8> { (0..SIZE * 20 + 300).map(|i| (i * 7 + n) as u8).collect() };
         if !crate::testing::own_process() {
@@ -774,6 +779,7 @@ mod tests {
         configure("tla", 1, 2);
         let handle = rt.handle().clone();
         let (ready, there) = std::sync::mpsc::channel();
+        let (most_tx, most) = std::sync::mpsc::channel::<usize>();
         let peer = std::thread::spawn(move || {
             // SAFETY: unshare moves only this thread into a new network namespace.
             let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
@@ -794,6 +800,11 @@ mod tests {
                         let len = socket.recv(&mut buf).expect("a datagram");
                         assert_eq!(&buf[..len], chunk, "send {n}, datagram {i}");
                     }
+                }
+                let count = most.recv().unwrap();
+                for (i, chunk) in small(count).chunks(SMALL).enumerate() {
+                    let len = socket.recv(&mut buf).expect("a small datagram");
+                    assert_eq!(&buf[..len], chunk, "small datagram {i} of {count}");
                 }
             }
         });
@@ -823,23 +834,39 @@ mod tests {
             };
             let socket = std::net::UdpSocket::bind(any).unwrap();
             socket.connect(address).unwrap();
-            let size = SIZE as libc::c_int;
-            // SAFETY: setsockopt reads one c_int from `size`, which lives through the call.
-            let rc = unsafe {
-                libc::setsockopt(
-                    std::os::fd::AsRawFd::as_raw_fd(&socket),
-                    libc::SOL_UDP,
-                    UDP_SEGMENT,
-                    (&raw const size).cast(),
-                    size_of::<libc::c_int>() as libc::socklen_t,
-                )
+            let segment = |size: usize| {
+                let size = size as libc::c_int;
+                // SAFETY: setsockopt reads one c_int from `size`, which lives through the call.
+                let rc = unsafe {
+                    libc::setsockopt(
+                        std::os::fd::AsRawFd::as_raw_fd(&socket),
+                        libc::SOL_UDP,
+                        UDP_SEGMENT,
+                        (&raw const size).cast(),
+                        size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+                assert_eq!(rc, 0, "UDP_SEGMENT: {}", io::Error::last_os_error());
             };
-            assert_eq!(rc, 0, "UDP_SEGMENT: {}", io::Error::last_os_error());
+            segment(SIZE);
             for n in 0..SENDS {
                 socket.send(&message(n)).unwrap();
                 // One at a time, so that the far socket's buffer can't overflow.
                 std::thread::sleep(Duration::from_millis(50));
             }
+            // As many as the kernel takes in one send: it refuses more than UDP_MAX_SEGMENTS.
+            segment(SMALL);
+            let count = match socket.send(&small(128)) {
+                Ok(_) => 128,
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                    socket.send(&small(64)).unwrap();
+                    64
+                }
+                Err(e) => panic!("sending 128 small datagrams: {e}"),
+            };
+            println!("{count} small datagrams in one send to {address}");
+            most_tx.send(count).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
         }
         peer.join().unwrap();
         wires.iter().for_each(|wire| wire.abort());

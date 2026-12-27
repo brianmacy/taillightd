@@ -12,9 +12,20 @@ use std::mem::MaybeUninit;
 pub const VNET_HDR_LEN: usize = 10;
 /// The largest IP packet, and so the largest one that the kernel reads or that is joined here.
 pub const MAX_PACKET: usize = 65535;
-/// The most segments that one packet from the kernel is cut into, for a segment size of 536
+/// The most segments that one TCP packet from the kernel is cut into, for a segment size of 536
 /// bytes, the least that TCP assumes. A smaller one still works, with more.
-pub const MOST_SEGMENTS: usize = MAX_PACKET.div_ceil(536);
+const MOST_TCP_SEGMENTS: usize = MAX_PACKET.div_ceil(536);
+/// The most datagrams of one UDP packet from the kernel: Linux's `UDP_MAX_SEGMENTS`, which it
+/// raised from 64 to 128 (a local program may send that many with one `UDP_SEGMENT` send). TCP's
+/// 536 says nothing of UDP, whose datagrams may be a few bytes each.
+const MOST_UDP_SEGMENTS: usize = 128;
+/// Room that a batch makes for one packet's segments, of either kind: a TCP packet of segments
+/// smaller than 536 bytes takes more, which the batch grows for.
+pub const MOST_SEGMENTS: usize = if MOST_TCP_SEGMENTS > MOST_UDP_SEGMENTS {
+    MOST_TCP_SEGMENTS
+} else {
+    MOST_UDP_SEGMENTS
+};
 /// The least segment size Linux sends with (`TCP_MIN_SND_MSS`): a smaller one is no TCP packet
 /// of the kernel's, and would be cut into up to 65,535 segments, each a buffer of the tunnel's.
 const LEAST_MSS: usize = 48;
@@ -265,7 +276,7 @@ fn split_udp<B: Buffers>(
     let size = usize::from(hdr.gso_size);
     let payload = &packet[hdrs..];
     let count = payload.len().div_ceil(size.max(1)).max(1);
-    if size == 0 || count > MOST_SEGMENTS {
+    if size == 0 || count > MOST_UDP_SEGMENTS {
         return Err(Malformed("a bad UDP segment size"));
     }
     let v4 = packet[0] >> 4 == 4;
@@ -1234,6 +1245,27 @@ mod tests {
         assert!(out.is_empty());
         split(hdr(1000, 20), &packet, &mut Fresh, &mut out).unwrap();
         assert_eq!(out.len(), 3);
+    }
+
+    /// As many small datagrams as Linux sends in one UDP packet, 128, are cut whole; one more is
+    /// no packet of the kernel's.
+    #[test]
+    fn the_most_datagrams_the_kernel_sends_are_cut() {
+        let hdr = VnetHdr {
+            flags: NEEDS_CSUM,
+            gso_type: GSO_UDP_L4,
+            hdr_len: 28,
+            gso_size: 20,
+            csum_start: 20,
+            csum_offset: 6,
+        };
+        let mut out = Vec::new();
+        split(hdr, &datagram(false, &data(20 * 128)), &mut Fresh, &mut out).unwrap();
+        assert_eq!(out.len(), 128);
+        assert!(out.iter().all(|d| d.len() == 48 && udp_checksum_ok(d)));
+        let mut out = Vec::new();
+        assert!(split(hdr, &datagram(false, &data(20 * 129)), &mut Fresh, &mut out).is_err());
+        assert!(out.is_empty());
     }
 
     #[test]

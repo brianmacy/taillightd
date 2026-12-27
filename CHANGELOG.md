@@ -10,7 +10,8 @@
   longer one. (#25)
 - UDP offload on the TUN device (Linux 6.2 and later): UDP that the kernel hands over joined,
   as QUIC sends it, is cut here, and a flow's datagrams of one size are joined for the kernel.
-  The `forwarding` log line says whether the kernel offloads UDP. (#17)
+  The `forwarding` log line says whether the kernel offloads UDP. Up to 128 datagrams of one
+  send are taken, as many as Linux allows since it raised `UDP_MAX_SEGMENTS` from 64. (#17)
 - **Fixed:** a TCP packet with IPv6 extension headers no longer lets its flow's later segments,
   joined into one write, overtake it. (#17)
 - SSH: port forwarding where the policy allows it (`ssh -L`, `-W` and `-R`), with sockets opened
