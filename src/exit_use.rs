@@ -427,19 +427,32 @@ mod linux {
     /// The mark counted in the reverse-path check, before there is a TUN device: the replies to
     /// the node's own sockets would fail it by the table's defaults otherwise.
     pub fn count_the_mark() -> anyhow::Result<()> {
-        std::fs::write(SRC_VALID_MARK, "1").with_context(|| format!("writing {SRC_VALID_MARK}"))
+        set(SRC_VALID_MARK, "1").map(|_| ())
+    }
+
+    /// Sets the sysctl at `path` to `value`, unless it is that already: where /proc/sys is
+    /// read-only, as in a container, its runtime may have set it (`--sysctl`). Whether it wrote.
+    pub(crate) fn set(path: &str, value: &str) -> anyhow::Result<bool> {
+        if std::fs::read_to_string(path).is_ok_and(|now| now.trim() == value) {
+            return Ok(false);
+        }
+        std::fs::write(path, value).with_context(|| format!("writing {value} to {path}"))?;
+        Ok(true)
     }
 
     /// The sysctls that using an exit node needs: a loose reverse-path check on the TUN, whose
     /// replies come from addresses that the main table routes elsewhere, and the mark counted in
     /// that check (Go's `src_valid_mark`), for the replies to the node's own sockets.
     pub fn loosen(tun: &str) -> anyhow::Result<()> {
-        for (path, value) in [
-            (format!("/proc/sys/net/ipv4/conf/{tun}/rp_filter"), "2"),
-            (SRC_VALID_MARK.to_owned(), "1"),
-        ] {
-            std::fs::write(&path, value).with_context(|| format!("writing {path}"))?;
-            tracing::info!(path, value, "set for using an exit node");
+        // The check is the larger of `all`'s and the device's: `all` at 2 is loose for every one.
+        let all = std::fs::read_to_string("/proc/sys/net/ipv4/conf/all/rp_filter");
+        let loose = all.is_ok_and(|all| all.trim() == "2");
+        let tun_path = format!("/proc/sys/net/ipv4/conf/{tun}/rp_filter");
+        let wanted = [(tun_path, "2"), (SRC_VALID_MARK.to_owned(), "1")];
+        for (path, value) in wanted.into_iter().skip(usize::from(loose)) {
+            if set(&path, value)? {
+                tracing::info!(path, value, "set for using an exit node");
+            }
         }
         Ok(())
     }
@@ -714,6 +727,24 @@ mod tests {
 
     fn net(s: &str) -> IpNet {
         s.parse().unwrap()
+    }
+
+    /// A sysctl that has the value already isn't written, so a read-only /proc/sys that a
+    /// container's runtime set does: the kernel's own "1\n" stays as it was.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sysctl_already_set_is_not_written() {
+        let dir = std::env::temp_dir().join(format!("taillightd-sysctl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("src_valid_mark");
+        let path = path.to_str().unwrap();
+        std::fs::write(path, "1\n").unwrap();
+        assert!(!linux::set(path, "1").unwrap());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "1\n");
+        assert!(linux::set(path, "2").unwrap());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "2");
+        assert!(linux::set(&format!("{path}/none"), "1").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The table has the TUN's defaults with the drop link behind, or `unreachable` without one,

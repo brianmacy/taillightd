@@ -154,6 +154,10 @@ docker run -d --name taillightd --cap-add NET_ADMIN --device /dev/net/tun \
   debian:bookworm-slim sh -c 'apt-get update && apt-get install -y nftables iproute2 && exec taillightd run'
 ```
 
+To use an exit node (`exit_node.use`) in a container, its runtime has to set those too:
+`--sysctl net.ipv4.conf.all.src_valid_mark=1`, and the TUN's loose reverse-path check, which
+`--sysctl net.ipv4.conf.all.rp_filter=2` covers. taillightd writes them only where they differ.
+
 Not tested with Docker yet. No port has to be published:
 it only connects out, to the control server, DERP and its peers. Keep `/var/lib/taillightd` across restarts: it
 holds the node's keys and the chain of Tailnet Lock.
