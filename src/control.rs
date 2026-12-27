@@ -165,10 +165,19 @@ pub struct Using {
     /// Those of them whose gateway's ARP requests aren't let through, so that the tunnel itself
     /// may stall there.
     pub stalling: Vec<String>,
+    /// Why this machine's traffic isn't kept from going out directly before the TUN device is
+    /// there, under `when_gone: block`: the rules couldn't be put in place at the start.
+    pub not_blocked: Option<String>,
 }
 
 impl Using {
     fn text(&self) -> String {
+        if let Some(why) = &self.not_blocked {
+            return format!(
+                "{} is not there, and this machine goes out directly though it shouldn't: {why}",
+                self.node
+            );
+        }
         match (self.there, self.direct_when_gone) {
             (true, _) => format!("{}: this machine's traffic goes through it", self.node),
             (false, false) => format!(
@@ -1250,6 +1259,13 @@ mod tests {
         assert!(using(&status).contains("reaches the internet only once it is"));
         status.using.as_mut().unwrap().direct_when_gone = true;
         assert!(using(&status).contains("goes out directly until it is"));
+        // Under `block`, the rules not in place at the start.
+        let early = status.using.as_mut().unwrap();
+        early.direct_when_gone = false;
+        early.not_blocked = Some("making the drop link: no TUN driver".into());
+        assert!(using(&status).ends_with(
+            "goes out directly though it shouldn't: making the drop link: no TUN driver"
+        ));
         status.using = None;
         assert_eq!(using(&status), "");
     }

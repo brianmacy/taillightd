@@ -1,0 +1,22 @@
+#!/sbin/openrc-run
+# shellcheck shell=sh disable=SC2034 # openrc-run reads the variables.
+# As dist/taillightd-block.service on systemd: at boot before the network, what taillightd puts in
+# place first, so that with `exit_node: { use: ..., when_gone: block }` nothing goes out directly
+# before it runs. It does nothing with other settings. Install it as /etc/init.d/taillightd-block,
+# then `rc-update add taillightd-block boot`.
+
+description="taillightd: nothing out directly before its exit node is there"
+: "${taillightd_config:=/etc/taillightd/taillightd.yaml}"
+
+depend() {
+	need localmount
+	before net
+	after firewall nftables iptables ip6tables
+}
+
+start() {
+	ebegin "Holding this machine's traffic back for taillightd's exit node"
+	checkpath --directory --mode 0700 --owner root:root /run/taillightd /var/lib/taillightd || return 1
+	/usr/bin/taillightd exit-node block "${taillightd_config}"
+	eend $?
+}

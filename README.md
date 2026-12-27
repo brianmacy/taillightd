@@ -194,6 +194,11 @@ refused at once, so a resolver on the router fails fast rather than hanging (`al
 through). Other machines on that network may still not reach this one, and a peer or relay on the router
 itself, reached at another of its addresses, may stall: `status` and the log say so and name the sysctl
 that avoids it, `net.ipv4.conf.<interface>.rp_filter=2`, which taillightd doesn't change.
+This holds from the start: before the node has signed in or reached control, only its own traffic
+leaves. At boot `taillightd-block.service` (pulled in by `taillightd.service`; on OpenRC
+`rc-update add taillightd-block boot`) holds the rest back from before the network comes up; without
+it, the machine goes out directly until taillightd starts. If that can't be done, the log and `status`
+say the machine goes out directly though it shouldn't.
 `sudo taillightd exit-node off`, with taillightd stopped, lets the machine out directly again and takes
 that link away; removing the package does it too. With `direct`, the machine goes out
 directly while the node is gone, and when taillightd stops. `status` says which node it uses and whether

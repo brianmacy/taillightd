@@ -9,7 +9,13 @@ if dpkg -L taillightd | grep -q sysctl.d; then
     echo "the package brings a sysctl.d file" >&2
     exit 1
 fi
-systemd-analyze verify taillightd.service taillightd-ssh.service
+systemd-analyze verify taillightd.service taillightd-ssh.service taillightd-block.service
+# The boot step does nothing with settings that use no exit node: no rule of table 52.
+sudo systemctl start taillightd-block.service
+if ip rule show | grep -q "lookup 52"; then
+    echo "taillightd-block held the machine back without an exit node to use" >&2
+    exit 1
+fi
 sudo taillightd check /etc/taillightd/taillightd.yaml
 sudo systemctl start taillightd
 asked() { sudo journalctl -u taillightd --no-pager | grep -q "sign in to add this node"; }

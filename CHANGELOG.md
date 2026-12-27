@@ -11,6 +11,10 @@
   reverse-path check keeps machines on their network from reaching this one meanwhile. Under such a
   check the default gateway's own address goes by its uplink, with the machine's unmarked traffic to it
   refused, so that the gateway's ARP requests are answered and the tunnel doesn't stall. (#31)
+- With `when_gone: block`, nothing but the node's own traffic leaves from the start: the rules go in
+  before the node signs in, and `taillightd-block.service` (OpenRC: `taillightd-block`) puts them in
+  place at boot before the network. `taillightd exit-node block` does it by hand. If they can't be,
+  the log and `status` say so. (#31)
 - **Changed:** `exit_node` is a table now, `exit_node: { offer: true }`; `exit_node: true` and
   `false` still work until 1.0, with a warning. (#31)
 

@@ -24,6 +24,12 @@ wait_for() {
     exit 1
 }
 
+# The boot step does nothing with settings that use no exit node: no rule of table 52.
+rc-service -D taillightd-block start
+if ip rule show | grep -q "lookup 52"; then
+    echo "taillightd-block held the machine back without an exit node to use" >&2
+    exit 1
+fi
 rc-service -D taillightd start
 wait_for "sign in to add this node"
 taillightd status

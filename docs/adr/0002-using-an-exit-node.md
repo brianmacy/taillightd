@@ -244,6 +244,27 @@ Limits, which `status` and the log state with the sysctl that lifts them,
   with `exit_node.use` set puts them back. Removing the package runs it (`prerm`).
 - With `direct`, a stop removes everything at once, as the firewall's table is removed now.
 
+**From the start, before the device.** After a reboot nothing of the last run is left, and the
+device takes until sign-in, and until control and DERP are reached, which may be long. So with
+`block` the daemon puts the marks table, `src_valid_mark`, the drop link, `unreachable`, the
+table's throws and the rules in place at the start of `run`, before the device; the TUN's default
+comes in front of them once the TUN is there. The node's own sockets have the mark by then, so it
+signs in all the same, and connections from elsewhere are answered (tested in a namespace: no TUN,
+no control, an ordinary socket refused at once, a marked one answered, a connection from the
+uplink's network answered).
+
+Between the network coming up at boot and the service's start, `taillightd-block.service` does the
+same first: a oneshot ordered before `network-pre.target` and after the firewall's own rules
+(`nftables.service`), pulled in by `taillightd.service`; `taillightd-block` in OpenRC's `boot`
+runlevel, `before net`. It does nothing unless the settings use an exit node with `block`. Where it
+isn't installed or enabled, the machine goes out directly from the network's start to the service's.
+
+If the early step fails (no TUN driver for the drop link, nftables refusing the table), the daemon
+goes on, as the node is what would let it put things right, and says so: an error in the log, and
+`status` says the machine goes out directly though it shouldn't (`using.not_blocked`), until the
+exit node's own round puts the rules in place. Stopping instead would leave the machine going out
+directly all the same, and without the node; the boot unit fails visibly too.
+
 The README says this under the exit node, with how to undo it.
 
 ### 6. Choice and settings
@@ -326,6 +347,8 @@ the node's address, and the exit node drops them. Decision: they follow the host
   off` takes the drop link away.
 - A stop with `block` leaves the host with no internet, `exit-node off` gives it back, and a
   restart leaks nothing in between (5).
+- Before the device, with `block`: nothing but the node's marked sockets gets out, and connections
+  in are answered (5, `nothing_but_the_node_goes_out_before_the_device`).
 - A reload switches nodes without a restart (6).
 - A forwarded namespace (7).
 - Offering and using at once is refused at start, with a clear error.

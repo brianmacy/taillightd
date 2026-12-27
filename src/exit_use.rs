@@ -255,7 +255,9 @@ mod linux {
     use anyhow::Context;
     use ipnet::IpNet;
 
-    use super::{DROP_LINK, Gateway, Route, adding, parse_routes, parse_rules, rules, wanted};
+    use super::{
+        DROP_LINK, Gateway, Kind, Route, adding, parse_routes, parse_rules, rules, wanted,
+    };
     use crate::host::{ip, ip_output};
 
     /// Puts the rules and the table in place for the TUN `tun`, without a gap; `direct`, `lan`
@@ -277,6 +279,48 @@ mod linux {
             let args = adding(route, table);
             ip(&args.iter().map(String::as_str).collect::<Vec<_>>()).await?;
         }
+        add_rules(table).await?;
+        for route in routes_of(table).await? {
+            if !want.contains(&route) {
+                delete(&route, table).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Before there is a TUN device (ADR 0002, 5): the table's defaults behind the TUN's, the drop
+    /// link and `unreachable`, its throws for `lan` and what never enters the tunnel, and the
+    /// rules, so that the host's traffic but the marked goes nowhere until [`apply`] puts the TUN's
+    /// default in front. Nothing in the table is taken away.
+    pub async fn block(table: u32, lan: &[IpNet], gateways: &[Gateway]) -> anyhow::Result<()> {
+        let drop = drop_link().await?;
+        for route in wanted("", drop, false, lan, gateways) {
+            if !matches!(route.kind, Kind::Tun(_)) {
+                let args = adding(&route, table);
+                ip(&args.iter().map(String::as_str).collect::<Vec<_>>()).await?;
+            }
+        }
+        add_rules(table).await
+    }
+
+    /// The gateways that `table` routes by their uplinks now, as a start before or a stop under
+    /// `block` left them, with their refusals.
+    pub async fn routed_gateways(table: u32) -> anyhow::Result<Vec<Gateway>> {
+        Ok(routes_of(table)
+            .await?
+            .into_iter()
+            .filter_map(|route| match (route.kind, route.dst) {
+                (Kind::Gateway(dev), IpNet::V4(dst)) => Some(Gateway {
+                    dev,
+                    addr: dst.addr(),
+                }),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// The rules of `table` that aren't there yet, added.
+    async fn add_rules(table: u32) -> anyhow::Result<()> {
         for family in ["-4", "-6"] {
             let have = rules_of(family).await?;
             for (pref, rule) in rules(table) {
@@ -286,11 +330,6 @@ mod linux {
                     args.extend(rule.split(' '));
                     ip(&args).await?;
                 }
-            }
-        }
-        for route in routes_of(table).await? {
-            if !want.contains(&route) {
-                delete(&route, table).await?;
             }
         }
         Ok(())
@@ -383,13 +422,21 @@ mod linux {
         ip(&args.iter().map(String::as_str).collect::<Vec<_>>()).await
     }
 
+    const SRC_VALID_MARK: &str = "/proc/sys/net/ipv4/conf/all/src_valid_mark";
+
+    /// The mark counted in the reverse-path check, before there is a TUN device: the replies to
+    /// the node's own sockets would fail it by the table's defaults otherwise.
+    pub fn count_the_mark() -> anyhow::Result<()> {
+        std::fs::write(SRC_VALID_MARK, "1").with_context(|| format!("writing {SRC_VALID_MARK}"))
+    }
+
     /// The sysctls that using an exit node needs: a loose reverse-path check on the TUN, whose
     /// replies come from addresses that the main table routes elsewhere, and the mark counted in
     /// that check (Go's `src_valid_mark`), for the replies to the node's own sockets.
     pub fn loosen(tun: &str) -> anyhow::Result<()> {
         for (path, value) in [
             (format!("/proc/sys/net/ipv4/conf/{tun}/rp_filter"), "2"),
-            ("/proc/sys/net/ipv4/conf/all/src_valid_mark".to_owned(), "1"),
+            (SRC_VALID_MARK.to_owned(), "1"),
         ] {
             std::fs::write(&path, value).with_context(|| format!("writing {path}"))?;
             tracing::info!(path, value, "set for using an exit node");

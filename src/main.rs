@@ -72,6 +72,9 @@ usage: taillightd <command> [config.yaml]
   exit-node off
            while taillightd is stopped, let this machine out directly again, where
            `exit_node: { use: ..., when_gone: block }` left it going nowhere
+  exit-node block
+           with those settings, let nothing out until taillightd runs and its exit node
+           is there (taillightd-block.service does it at boot)
   version  print the version
 
 The settings are in /etc/taillightd/taillightd.yaml unless another file is given.";
@@ -94,12 +97,13 @@ fn main() -> anyhow::Result<()> {
         Some("ping") if args.len() >= 2 => Some(args.remove(1)),
         _ => None,
     };
-    if args.first().map(String::as_str) == Some("exit-node") {
-        if args.get(1).map(String::as_str) != Some("off") {
-            bail!(USAGE);
-        }
-        args.remove(1);
-    }
+    let exit_node = match args.first().map(String::as_str) {
+        Some("exit-node") => match args.get(1).map(String::as_str) {
+            Some("off" | "block") => Some(args.remove(1)),
+            _ => bail!(USAGE),
+        },
+        _ => None,
+    };
     let (command, path) = match args.as_slice() {
         [command] => (command.as_str(), PathBuf::from(DEFAULT_CONFIG)),
         [command, path] => (command.as_str(), PathBuf::from(path)),
@@ -123,7 +127,10 @@ fn main() -> anyhow::Result<()> {
         "exit-node" => {
             let config = Config::load(&path)?;
             let _only = only_instance(state_dir(&config), std::path::Path::new(RUN_DIR))?;
-            block_on(exit_node_off(&config))
+            match exit_node.as_deref() {
+                Some("block") => block_on(exit_node_block(&config)),
+                _ => block_on(exit_node_off(&config)),
+            }
         }
         "check" => {
             let config = Config::load(&path)?;
@@ -248,6 +255,7 @@ async fn run(config: Config, path: &std::path::Path) -> anyhow::Result<()> {
     notify::send("READY=1");
     if config.exit_node.use_node.is_some() {
         own_sockets_past_the_tunnel(&config)?;
+        block_before_the_device(&config, &daemon).await;
     }
     let (exit_node, exit_node_now) = tokio::sync::watch::channel(config.exit_node.clone());
     let work = async {
@@ -303,6 +311,80 @@ fn own_sockets_past_the_tunnel(config: &Config) -> anyhow::Result<()> {
         .with_context(|| format!("the node's own lookups, with {}", uplink.display()))?;
     tailscale::set_resolver(Some(Arc::new(lookup).into_resolver()));
     tracing::info!(resolvers = %uplink.display(), "the node's own names are looked up past the tunnel");
+    Ok(())
+}
+
+/// Under `when_gone: block`, the host's traffic goes nowhere from the start (ADR 0002, 5): the
+/// marks, the drop link, `unreachable` and the rules go in before the device, which takes until
+/// sign-in and until control is reached, and after a reboot nothing of the last run is left. The
+/// node's own sockets have the mark by then, so it signs in all the same. If that fails, the
+/// daemon goes on, as the node is needed to put it right, and says so in the log and in `status`
+/// until the exit node's own round puts the rules in place.
+async fn block_before_the_device(config: &Config, daemon: &Daemon) {
+    let Some(node) = &config.exit_node.use_node else {
+        return;
+    };
+    let not_blocked = match block_early(config).await {
+        Ok(false) => return,
+        Ok(true) => {
+            tracing::info!("this machine's traffic goes nowhere until the exit node is there");
+            None
+        }
+        Err(e) => {
+            let e = format!("{e:#}");
+            tracing::error!(
+                error = %e,
+                "the exit node's rules couldn't be put in place: this machine goes out directly until they are"
+            );
+            Some(e)
+        }
+    };
+    daemon.using(control::Using {
+        node: node.clone(),
+        not_blocked,
+        ..Default::default()
+    });
+}
+
+/// What [`block_before_the_device`] and `taillightd exit-node block` put in place, if the
+/// settings use an exit node with `when_gone: block`; whether they do.
+async fn block_early(config: &Config) -> anyhow::Result<bool> {
+    let exit = &config.exit_node;
+    if exit.use_node.is_none() || exit.when_gone != config::WhenGone::Block {
+        return Ok(false);
+    }
+    let tun = &config.tun.name;
+    exit_use::count_the_mark()?;
+    let lan = match exit.allow_lan {
+        true => host::lan_subnets(tun).await?,
+        false => Vec::new(),
+    };
+    // The strict uplinks' gateways routed by them, refused first, as later (ADR 0002, 5): the
+    // node's own traffic would stall on their ARP requests otherwise.
+    let own = config.firewall == config::Firewall::Own;
+    let gateways = match own && !exit.allow_lan {
+        true => {
+            let (strict, routes) = strict_rp_filter(tun);
+            exit_use::gateways(&routes, &strict, &lan)
+        }
+        false => Vec::new(),
+    };
+    if own {
+        exit_use::mark_connections(tun, &gateways).await?;
+    }
+    exit_use::block(exit.table, &lan, &gateways).await?;
+    Ok(true)
+}
+
+/// `taillightd exit-node block`, at boot before the network (`taillightd-block.service`): what
+/// the daemon puts in place first, so that nothing goes out directly before it runs.
+async fn exit_node_block(config: &Config) -> anyhow::Result<()> {
+    match block_early(config).await? {
+        true => {
+            println!("this machine's traffic goes nowhere until taillightd's exit node is there")
+        }
+        false => println!("nothing to do: the settings use no exit node with `when_gone: block`"),
+    }
     Ok(())
 }
 
@@ -468,9 +550,13 @@ async fn use_exit_node(
     // With `firewall: external`, the host's own (docs/firewall.md), and no refusals of ours: no
     // gateway is routed by its uplink then.
     let own = config.firewall == config::Firewall::Own;
+    // The gateways that the table routes already, from the start or a stop under `block`, keep
+    // their refusals until the first round has its own.
+    let mut guarded: Vec<exit_use::Gateway> = Vec::new();
     if own {
         exit_use::loosen(tun)?;
-        exit_use::mark_connections(tun, &[]).await?;
+        guarded = exit_use::routed_gateways(config.exit_node.table).await?;
+        exit_use::mark_connections(tun, &guarded).await?;
     }
     if !config.exit_node.allow_lan {
         warn_of_lan_resolvers(config, &host::lan_subnets(tun).await?);
@@ -494,8 +580,6 @@ async fn use_exit_node(
     let mut every = tokio::time::interval(config.uplink.interval());
     let settle = config.changes.settle();
     let mut last = None;
-    // The gateways routed by their uplinks, with their refusals in place.
-    let mut guarded: Vec<exit_use::Gateway> = Vec::new();
     loop {
         let exit = exit_node.borrow_and_update().clone();
         let wanted = exit.use_node.as_ref().context("no exit node to use")?;
@@ -568,6 +652,7 @@ async fn use_exit_node(
                 direct_when_gone: exit.when_gone == config::WhenGone::Direct,
                 strict_rp_filter: strict.clone(),
                 stalling,
+                not_blocked: None,
             });
             last = Some(now);
         }
@@ -1466,6 +1551,124 @@ mod tests {
                 "{directives}"
             );
         }
+    }
+
+    /// Under `when_gone: block`, before there is a device (no TUN, no control): an ordinary
+    /// socket gets nothing out, the node's marked one does, and a connection from the uplink's
+    /// network is answered (ADR 0002, 5).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root, nftables, iproute2 and python3, and adds a namespace"]
+    fn nothing_but_the_node_goes_out_before_the_device() {
+        crate::testing::in_own_namespace("tests::early_block_in_this_namespace");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "run by nothing_but_the_node_goes_out_before_the_device, in a namespace of its own"]
+    async fn early_block_in_this_namespace() {
+        use std::io::{Read, Write};
+        use std::process::Command;
+        use std::time::Instant;
+        if !crate::testing::own_process() {
+            return;
+        }
+        let ip = |args: &str| {
+            let ok = Command::new("ip").args(args.split(' ')).status().unwrap();
+            assert!(ok.success(), "ip {args}");
+        };
+        // The uplink, and behind it a server on the internet's router: TCP and UDP echo on 7.
+        let _ = Command::new("ip").args(["netns", "del", "tlbup"]).status();
+        ip("netns add tlbup");
+        ip("link set lo up");
+        ip("link add up0 type veth peer name up1 netns tlbup");
+        ip("addr add 198.18.5.2/24 dev up0");
+        ip("link set up0 up");
+        ip("-n tlbup addr add 198.18.5.1/24 dev up1");
+        ip("-n tlbup link set up1 up");
+        ip("-n tlbup link set lo up");
+        ip("route add default via 198.18.5.1 dev up0");
+        let server = r#"
+import socket, threading
+t = socket.socket(); t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+t.bind(("0.0.0.0", 7)); t.listen()
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("0.0.0.0", 7))
+def udp():
+    while True:
+        data, peer = u.recvfrom(64); u.sendto(data, peer)
+threading.Thread(target=udp, daemon=True).start()
+while True:
+    c, _ = t.accept(); c.sendall(b"hi"); c.close()
+"#;
+        let mut serving = Command::new("ip")
+            .args(["netns", "exec", "tlbup", "python3", "-c", server])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+
+        let example = include_str!("../config/taillightd.example.yaml");
+        let config = Config::parse(&example.replace("  offer: true", "  use: egress-2")).unwrap();
+        assert_eq!(config.exit_node.when_gone, config::WhenGone::Block);
+        exit_use::mark_own();
+        assert!(block_early(&config).await.unwrap(), "blocked");
+        let rules =
+            String::from_utf8(Command::new("ip").args(["rule"]).output().unwrap().stdout).unwrap();
+        assert!(rules.contains("lookup 52"), "{rules}");
+
+        // An ordinary connection is refused at once.
+        let started = Instant::now();
+        let to = "198.18.5.1:7".parse().unwrap();
+        let ordinary = std::net::TcpStream::connect_timeout(&to, Duration::from_secs(3));
+        assert!(ordinary.is_err(), "an ordinary connection got out");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        let udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        udp.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let sent = udp.send_to(b"ordinary", to);
+        let mut buffer = [0; 64];
+        assert!(
+            sent.is_err() || udp.recv_from(&mut buffer).is_err(),
+            "an ordinary datagram was answered"
+        );
+        // The node's own socket gets through, as for its sign-in.
+        let node = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        exit_use::own(&node).unwrap();
+        node.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        node.send_to(b"node", to).unwrap();
+        let (n, _) = node
+            .recv_from(&mut buffer)
+            .expect("the node's datagram answered");
+        assert_eq!(&buffer[..n], b"node");
+        // A connection from the uplink's network is answered.
+        let listener = std::net::TcpListener::bind("0.0.0.0:7008").unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().map(Result::unwrap) {
+                let _ = stream.write_all(b"answered");
+            }
+        });
+        let call = "import socket; s = socket.create_connection(('198.18.5.2', 7008), 3); print(s.recv(16).decode())";
+        let out = Command::new("ip")
+            .args(["netns", "exec", "tlbup", "python3", "-c", call])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "answered",
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // `exit-node off` lets it out again.
+        exit_node_off(&config).await.unwrap();
+        let mut out = std::net::TcpStream::connect_timeout(&to, Duration::from_secs(3)).unwrap();
+        let mut hi = String::new();
+        out.read_to_string(&mut hi).unwrap();
+        assert_eq!(hi, "hi");
+        let _ = serving.kill();
+        let _ = serving.wait();
+        ip("netns del tlbup");
     }
 
     /// Idle, keeping the rules starts no program; a new address is in them at once.

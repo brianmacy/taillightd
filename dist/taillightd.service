@@ -1,8 +1,9 @@
 [Unit]
 Description=taillightd, a Tailscale exit node built on tailscale-rs
 Documentation=file:///usr/share/doc/taillightd/README.md
-Wants=network-online.target
-After=network-online.target nftables.service
+# With `exit_node: { use: ..., when_gone: block }`, nothing goes out directly from boot on.
+Wants=network-online.target taillightd-block.service
+After=network-online.target nftables.service taillightd-block.service
 # systemd gives up on a service that ends five times within 10 s. An exit node goes on trying.
 StartLimitIntervalSec=0
 
