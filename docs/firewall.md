@@ -106,8 +106,11 @@ table `inet taillightd_marks` and two sysctls:
    `type route`, which routes the host's replies again by it. Without it, the host answers them into
    the tunnel: an admin's SSH from the LAN hangs, and with `when_gone: block` nothing answers at all.
    Refusing what goes into `taillight-drop` in output, as `firewall: own` does, lets the host's programs
-   fail at once; it is not needed for the block. `exit_use::marks_ruleset` in the source is the
-   reference.
+   fail at once; it is not needed for the block. Under a strict reverse-path check on an uplink,
+   `firewall: own` also refuses there what the host sends unmarked to that uplink's default gateway,
+   whose own address table 52 then routes by the uplink (ADR 0002, 5); with `external_marks`, no
+   gateway is routed so, and the tunnel may stall where the check is strict. `exit_use::marks_ruleset`
+   in the source is the reference.
 2. **Masquerade into the tunnel** what the host forwards there (containers, VMs) to the node's
    addresses, and let it through: the exit node takes only the node's own.
 3. **`net.ipv4.conf.<tunnel>.rp_filter = 2`** and **`net.ipv4.conf.all.src_valid_mark = 1`**: the

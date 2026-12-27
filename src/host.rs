@@ -425,9 +425,24 @@ mod netlink {
             Self::watch_with(tun, None)
         }
 
+        /// As [`watch`](Self::watch), and IPv4 routes too: another default gateway, for one.
+        pub fn watch_with_routes(tun: &str) -> anyhow::Result<Self> {
+            let mut groups = GROUPS.to_vec();
+            groups.push(MulticastGroup::Ipv4Route);
+            Self::subscribe(tun, &groups, None)
+        }
+
         /// With a receive buffer of `buffer` bytes instead of the kernel's default.
         pub(super) fn watch_with(tun: &str, buffer: Option<usize>) -> anyhow::Result<Self> {
-            let (mut connection, handle, reports) = rtnetlink::new_multicast_connection(&GROUPS)
+            Self::subscribe(tun, &GROUPS, buffer)
+        }
+
+        fn subscribe(
+            tun: &str,
+            groups: &[MulticastGroup],
+            buffer: Option<usize>,
+        ) -> anyhow::Result<Self> {
+            let (mut connection, handle, reports) = rtnetlink::new_multicast_connection(groups)
                 .context("subscribing to the kernel's reports of addresses and links")?;
             if let Some(size) = buffer {
                 connection.socket_mut().socket_mut().set_rx_buf_sz(size)?;
@@ -514,6 +529,10 @@ mod netlink {
 
     impl Networks {
         pub fn watch(_tun: &str) -> anyhow::Result<Self> {
+            bail!("the host's networks are watched on Linux only")
+        }
+
+        pub fn watch_with_routes(_tun: &str) -> anyhow::Result<Self> {
             bail!("the host's networks are watched on Linux only")
         }
 

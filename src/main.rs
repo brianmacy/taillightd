@@ -327,14 +327,56 @@ async fn stop_using(config: &Config, exit: &config::ExitNode) {
     }
 }
 
-/// The uplinks whose strict reverse-path check keeps their neighbours out (ADR 0002, 5), read
-/// from `/proc`. None where there is no such check, as on a Mac.
-fn strict_rp_filter(tun: &str) -> Vec<String> {
+/// The uplinks whose strict reverse-path check keeps their neighbours out (ADR 0002, 5), and the
+/// main table as `/proc/net/route` has it, for their gateways; read from `/proc` and `/sys`, with
+/// no program run. None where there is no such check, as on a Mac.
+fn strict_rp_filter(tun: &str) -> (Vec<String>, String) {
     let conf = std::path::Path::new("/proc/sys/net/ipv4/conf");
+    let links = std::path::Path::new("/sys/class/net");
     match std::fs::read_to_string("/proc/net/route") {
-        Ok(routes) => exit_use::strict_rp_filter(conf, &routes, &[tun, exit_use::DROP_LINK]),
-        Err(_) => Vec::new(),
+        Ok(routes) => (
+            exit_use::strict_rp_filter(conf, links, &routes, &[tun, exit_use::DROP_LINK]),
+            routes,
+        ),
+        Err(_) => (Vec::new(), String::new()),
     }
+}
+
+/// Puts `want`'s gateways in place in the order that lets nothing past (ADR 0002, 5): their
+/// refusals first, with those of the gateways in place (`guarded`) kept, then the table, then the
+/// refusals of the gateways no longer wanted taken away. Where the refusals can't be set, no
+/// gateway is routed by its uplink. Gives the gateways now in place.
+async fn put_gateways(
+    tun: &str,
+    exit: &config::ExitNode,
+    direct: bool,
+    lan: &[IpNet],
+    guarded: &[exit_use::Gateway],
+    want: &[exit_use::Gateway],
+) -> anyhow::Result<Vec<exit_use::Gateway>> {
+    let mut both: Vec<exit_use::Gateway> = guarded.iter().chain(want).cloned().collect();
+    both.sort();
+    both.dedup();
+    let routed = match want.is_empty() && guarded.is_empty() {
+        true => Vec::new(),
+        false => match exit_use::mark_connections(tun, &both).await {
+            Ok(()) => want.to_vec(),
+            Err(e) => {
+                tracing::warn!(
+                    error = %format!("{e:#}"),
+                    "the gateways' refusals can't be set: their own addresses aren't routed by the uplink"
+                );
+                Vec::new()
+            }
+        },
+    };
+    exit_use::apply(tun, exit.table, direct, lan, &routed).await?;
+    if both != routed
+        && let Err(e) = exit_use::mark_connections(tun, &routed).await
+    {
+        tracing::warn!(error = %format!("{e:#}"), "the refusals of gateways no longer used stay");
+    }
+    Ok(routed)
 }
 
 /// Warns if the machine's resolvers are on its own networks, which without `allow_lan` go into the
@@ -423,18 +465,37 @@ async fn use_exit_node(
         return std::future::pending().await;
     }
     let tun = &config.tun.name;
-    // With `firewall: external`, the host's own (docs/firewall.md).
-    if config.firewall == config::Firewall::Own {
+    // With `firewall: external`, the host's own (docs/firewall.md), and no refusals of ours: no
+    // gateway is routed by its uplink then.
+    let own = config.firewall == config::Firewall::Own;
+    if own {
         exit_use::loosen(tun)?;
-        exit_use::mark_connections(tun).await?;
+        exit_use::mark_connections(tun, &[]).await?;
     }
     if !config.exit_node.allow_lan {
         warn_of_lan_resolvers(config, &host::lan_subnets(tun).await?);
     }
     let mut changes = device.peer_changes().await?;
-    // The host's networks change without the peers: looked at again as often as the uplink.
+    // The kernel tells of another gateway or uplink, and nf_tables of a flushed ruleset, which
+    // takes the gateways' refusals with it; where either can't be watched, they are looked at
+    // again as often as the uplink.
+    let mut networks = host::Networks::watch_with_routes(tun)
+        .inspect_err(|e| tracing::warn!(error = %format!("{e:#}"), "not told of other gateways"))
+        .ok();
+    let mut ruleset = own
+        .then(|| {
+            firewall::Changes::watch()
+                .inspect_err(
+                    |e| tracing::warn!(error = %format!("{e:#}"), "not told of a flushed ruleset"),
+                )
+                .ok()
+        })
+        .flatten();
     let mut every = tokio::time::interval(config.uplink.interval());
+    let settle = config.changes.settle();
     let mut last = None;
+    // The gateways routed by their uplinks, with their refusals in place.
+    let mut guarded: Vec<exit_use::Gateway> = Vec::new();
     loop {
         let exit = exit_node.borrow_and_update().clone();
         let wanted = exit.use_node.as_ref().context("no exit node to use")?;
@@ -455,23 +516,41 @@ async fn use_exit_node(
         } else {
             Vec::new()
         };
-        let strict = strict_rp_filter(tun);
-        let now = (wanted.clone(), there, direct, lan, strict);
+        // With `allow_lan`, the uplinks' networks are thrown past the tunnel, their gateways and
+        // neighbours among them, so their ARP requests are answered.
+        let (strict, routes) = match exit.allow_lan {
+            true => (Vec::new(), String::new()),
+            false => strict_rp_filter(tun),
+        };
+        let gateways = match own && !direct {
+            true => exit_use::gateways(&routes, &strict, &lan),
+            false => Vec::new(),
+        };
+        let now = (wanted.clone(), there, direct, lan, gateways, strict);
         if last.as_ref() != Some(&now) {
-            let (wanted, there, direct, lan, strict) = &now;
-            if !strict.is_empty() && last.as_ref().is_none_or(|(.., before)| before != strict) {
-                tracing::warn!(
-                    interfaces = ?strict,
-                    "{}",
-                    exit_use::strict_rp_filter_text(strict)
-                );
-            }
+            let (wanted, there, direct, lan, gateways, strict) = &now;
             let prefs = tailscale::RoutePrefs {
                 exit_node: there.clone(),
                 accept_subnet_routes: true,
             };
             device.set_route_prefs(prefs).await?;
-            exit_use::apply(tun, exit.table, *direct, lan).await?;
+            guarded = put_gateways(tun, &exit, *direct, lan, &guarded, gateways).await?;
+            // Where no gateway's ARP is let through, the tunnel itself may stall.
+            let stalling: Vec<String> = match direct {
+                true => Vec::new(),
+                false => strict
+                    .iter()
+                    .filter(|dev| !guarded.iter().any(|gateway| gateway.dev == **dev))
+                    .cloned()
+                    .collect(),
+            };
+            if !strict.is_empty() && last.as_ref().is_none_or(|(.., before)| before != strict) {
+                tracing::warn!(
+                    interfaces = ?strict,
+                    "{}",
+                    exit_use::strict_rp_filter_text(strict, &stalling)
+                );
+            }
             match (there, direct) {
                 (Some(_), _) => tracing::info!(node = wanted, ?lan, "using the exit node"),
                 (None, true) => tracing::warn!(
@@ -488,13 +567,70 @@ async fn use_exit_node(
                 there: there.is_some(),
                 direct_when_gone: exit.when_gone == config::WhenGone::Direct,
                 strict_rp_filter: strict.clone(),
+                stalling,
             });
             last = Some(now);
         }
+        let networks_changed = async {
+            match &mut networks {
+                Some(watching) => watching.next(settle).await,
+                None => std::future::pending().await,
+            }
+        };
+        let ruleset_changed = async {
+            match &mut ruleset {
+                Some(watching) => watching.next(settle).await,
+                None => std::future::pending().await,
+            }
+        };
+        // Whether the marks table is to be looked for: after nf_tables told of a change, or in a
+        // round while it can't tell.
+        let mut look = false;
         tokio::select! {
             changed = changes.changed() => changed.context("following the peers")?,
             changed = exit_node.changed() => changed.context("following the settings")?,
-            _ = every.tick() => {}
+            _ = every.tick() => look = ruleset.is_none(),
+            seen = networks_changed => if seen.is_none() {
+                tracing::warn!("the kernel's reports of routes ended: looking at gateways in rounds");
+                networks = None;
+            },
+            seen = ruleset_changed => match seen {
+                None => {
+                    tracing::warn!("nf_tables' notifications ended: a flushed ruleset is found in rounds");
+                    ruleset = None;
+                }
+                Some(_) => look = true,
+            },
+        }
+        // A flushed ruleset took the marks and the gateways' refusals: put back at once, or, if
+        // they can't be, the gateways' routes are taken away first (ADR 0002, 5).
+        let gone = match own && look {
+            false => false,
+            true => match exit_use::marks_in_place().await {
+                Ok(there) => !there,
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "can't look for the connection marks");
+                    false
+                }
+            },
+        };
+        if gone {
+            match exit_use::mark_connections(tun, &guarded).await {
+                Ok(()) => tracing::warn!("the connection marks were gone: put back"),
+                Err(e) => {
+                    tracing::error!(
+                        error = %format!("{e:#}"),
+                        "the connection marks were gone and can't be put back"
+                    );
+                    if let Some((_, _, direct, lan, ..)) = &last {
+                        let table = exit_node.borrow().table;
+                        exit_use::apply(tun, table, *direct, lan, &[]).await?;
+                    }
+                    guarded.clear();
+                    // Looked at again: the warning now says that the tunnel may stall.
+                    last = None;
+                }
+            }
         }
     }
 }

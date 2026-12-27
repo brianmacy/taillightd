@@ -162,6 +162,9 @@ pub struct Using {
     /// The interfaces whose strict reverse-path check keeps machines on their networks from
     /// reaching this one (ADR 0002, 5).
     pub strict_rp_filter: Vec<String>,
+    /// Those of them whose gateway's ARP requests aren't let through, so that the tunnel itself
+    /// may stall there.
+    pub stalling: Vec<String>,
 }
 
 impl Using {
@@ -888,7 +891,10 @@ impl Status {
             if !using.strict_rp_filter.is_empty() {
                 line(
                     "Neighbours",
-                    crate::exit_use::strict_rp_filter_text(&using.strict_rp_filter),
+                    crate::exit_use::strict_rp_filter_text(
+                        &using.strict_rp_filter,
+                        &using.stalling,
+                    ),
                 );
             }
         }

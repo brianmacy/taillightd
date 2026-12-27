@@ -8,7 +8,9 @@
   also while taillightd is stopped, until `taillightd exit-node off`) or `direct`. Connections
   that come in on other interfaces are answered past the tunnel. `systemctl reload` follows a
   change of node; `status` says which it uses, and names the interfaces whose strict
-  reverse-path check keeps machines on their network from reaching this one meanwhile. (#31)
+  reverse-path check keeps machines on their network from reaching this one meanwhile. Under such a
+  check the default gateway's own address goes by its uplink, with the machine's unmarked traffic to it
+  refused, so that the gateway's ARP requests are answered and the tunnel doesn't stall. (#31)
 - **Changed:** `exit_node` is a table now, `exit_node: { offer: true }`; `exit_node: true` and
   `false` still work until 1.0, with a warning. (#31)
 

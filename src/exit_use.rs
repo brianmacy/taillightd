@@ -67,17 +67,32 @@ pub enum Kind {
     Drop(String),
     /// Nowhere: behind both.
     Unreachable,
+    /// A default gateway's own address by its uplink, under a strict reverse-path check (ADR 0002,
+    /// 5): so that the check on its ARP requests, which carry no mark, finds the uplink.
+    Gateway(String),
     /// Back to the rules after this table: to the main table.
     Throw,
 }
 
 /// The routes that the table is to have: the defaults into the TUN with the drop link (`drop`, if
-/// there is one) and `unreachable` behind them, unless the host's traffic is to leave directly now (`when_gone:
-/// direct` while the exit node is gone); and the throws, for what never enters the tunnel and for
-/// the LANs in `lan`.
-pub fn wanted(tun: &str, drop: Option<&str>, direct: bool, lan: &[IpNet]) -> BTreeSet<Route> {
+/// there is one) and `unreachable` behind them, and the `gateways`' own addresses by their uplinks,
+/// unless the host's traffic is to leave directly now (`when_gone: direct` while the exit node is
+/// gone); and the throws, for what never enters the tunnel and for the LANs in `lan`.
+pub fn wanted(
+    tun: &str,
+    drop: Option<&str>,
+    direct: bool,
+    lan: &[IpNet],
+    gateways: &[Gateway],
+) -> BTreeSet<Route> {
     let mut routes = BTreeSet::new();
     if !direct {
+        for gateway in gateways {
+            routes.insert(Route {
+                kind: Kind::Gateway(gateway.dev.clone()),
+                dst: IpNet::V4(gateway.addr.into()),
+            });
+        }
         for dst in ["0.0.0.0/0", "::/0"] {
             let dst: IpNet = dst.parse().expect("a valid prefix");
             routes.insert(Route {
@@ -130,6 +145,13 @@ fn adding(route: &Route, table: u32) -> Vec<String> {
             UNREACHABLE_METRIC.to_string(),
         ]),
         Kind::Throw => args.extend(["throw".into(), dst]),
+        Kind::Gateway(dev) => args.extend([
+            dst,
+            "dev".into(),
+            dev.clone(),
+            "scope".into(),
+            "link".into(),
+        ]),
     }
     args.extend(["table".into(), table]);
     args
@@ -163,8 +185,13 @@ fn parse_routes(json: &str, ipv6: bool) -> anyhow::Result<BTreeSet<Route>> {
             dst if dst.contains('/') => dst.parse(),
             dst => format!("{dst}/{}", if dst.contains(':') { 128 } else { 32 }).parse(),
         };
-        routes.extend(dst.ok().and_then(|dst| {
-            kind(route.kind.as_deref(), route.dev, route.metric).map(|kind| Route { kind, dst })
+        routes.extend(dst.ok().and_then(|dst: IpNet| {
+            let kind = match kind(route.kind.as_deref(), route.dev, route.metric)? {
+                // The TUN's routes are defaults; a device's route to one address is a gateway's.
+                Kind::Tun(dev) if dst.prefix_len() != 0 => Kind::Gateway(dev),
+                kind => kind,
+            };
+            Some(Route { kind, dst })
         }));
     }
     Ok(routes)
@@ -228,18 +255,24 @@ mod linux {
     use anyhow::Context;
     use ipnet::IpNet;
 
-    use super::{DROP_LINK, Route, adding, parse_routes, parse_rules, rules, wanted};
+    use super::{DROP_LINK, Gateway, Route, adding, parse_routes, parse_rules, rules, wanted};
     use crate::host::{ip, ip_output};
 
-    /// Puts the rules and the table in place for the TUN `tun`, without a gap; `direct` and
-    /// `lan` as [`wanted`] has them. Routes in the table that aren't wanted any more are taken
-    /// away last.
-    pub async fn apply(tun: &str, table: u32, direct: bool, lan: &[IpNet]) -> anyhow::Result<()> {
+    /// Puts the rules and the table in place for the TUN `tun`, without a gap; `direct`, `lan`
+    /// and `gateways` as [`wanted`] has them. Routes in the table that aren't wanted any more are
+    /// taken away last.
+    pub async fn apply(
+        tun: &str,
+        table: u32,
+        direct: bool,
+        lan: &[IpNet],
+        gateways: &[Gateway],
+    ) -> anyhow::Result<()> {
         let drop = match direct {
             true => None,
             false => drop_link().await?,
         };
-        let want = wanted(tun, drop, direct, lan);
+        let want = wanted(tun, drop, direct, lan, gateways);
         for route in &want {
             let args = adding(route, table);
             ip(&args.iter().map(String::as_str).collect::<Vec<_>>()).await?;
@@ -366,11 +399,18 @@ mod linux {
 }
 
 /// The interfaces with a route in the main table whose reverse-path check is strict: the larger
-/// of `all`'s `rp_filter` and their own is 1. Their neighbours' ARP requests are checked without a
-/// mark, find table 52's way into the tunnel and go unanswered (ADR 0002, 5), so machines on those
-/// networks may not reach this one while it uses an exit node. `conf` is `/proc/sys/net/ipv4/conf`
-/// and `routes` `/proc/net/route` as read; `ours` the interfaces of taillightd's own.
-pub fn strict_rp_filter(conf: &std::path::Path, routes: &str, ours: &[&str]) -> Vec<String> {
+/// of `all`'s `rp_filter` and their own is 1, on a link that uses ARP. Their neighbours' ARP
+/// requests are checked without a mark, find table 52's way into the tunnel and go unanswered
+/// (ADR 0002, 5), so machines on those networks may not reach this one while it uses an exit node.
+/// `conf` is `/proc/sys/net/ipv4/conf`, `links` `/sys/class/net` and `routes` `/proc/net/route`
+/// as read; `ours` the interfaces of taillightd's own. A point-to-point link without ARP has no
+/// neighbours to keep out.
+pub fn strict_rp_filter(
+    conf: &std::path::Path,
+    links: &std::path::Path,
+    routes: &str,
+    ours: &[&str],
+) -> Vec<String> {
     let value = |dev: &str| -> u8 {
         std::fs::read_to_string(conf.join(dev).join("rp_filter"))
             .ok()
@@ -385,22 +425,93 @@ pub fn strict_rp_filter(conf: &std::path::Path, routes: &str, ours: &[&str]) -> 
         .filter(|dev| *dev != "lo" && !ours.contains(dev))
         .collect();
     devs.into_iter()
-        .filter(|dev| all.max(value(dev)) == 1)
+        .filter(|dev| all.max(value(dev)) == 1 && uses_arp(links, dev))
         .map(str::to_owned)
         .collect()
 }
 
-/// What `status` and the log say of [`strict_rp_filter`]'s interfaces.
-pub fn strict_rp_filter_text(devs: &[String]) -> String {
-    let sysctls: Vec<String> = devs
-        .iter()
-        .map(|dev| format!("`sysctl -w net.ipv4.conf.{dev}.rp_filter=2`"))
-        .collect();
-    format!(
-        "machines on the same network as {} may not reach this one while it uses the exit node, as the reverse-path check is strict there; {} lets them",
+/// Whether the link `dev` resolves its neighbours by ARP: not with `IFF_NOARP` in its flags, as
+/// `/sys/class/net` has them.
+fn uses_arp(links: &std::path::Path, dev: &str) -> bool {
+    const IFF_NOARP: u32 = 0x80;
+    std::fs::read_to_string(links.join(dev).join("flags"))
+        .ok()
+        .and_then(|text| u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok())
+        .is_none_or(|flags| flags & IFF_NOARP == 0)
+}
+
+/// A default gateway of the main table: its address by its uplink.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Gateway {
+    pub dev: String,
+    pub addr: std::net::Ipv4Addr,
+}
+
+/// The default gateways of the `strict` uplinks, from `/proc/net/route` as read, that `lan` (the
+/// throws of `allow_lan`) doesn't already let past the tunnel, each address once, by the uplink
+/// with the lowest metric. Their own addresses go by their uplinks in the exit node's table, for
+/// their ARP requests (ADR 0002, 5).
+pub fn gateways(routes: &str, strict: &[String], lan: &[IpNet]) -> Vec<Gateway> {
+    const RTF_GATEWAY: u32 = 0x2;
+    let mut found: std::collections::BTreeMap<std::net::Ipv4Addr, (u32, String)> =
+        std::collections::BTreeMap::new();
+    for line in routes.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [dev, dst, gateway, flags, _, _, metric, mask, ..] = fields[..] else {
+            continue;
+        };
+        let hex = |text: &str| u32::from_str_radix(text, 16).ok();
+        let (Some(dst), Some(gateway), Some(flags), Some(mask)) =
+            (hex(dst), hex(gateway), hex(flags), hex(mask))
+        else {
+            continue;
+        };
+        if dst != 0 || mask != 0 || flags & RTF_GATEWAY == 0 || !strict.iter().any(|s| s == dev) {
+            continue;
+        }
+        // The kernel writes the address as it lies in memory: in network order.
+        let addr = std::net::Ipv4Addr::from(gateway.to_le_bytes());
+        if lan
+            .iter()
+            .any(|net| net.contains(&std::net::IpAddr::V4(addr)))
+        {
+            continue;
+        }
+        let metric = metric.parse().unwrap_or(u32::MAX);
+        let better = found.get(&addr).is_none_or(|(had, _)| metric < *had);
+        if better {
+            found.insert(addr, (metric, dev.to_owned()));
+        }
+    }
+    found
+        .into_iter()
+        .map(|(addr, (_, dev))| Gateway { dev, addr })
+        .collect()
+}
+
+/// What `status` and the log say of [`strict_rp_filter`]'s interfaces, `devs`; `stalling` those
+/// of them whose gateway's ARP requests aren't let through (ADR 0002, 5): there is none, or its
+/// address and rule couldn't be set.
+pub fn strict_rp_filter_text(devs: &[String], stalling: &[String]) -> String {
+    let sysctls = |devs: &[String]| -> String {
+        devs.iter()
+            .map(|dev| format!("`sysctl -w net.ipv4.conf.{dev}.rp_filter=2`"))
+            .collect::<Vec<_>>()
+            .join(" and ")
+    };
+    let mut text = format!(
+        "machines on the same network as {}, peers of this tailnet among them, may not reach this one while it uses the exit node, as the reverse-path check is strict there, and a peer or relay on the router itself, reached at another of its addresses, may stall until ARP recovers; {} avoids it (taillightd doesn't change it)",
         devs.join(", "),
-        sysctls.join(" and ")
-    )
+        sysctls(devs)
+    );
+    if !stalling.is_empty() {
+        text = format!(
+            "the tunnel itself may stall for half a minute and more by {}, whose gateway's ARP requests go unanswered under the strict reverse-path check; {}",
+            stalling.join(", "),
+            text
+        );
+    }
+    text
 }
 
 /// The mark of the daemon's own sockets, or 0 for none: [`MARK`] while it uses an exit node.
@@ -476,8 +587,22 @@ pub const MARKS_TABLE: &str = "taillightd_marks";
 /// the link drops it all the same, without this table too. Refused by the mark, not only by the
 /// link: a `type route` chain's new route doesn't change the output interface that the later chains
 /// of the hook see, so a marked answer that `leaving` sent another way still shows the drop link.
-pub fn marks_ruleset(tun: &str) -> String {
+pub fn marks_ruleset(tun: &str, gateways: &[Gateway]) -> String {
     let keep = !MASK;
+    // The host's own traffic to a gateway that [`Kind::Gateway`] routes by its uplink, refused
+    // there, as it would go into the tunnel; but not its answers to connections that came in,
+    // which have the mark by then (ADR 0002, 5).
+    let gateways: String = gateways
+        .iter()
+        .map(|Gateway { dev, addr }| {
+            let unmarked =
+                format!("oifname \"{dev}\" ip daddr {addr} meta mark and {MASK:#x} != {MARK:#x}");
+            format!(
+                "\t\t{unmarked} meta l4proto tcp reject with tcp reset\n\
+                 \t\t{unmarked} reject with icmpx admin-prohibited\n"
+            )
+        })
+        .collect();
     format!(
         "add table inet {MARKS_TABLE}\n\
          delete table inet {MARKS_TABLE}\n\
@@ -496,16 +621,35 @@ pub fn marks_ruleset(tun: &str) -> String {
          \t\ttype filter hook output priority filter; policy accept;\n\
          \t\toifname \"{DROP_LINK}\" meta mark and {MASK:#x} != {MARK:#x} meta l4proto tcp reject with tcp reset\n\
          \t\toifname \"{DROP_LINK}\" meta mark and {MASK:#x} != {MARK:#x} reject with icmpx admin-prohibited\n\
+         {gateways}\
          \t}}\n\
          }}\n"
     )
 }
 
-/// Installs the marks table, replacing it.
-pub async fn mark_connections(tun: &str) -> anyhow::Result<()> {
-    crate::firewall::nft(&marks_ruleset(tun))
+/// Installs the marks table, replacing it, with the refusals of `gateways`.
+pub async fn mark_connections(tun: &str, gateways: &[Gateway]) -> anyhow::Result<()> {
+    crate::firewall::nft(&marks_ruleset(tun, gateways))
         .await
         .context("installing the connection marks")
+}
+
+/// Whether the marks table is there: gone after `nft flush ruleset`, for one.
+pub async fn marks_in_place() -> anyhow::Result<bool> {
+    let out = crate::host::output(
+        tokio::process::Command::new("nft").args(["list", "table", "inet", MARKS_TABLE]),
+        None,
+    )
+    .await
+    .context("running nft")?;
+    if out.status.success() {
+        return Ok(true);
+    }
+    let error = String::from_utf8_lossy(&out.stderr);
+    if error.contains("No such file or directory") {
+        return Ok(false);
+    }
+    anyhow::bail!("nft list table: {}", error.trim());
 }
 
 /// Takes the marks table away, if it is there.
@@ -531,7 +675,7 @@ mod tests {
     #[test]
     fn the_table_is_go_s_with_more_kept_off() {
         let lan = [net("192.168.7.9/24")];
-        let all = wanted("tl0", Some(DROP_LINK), false, &lan);
+        let all = wanted("tl0", Some(DROP_LINK), false, &lan, &[]);
         assert!(all.contains(&Route {
             kind: Kind::Tun("tl0".into()),
             dst: net("0.0.0.0/0")
@@ -544,7 +688,7 @@ mod tests {
             kind: Kind::Unreachable,
             dst: net("::/0")
         }));
-        let without = wanted("tl0", None, false, &lan);
+        let without = wanted("tl0", None, false, &lan, &[]);
         assert!(without.contains(&Route {
             kind: Kind::Unreachable,
             dst: net("::/0")
@@ -560,7 +704,7 @@ mod tests {
             );
         }
         assert_eq!(all.len(), 6 + NEVER_TUNNELED.len() + 1);
-        let direct = wanted("tl0", Some(DROP_LINK), true, &[]);
+        let direct = wanted("tl0", Some(DROP_LINK), true, &[], &[]);
         assert!(direct.iter().all(|r| r.kind == Kind::Throw));
         assert_eq!(
             adding(
@@ -707,13 +851,13 @@ mod tests {
         remove(52).await.unwrap();
         assert!(!in_place(52).await.unwrap());
 
-        apply("tl52", 52, false, &[]).await.unwrap();
+        apply("tl52", 52, false, &[], &[]).await.unwrap();
         let rules_once = Command::new("ip")
             .args(["-j", "rule", "show"])
             .output()
             .unwrap()
             .stdout;
-        apply("tl52", 52, false, &[]).await.unwrap();
+        apply("tl52", 52, false, &[], &[]).await.unwrap();
         let rules_twice = Command::new("ip")
             .args(["-j", "rule", "show"])
             .output()
@@ -726,7 +870,7 @@ mod tests {
         assert_eq!(via("2001:db8:99::9", MARK | 0x1), "up0");
         assert_eq!(via("169.254.169.254", 0), "up0");
         assert_eq!(via("198.18.5.1", 0), "tl52", "the LAN without allow_lan");
-        apply("tl52", 52, false, &["198.18.5.0/24".parse().unwrap()])
+        apply("tl52", 52, false, &["198.18.5.0/24".parse().unwrap()], &[])
             .await
             .unwrap();
         assert_eq!(via("198.18.5.1", 0), "up0", "the LAN with allow_lan");
@@ -744,7 +888,7 @@ mod tests {
         assert_eq!(via("2001:db8:99::9", 0), "unreachable");
         assert_eq!(via("192.0.2.9", MARK), "up0");
         // `direct` while the exit node is gone: by the main table.
-        apply("tl52", 52, true, &[]).await.unwrap();
+        apply("tl52", 52, true, &[], &[]).await.unwrap();
         assert_eq!(via("192.0.2.9", 0), "up0");
 
         remove(52).await.unwrap();
@@ -901,7 +1045,12 @@ mod tests {
         let strict = || {
             let routes = std::fs::read_to_string("/proc/net/route").unwrap();
             let conf = std::path::Path::new("/proc/sys/net/ipv4/conf");
-            strict_rp_filter(conf, &routes, &["tl52", DROP_LINK])
+            strict_rp_filter(
+                conf,
+                std::path::Path::new("/sys/class/net"),
+                &routes,
+                &["tl52", DROP_LINK],
+            )
         };
         assert!(strict().contains(&"c0".to_owned()), "{:?}", strict());
         sysctl("ipv4/conf/all/rp_filter", "2");
@@ -935,9 +1084,9 @@ mod tests {
         assert_eq!(said, "held\n");
         ip("link set tl52 up");
         ip("addr add 100.64.0.5/32 dev tl52");
-        apply("tl52", 52, false, &[]).await.unwrap();
+        apply("tl52", 52, false, &[], &[]).await.unwrap();
         loosen("tl52").unwrap();
-        mark_connections("tl52").await.unwrap();
+        mark_connections("tl52", &[]).await.unwrap();
         // A TUN device of its own, and without a reader it has no carrier.
         let link = run("ip", &format!("-d link show dev {DROP_LINK}"));
         assert!(link.contains("tun type tun"), "{link}");
@@ -1241,7 +1390,7 @@ mod tests {
         ip("link add tl52 type veth peer name tl52p");
         ip("link set tl52p up");
         ip("link set tl52 up");
-        apply("tl52", 52, false, &[]).await.unwrap();
+        apply("tl52", 52, false, &[], &[]).await.unwrap();
         assert!(
             run("ip", "link show").contains(DROP_LINK),
             "the drop link after a start"
@@ -1275,7 +1424,22 @@ mod tests {
             set(dev, "1");
         }
         set("all", "0");
-        let strict = |routes: &str| strict_rp_filter(dir.path(), routes, &["tl0"]);
+        // Links as /sys/class/net has them: eth1 without ARP for a moment.
+        let links = tempfile::tempdir().unwrap();
+        let flags = |dev: &str, flags: &str| {
+            std::fs::create_dir_all(links.path().join(dev)).unwrap();
+            std::fs::write(links.path().join(dev).join("flags"), format!("{flags}\n")).unwrap();
+        };
+        let strict = |routes: &str| strict_rp_filter(dir.path(), links.path(), routes, &["tl0"]);
+        assert_eq!(strict(routes), ["eth0", "eth1"], "flags unknown: ARP");
+        flags("eth0", "0x1003");
+        flags("eth1", "0x1091");
+        assert_eq!(
+            strict(routes),
+            ["eth0"],
+            "a point-to-point link without ARP"
+        );
+        flags("eth1", "0x1003");
         assert_eq!(strict(routes), ["eth0", "eth1"]);
         set("eth1", "2");
         assert_eq!(strict(routes), ["eth0"]);
@@ -1285,9 +1449,419 @@ mod tests {
         set("eth0", "2");
         assert!(strict(routes).is_empty(), "2 on each, with all's 1");
         assert!(strict("Iface\tDestination\n").is_empty());
-        let text = strict_rp_filter_text(&["eth0".into(), "eth1".into()]);
-        assert!(text.contains("same network as eth0, eth1"), "{text}");
+        let text = strict_rp_filter_text(&["eth0".into(), "eth1".into()], &[]);
+        assert!(text.contains("same network as eth0, eth1, peers"), "{text}");
+        assert!(text.contains("on the router itself"), "{text}");
         assert!(text.contains("`sysctl -w net.ipv4.conf.eth0.rp_filter=2` and `sysctl -w net.ipv4.conf.eth1.rp_filter=2`"), "{text}");
+        assert!(!text.contains("tunnel itself"), "{text}");
+        let text = strict_rp_filter_text(&["eth0".into(), "eth1".into()], &["eth1".into()]);
+        assert!(text.starts_with("the tunnel itself may stall"), "{text}");
+        assert!(text.contains("by eth1, whose gateway"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "needs root"]
+    fn a_strict_uplink_s_gateway_is_answered() {
+        crate::testing::in_own_namespace("exit_use::tests::gateway_in_this_namespace");
+    }
+
+    /// Under a strict reverse-path check, with the exit node in use, the default gateway's own ARP
+    /// requests are answered (ADR 0002, 5): the tunnel's packets to a peer behind it don't stall,
+    /// also when it has forgotten this host, and nothing unmarked leaks to it by its route, while
+    /// the gateway's route and refusal go on and off, nor once the TUN's holder is gone. A flushed
+    /// ruleset lets out only what goes to the gateway itself, and the marks are back as soon as
+    /// nf_tables tells of it.
+    #[tokio::test]
+    #[ignore = "run by a_strict_uplink_s_gateway_is_answered, in a namespace of its own"]
+    async fn gateway_in_this_namespace() {
+        use std::io::{BufRead, BufReader};
+        use std::net::{TcpStream, UdpSocket};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        if !crate::testing::own_process() {
+            return;
+        }
+        let run = |program: &str, args: &[&str]| {
+            let out = Command::new(program).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{program} {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let ip = |args: &str| {
+            run("ip", &args.split(' ').collect::<Vec<_>>());
+        };
+        let sysctl = |path: &str, value: &str| {
+            std::fs::write(format!("/proc/sys/net/{path}"), value).unwrap();
+        };
+        // A child killed and waited for when the test ends, whether it passes or not.
+        struct Child(std::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                _ = self.0.kill();
+                _ = self.0.wait();
+            }
+        }
+        let spawn = |args: &[&str]| {
+            let mut child = Command::new(args[0])
+                .args(&args[1..])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut said = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut said)
+                .unwrap();
+            assert_eq!(said, "ready\n", "{args:?}");
+            Child(child)
+        };
+        // Named namespaces are the machine's: those left by a run that failed go first. The
+        // gateway, and behind it a peer of the tunnel, which echoes.
+        for ns in ["tlgw", "tlpeer"] {
+            let _ = Command::new("ip").args(["netns", "del", ns]).status();
+            ip(&format!("netns add {ns}"));
+        }
+        ip("link add up0 type veth peer name up1 netns tlgw");
+        ip("link set up0 up");
+        ip("addr add 198.18.5.2/24 dev up0");
+        ip("-6 addr add 2001:db8:5::2/64 dev up0 nodad");
+        ip("route add default via 198.18.5.1 dev up0");
+        ip("-6 route add default via 2001:db8:5::1 dev up0");
+        ip("-n tlgw link set up1 up");
+        ip("-n tlgw addr add 198.18.5.1/24 dev up1");
+        ip("-n tlgw -6 addr add 2001:db8:5::1/64 dev up1 nodad");
+        ip("-n tlgw link add g0 type veth peer name p0 netns tlpeer");
+        ip("-n tlgw link set g0 up");
+        ip("-n tlgw addr add 203.0.113.1/24 dev g0");
+        ip("-n tlpeer link set p0 up");
+        ip("-n tlpeer addr add 203.0.113.77/24 dev p0");
+        ip("-n tlpeer route add default via 203.0.113.1");
+        run(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                "tlgw",
+                "sysctl",
+                "-qw",
+                "net.ipv4.ip_forward=1",
+            ],
+        );
+        // The gateway forgets this host often, and asks for it again.
+        run(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                "tlgw",
+                "sysctl",
+                "-qw",
+                "net.ipv4.neigh.up1.base_reachable_time_ms=1000",
+            ],
+        );
+        let _echo = spawn(&[
+            "ip",
+            "netns",
+            "exec",
+            "tlpeer",
+            "python3",
+            "-c",
+            "import socket\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\ns.bind(('203.0.113.77', 7))\nprint('ready', flush=True)\nwhile True:\n    d, a = s.recvfrom(64)\n    s.sendto(d, a)",
+        ]);
+        // The gateway counts what this host sends it, and what goes past it.
+        let counts = "table inet count {\n\
+            \tcounter dns {}\n\tcounter peer {}\n\tcounter lan {}\n\
+            \tchain in {\n\
+            \t\ttype filter hook prerouting priority -300; policy accept;\n\
+            \t\tiifname \"up1\" ip saddr 198.18.5.2 ip daddr 198.18.5.1 th dport 53 counter name dns\n\
+            \t\tiifname \"up1\" ip saddr 198.18.5.2 ip daddr 203.0.113.77 th dport 9 counter name peer\n\
+            \t\tiifname \"up1\" ip saddr 198.18.5.2 ip daddr 198.18.5.9 th dport 9 counter name lan\n\
+            \t}\n}\n";
+        let mut nft = Command::new("ip")
+            .args(["netns", "exec", "tlgw", "nft", "-f", "-"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut nft.stdin.take().unwrap(), counts.as_bytes()).unwrap();
+        assert!(nft.wait().unwrap().success());
+        let counted = || -> [u64; 3] {
+            ["dns", "peer", "lan"].map(|name| {
+                let listed = run(
+                    "ip",
+                    &[
+                        "netns", "exec", "tlgw", "nft", "list", "counter", "inet", "count", name,
+                    ],
+                );
+                let words: Vec<&str> = listed.split_whitespace().collect();
+                let at = words.iter().position(|w| *w == "packets").unwrap();
+                words[at + 1].parse().unwrap()
+            })
+        };
+
+        // The TUN, held as the daemon holds it, and nobody reading it.
+        let holder = spawn(&[
+            "python3",
+            "-c",
+            "import fcntl, os, struct, time\nf = os.open('/dev/net/tun', os.O_RDWR)\nfcntl.ioctl(f, 0x400454ca, struct.pack('16sH', b'tl52', 0x1001))\nprint('ready', flush=True)\ntime.sleep(600)",
+        ]);
+        ip("link set tl52 up");
+        ip("addr add 100.64.0.5/32 dev tl52");
+        sysctl("ipv4/conf/all/rp_filter", "1");
+        sysctl("ipv4/conf/up0/rp_filter", "1");
+        loosen("tl52").unwrap();
+        // Found as the daemon finds them, from this namespace's /proc and /sys.
+        let routes = std::fs::read_to_string("/proc/net/route").unwrap();
+        let conf = std::path::Path::new("/proc/sys/net/ipv4/conf");
+        let strict = strict_rp_filter(
+            conf,
+            std::path::Path::new("/sys/class/net"),
+            &routes,
+            &["tl52", DROP_LINK],
+        );
+        assert_eq!(strict, ["up0"]);
+        let found = gateways(&routes, &strict, &[]);
+        let gateway = Gateway {
+            dev: "up0".into(),
+            addr: "198.18.5.1".parse().unwrap(),
+        };
+        assert_eq!(found, std::slice::from_ref(&gateway));
+        // In the daemon's order: the refusal, then the route; the route goes first.
+        let on = || async {
+            mark_connections("tl52", std::slice::from_ref(&gateway))
+                .await
+                .unwrap();
+            apply("tl52", 52, false, &[], std::slice::from_ref(&gateway))
+                .await
+                .unwrap();
+        };
+        let off = || async {
+            apply("tl52", 52, false, &[], &[]).await.unwrap();
+            mark_connections("tl52", &[]).await.unwrap();
+        };
+        on().await;
+
+        // The tunnel's packets to the peer, as the node's socket sends them: marked, every 10 ms
+        // for `secs`, the gateway's entry for this host flushed at `flush`. The longest time
+        // without an answer.
+        mark_own();
+        let tunnel = |secs: f64, flush: Option<f64>| {
+            let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+            own(&socket).unwrap();
+            socket.connect("203.0.113.77:7").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let start = Instant::now();
+            let (mut last, mut longest, mut answered) = (start, Duration::ZERO, 0);
+            let mut flush = flush.map(Duration::from_secs_f64);
+            let mut buf = [0u8; 64];
+            while start.elapsed() < Duration::from_secs_f64(secs) {
+                if flush.is_some_and(|at| start.elapsed() >= at) {
+                    run("ip", &["-n", "tlgw", "neigh", "flush", "dev", "up1"]);
+                    flush = None;
+                }
+                _ = socket.send(b"x");
+                std::thread::sleep(Duration::from_millis(10));
+                while socket.recv(&mut buf).is_ok() {
+                    answered += 1;
+                    longest = longest.max(last.elapsed());
+                    last = Instant::now();
+                }
+            }
+            (answered, longest.max(last.elapsed()))
+        };
+        let (answered, longest) = tunnel(20.0, Some(0.0));
+        assert!(
+            answered > 1000 && longest < Duration::from_millis(500),
+            "untouched: {answered} answers, {longest:?} without one"
+        );
+        let (answered, longest) = tunnel(12.0, Some(2.0));
+        assert!(
+            answered > 600 && longest < Duration::from_millis(500),
+            "flushed: {answered} answers, {longest:?} without one"
+        );
+        // Without the gateway's route, the same flush stalls the tunnel: what is tested above is
+        // its ARP.
+        off().await;
+        let (_, longest) = tunnel(6.0, Some(1.0));
+        assert!(
+            longest > Duration::from_secs(3),
+            "without the route: {longest:?} without an answer"
+        );
+        on().await;
+        // IPv6 has no such check: the gateway finds this host again by neighbour discovery.
+        run("ip", &["-n", "tlgw", "-6", "neigh", "flush", "dev", "up1"]);
+        run(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                "tlgw",
+                "ping",
+                "-6",
+                "-c1",
+                "-W2",
+                "2001:db8:5::2",
+            ],
+        );
+
+        // The host's own programs, unmarked, every 20 ms for `secs`: UDP and TCP to the gateway's
+        // port 53, and port 9 at the peer and at a neighbour.
+        let probes = |secs: f64| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs_f64(secs) {
+                for to in ["198.18.5.1:53", "203.0.113.77:9", "198.18.5.9:9"] {
+                    let udp = UdpSocket::bind("0.0.0.0:0").unwrap();
+                    _ = udp.send_to(b"q", to);
+                    _ = TcpStream::connect_timeout(&to.parse().unwrap(), Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let before = counted();
+        probes(3.0);
+        assert_eq!(counted(), before, "leaked with the gateway's route");
+        // A query to a resolver on the router fails at once, by UDP and by TCP.
+        let udp = UdpSocket::bind("0.0.0.0:0").unwrap();
+        udp.connect("198.18.5.1:53").unwrap();
+        udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let asked = Instant::now();
+        let failed = udp
+            .send(b"q")
+            .err()
+            .or_else(|| udp.recv(&mut [0u8; 64]).err());
+        assert!(
+            failed.is_some() && asked.elapsed() < Duration::from_millis(200),
+            "{failed:?} after {:?}",
+            asked.elapsed()
+        );
+        let asked = Instant::now();
+        let refused =
+            TcpStream::connect_timeout(&"198.18.5.1:53".parse().unwrap(), Duration::from_secs(2));
+        assert!(
+            refused.is_err() && asked.elapsed() < Duration::from_millis(200),
+            "{refused:?} after {:?}",
+            asked.elapsed()
+        );
+        // On and off, in the daemon's order, while the probes go on.
+        let before = counted();
+        let probing = std::thread::spawn(move || probes(8.0));
+        for _ in 0..20 {
+            off().await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            on().await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        probing.join().unwrap();
+        assert_eq!(
+            counted(),
+            before,
+            "leaked while the gateway's route went on and off"
+        );
+        // The TUN's holder gone, as when the daemon is killed: route and refusal stay.
+        drop(holder);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = counted();
+        probes(3.0);
+        assert_eq!(counted(), before, "leaked without the TUN");
+
+        // A flushed ruleset: the gateway's route alone lets out only what goes to the gateway.
+        run("nft", &["flush", "ruleset"]);
+        let before = counted();
+        probes(2.0);
+        let after = counted();
+        assert!(
+            after[0] > before[0],
+            "nothing to the gateway: {before:?} {after:?}"
+        );
+        assert_eq!(after[1..], before[1..], "leaked past the gateway");
+        // Put back as the daemon does, once nf_tables tells of the flush: how long after it.
+        mark_connections("tl52", std::slice::from_ref(&gateway))
+            .await
+            .unwrap();
+        let mut changes = crate::firewall::Changes::watch().unwrap();
+        let settle = crate::config::Changes::default().settle();
+        let flushed = Instant::now();
+        run("nft", &["flush", "ruleset"]);
+        changes.next(settle).await.unwrap();
+        assert!(!marks_in_place().await.unwrap());
+        mark_connections("tl52", std::slice::from_ref(&gateway))
+            .await
+            .unwrap();
+        let window = flushed.elapsed();
+        assert!(marks_in_place().await.unwrap());
+        eprintln!("the marks were back {window:?} after the flush (settling {settle:?})");
+        assert!(window < Duration::from_secs(2), "{window:?}");
+        let before = counted();
+        probes(1.0);
+        assert_eq!(counted(), before, "leaked once the marks were back");
+        for ns in ["tlgw", "tlpeer"] {
+            ip(&format!("netns del {ns}"));
+        }
+    }
+
+    /// The default gateways of strict uplinks, from /proc/net/route: each address once, by the
+    /// uplink with the lowest metric; none for a default without a gateway (point-to-point), for
+    /// an uplink that isn't strict, or for a gateway in a LAN that `allow_lan` lets past.
+    #[test]
+    fn gateways_of_strict_uplinks_are_found() {
+        let routes = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+            eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\n\
+            eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\n\
+            eth1\t00000000\t0101A8C0\t0003\t0\t0\t50\t00000000\n\
+            wlan0\t00000000\t010A0A0A\t0003\t0\t0\t600\t00000000\n\
+            eth2\t00000000\t01020304\t0003\t0\t0\t10\t00000000\n\
+            ppp0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\n\
+            eth0\t0000000A\t0201A8C0\t0003\t0\t0\t0\t000000FF\n";
+        let strict: Vec<String> = ["eth0", "eth1", "wlan0", "ppp0"].map(Into::into).into();
+        let gateway = |dev: &str, addr: &str| Gateway {
+            dev: dev.into(),
+            addr: addr.parse().unwrap(),
+        };
+        assert_eq!(
+            gateways(routes, &strict, &[]),
+            [
+                gateway("wlan0", "10.10.10.1"),
+                gateway("eth1", "192.168.1.1")
+            ]
+        );
+        assert_eq!(
+            gateways(routes, &strict, &[net("192.168.1.0/24")]),
+            [gateway("wlan0", "10.10.10.1")]
+        );
+        assert!(gateways("Iface\n", &strict, &[]).is_empty());
+        // Routed by its uplink, and read back as `ip -j` lists it.
+        let want = wanted("tl0", None, false, &[], &[gateway("eth1", "192.168.1.1")]);
+        let route = Route {
+            kind: Kind::Gateway("eth1".into()),
+            dst: net("192.168.1.1/32"),
+        };
+        assert!(want.contains(&route));
+        assert_eq!(
+            adding(&route, 52).join(" "),
+            "-4 route replace 192.168.1.1/32 dev eth1 scope link table 52"
+        );
+        let json = r#"[{"dst":"192.168.1.1","dev":"eth1","scope":"link","flags":[]}]"#;
+        assert!(parse_routes(json, false).unwrap().contains(&route));
+        assert!(
+            !wanted("tl0", None, true, &[], &[gateway("eth1", "192.168.1.1")]).contains(&route)
+        );
+        // Refused there unless marked: TCP reset, the rest at once by ICMP.
+        let ruleset = marks_ruleset("tl0", &[gateway("eth1", "192.168.1.1")]);
+        let unmarked = "oifname \"eth1\" ip daddr 192.168.1.1 meta mark and 0xff0000 != 0x80000";
+        assert!(
+            ruleset.contains(&format!(
+                "{unmarked} meta l4proto tcp reject with tcp reset"
+            )),
+            "{ruleset}"
+        );
+        assert!(
+            ruleset.contains(&format!("{unmarked} reject with icmpx admin-prohibited")),
+            "{ruleset}"
+        );
+        assert!(!marks_ruleset("tl0", &[]).contains("ip daddr"));
     }
 
     #[test]
@@ -1307,7 +1881,7 @@ mod tests {
             {"type":"throw","dst":"169.254.0.0/16","flags":[]},
             {"type":"throw","dst":"255.255.255.255","flags":[]}]"#;
         let routes = parse_routes(json, false).unwrap();
-        let want = wanted("tl0", None, false, &[]);
+        let want = wanted("tl0", None, false, &[], &[]);
         for route in &routes {
             assert!(want.contains(route), "{route:?}");
         }
@@ -1315,7 +1889,7 @@ mod tests {
         let json = r#"[{"dst":"default","dev":"taillight-drop","metric":4000000000,"flags":["linkdown"]},
             {"dst":"default","dev":"tl0","metric":0,"flags":[]}]"#;
         let routes = parse_routes(json, false).unwrap();
-        let want = wanted("tl0", Some(DROP_LINK), false, &[]);
+        let want = wanted("tl0", Some(DROP_LINK), false, &[], &[]);
         assert_eq!(routes.len(), 2);
         assert!(
             routes.iter().all(|route| want.contains(route)),

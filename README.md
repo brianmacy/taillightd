@@ -188,8 +188,12 @@ answered then; a UDP server bound to the wildcard address without `IP_PKTINFO` m
 as its answers can leave from another address. Where that device can't be made, a log line says that
 nothing coming in is answered while taillightd is stopped. On an interface whose reverse-path check is
 strict (`rp_filter` 1), the machine doesn't answer its neighbours' ARP requests while it uses an exit
-node, so machines on that network may not reach it: `status` and the log say so and name the sysctl that
-lets them, `net.ipv4.conf.<interface>.rp_filter=2`.
+node. For the default gateway, whose requests would stall the tunnel, the exit node's table routes the
+gateway's own address by the uplink, and what the machine's programs send there without the mark is
+refused at once, so a resolver on the router fails fast rather than hanging (`allow_lan: true` lets it
+through). Other machines on that network may still not reach this one, and a peer or relay on the router
+itself, reached at another of its addresses, may stall: `status` and the log say so and name the sysctl
+that avoids it, `net.ipv4.conf.<interface>.rp_filter=2`, which taillightd doesn't change.
 `sudo taillightd exit-node off`, with taillightd stopped, lets the machine out directly again and takes
 that link away; removing the package does it too. With `direct`, the machine goes out
 directly while the node is gone, and when taillightd stops. `status` says which node it uses and whether

@@ -190,17 +190,53 @@ bound to their address, and TCP, are not affected. Go has the same limit, and no
 all.
 
 **Strict reverse-path checks and ARP.** Where an uplink's effective `rp_filter` (the larger of
-`all`'s and its own) is 1, the host doesn't answer its neighbours' ARP requests while it uses an
-exit node: ARP has no connection mark, so the check looks the neighbour up by rule 5270 in table 52,
-finds the tunnel, and fails. A machine on that network that hasn't the host's address in its
-neighbour table can't reach it; one that has reaches it, by the marks, until its entry is gone. Shown
-in a namespace test: strict, the client's entry for the host stays incomplete; with `rp_filter=2`, or
-with the entries already there, its connection is answered. Go's rules have the same limit without
-`--exit-node-allow-lan-access`. taillightd changes no host setting for it, and throwing the LAN out
-of table 52 would let the host's traffic to the LAN past the tunnel: instead `status` and a log line
-name the interfaces and the sysctl that lifts the limit (`net.ipv4.conf.<interface>.rp_filter=2`),
-from `/proc`. The namespace test fixes both neighbour entries, so that it tests the IP path under a
-strict check.
+`all`'s and its own) is 1, on a link that uses ARP, the host doesn't answer its neighbours' ARP
+requests while it uses an exit node: ARP has no connection mark, so the check looks the neighbour up
+by rule 5270 in table 52, finds the tunnel, and fails. The default gateway is a neighbour too: when it
+asks for the host again, its packets for the host, the tunnel's among them, wait until the host asks
+for it in turn. Measured in namespaces, a gateway that forgets the host every 5 s stalled the tunnel
+for 18 to 30 s at a time. Go's rules have the same limit without `--exit-node-allow-lan-access`.
+taillightd changes no host setting for it, and throwing the LAN out of table 52 would let the host's
+traffic to the LAN past the tunnel. So, for the gateway alone:
+
+- Table 52 routes each strict uplink's default gateway's own address by that uplink
+  (`<gateway>/32 dev <uplink> scope link`): the check on its ARP requests finds the uplink, and the
+  host answers. The marks table's `refusing` chain refuses what the host's programs send there
+  without the mark, by that uplink: a TCP reset, the rest an ICMP error at once, so that a query to a
+  resolver on the router fails at once instead of waiting; answers to connections that came in have
+  the mark and pass. ARP doesn't pass that hook.
+- In order: the refusal before the route when one is set, the route before the refusal when one is
+  taken away; for another gateway or uplink, the new refusal, its route, then the old ones away. If
+  the refusal can't be set, no gateway is routed, and the warning says that the tunnel may stall.
+  The kernel's route reports tell of another gateway, nf_tables' notifications of a flushed ruleset.
+- With `allow_lan`, the uplinks' networks are thrown past table 52, the gateway and the neighbours
+  among them: nothing is needed, and nothing is warned of. As Go's ExitNodeAllowLANAccess, which
+  leaves the host's networks out of the exit node's routes, where without it they go into the tunnel.
+- Several default routes: each strict uplink's gateway, each address once, by the uplink of the
+  lowest metric. A default without a gateway (point-to-point) on a link without ARP needs nothing,
+  and is not warned of; on a link with ARP, every address is a neighbour, and the warning says the
+  tunnel may stall. IPv6 has no such check in the kernel: neighbour discovery is answered (tested).
+- Tested in a namespace (`a_strict_uplink_s_gateway_is_answered`): strict, a gateway that forgets the
+  host each second, flushed too, gives no gap above 0.5 s, and without the route the same flush
+  stalls; unmarked UDP and TCP to the gateway's port 53, a peer and a neighbour don't leave, with the
+  route on, while route and refusal go on and off twenty times, and once the TUN's holder is gone.
+
+Limits, which `status` and the log state with the sysctl that lifts them,
+`net.ipv4.conf.<uplink>.rp_filter=2` (taillightd doesn't change it):
+
+- The other machines on that network, peers of the tailnet among them, may not reach the host: their
+  ARP requests stay unanswered. One that has the host's address in its neighbour table reaches it,
+  by the marks, until its entry is gone. The namespace test of the marks fixes both neighbour
+  entries, so that it tests the IP path under a strict check.
+- A peer or relay that runs on the router itself and is reached at another of its addresses can
+  stall until ARP recovers: Linux's default `arp_announce` puts that address in the router's ARP
+  request, and the check looks it up in table 52 too (seen: "who-has <host> tell <the other
+  address>", none answered, a 47 s gap). A router forwarding others' packets asks with its own LAN
+  address.
+- After `nft flush ruleset`, until the marks table is back, the gateway's route lets the host's
+  unmarked traffic to the router's own LAN address out by the uplink, and nothing else (tested: the
+  gateway's port 53 counted, the peer and the neighbour not). The table is back 256 ms after the
+  flush in the namespace test, 200 ms of it the default `changes.settle_ms`.
 - The log says so at `systemctl stop`: "exit node: blocking; this host has no internet until
   taillightd runs again or `taillightd exit-node off`".
 - **`taillightd exit-node off`** removes the rules, table 52, the drop link and the marks' chains.

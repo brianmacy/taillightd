@@ -716,10 +716,10 @@ mod tests {
             ..rules()
         };
         using.apply().await.unwrap();
-        crate::exit_use::mark_connections("taillight0")
+        crate::exit_use::mark_connections("taillight0", &[])
             .await
             .unwrap();
-        crate::exit_use::mark_connections("taillight0")
+        crate::exit_use::mark_connections("taillight0", &[])
             .await
             .unwrap();
         crate::exit_use::unmark_connections().await.unwrap();
