@@ -1391,7 +1391,17 @@ mod tests {
             assert!(error.contains("already runs"), "{error}");
         }
         drop(first);
-        only_instance(&other, &run).unwrap();
+        // A process that another test starts holds a copy of every descriptor from its fork to its
+        // exec, the lock's too, and so the lock for a moment after the drop.
+        let mut again = only_instance(&other, &run);
+        for _ in 0..100 {
+            if again.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            again = only_instance(&other, &run);
+        }
+        again.unwrap();
     }
 
     /// What the firewalls and sysctls of this namespace are like.
