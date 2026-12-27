@@ -211,6 +211,38 @@ name. So:
 - What the resolvers are asked at once is bounded (768: 256 connections, three resolvers), so
   queries to a silent one don't pile up tasks.
 
+### The TUN's queue (2026-12-27)
+
+Downloading UDP faster than the tailnet takes it, ping under load waited 100-200 ms (p99) at the
+exit node after UDP offload came to the TUN device. Timed with tcpdump at three places: the internet
+to the TUN under 0.13 ms, the TUN to the client 72-196 ms. The wait is the TUN device's own queue to
+its reader, which the kernel bounds by `txqueuelen`, a count of packets (500): with offload each one
+may be a joined packet of 64 KiB, so that the queue holds many times the time it held for single
+packets. The fork's queues are bounded in bytes and are not the cause. With `txqueuelen` 20 the wait
+was 10-11 ms, and throughput no lower.
+
+So the queue is bounded by time, not by a count picked for one machine: every 250 ms the daemon reads
+how many packets the busiest queue handed over and sets `txqueuelen` to what is read in `tun.queue_ms`
+(5 ms by default) at that rate, from 16 up to the device's own length, if that changes it by more
+than a quarter. 0 leaves the kernel's length. Measured as in the eighth pass, after-0.1.0 with the
+bound (q18) against it without (h17) and 0.1.0 (v010), medians of 3 rounds in turned orders, 7 for
+one client with GSO:
+
+| Download, Gbit/s, ping p99 ms | v010 | h17 | q18 |
+|---|---|---|---|
+| TCP, 1 client | 9.42, 2.1 | 9.98, 2.3 | 10.00, 2.3 |
+| TCP, 4 clients | 11.80, 16.0 | 11.86, 13.1 | 11.72, 15.5 |
+| UDP one datagram a send, 1 client | 3.67, 11.6 | 3.70, 13.3 | 3.65, 11.5 |
+| UDP with GSO, 1 client | 8.35, 19.2 | 8.16, 39.9 | 8.09, 22.7 |
+| UDP one a send, 4 clients | 7.46, 24.3 | 6.89, 20.9 | 7.45, 30.8 |
+| UDP with GSO, 4 clients | 5.94, 24.0 | 5.99, 64.6 | 6.38, 9.6 |
+
+- Throughput is nowhere more than 2 % below h17's. The UDP cases are overload, 50-98 % lost; their
+  p99 spreads over a factor of two between rounds, so only the large differences are measured: four
+  clients with GSO come back from 64.6 to 9.6 ms, one client with GSO from 39.9 to 22.7.
+- Not measured: a slower machine, where the same time is fewer packets, and upload, whose queue is
+  the fork's.
+
 ## Measurements
 
 Bench: one Linux VM (Apple `container`, Kata 6.18 kernel, 4 vCPUs) on a MacBook,

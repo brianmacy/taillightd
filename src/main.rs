@@ -994,6 +994,16 @@ async fn serve(
         );
         directions.spawn(async move { down.await.context("tailnet to tun") });
     }
+    // The TUN's queue to the readers, bounded by the time its packets wait in it.
+    if config.tun.queue_ms > 0 {
+        let bound = forward::bound_queue(
+            config.tun.name.clone(),
+            tun.len(),
+            config.tun.queue_time(),
+            counters.clone(),
+        );
+        directions.spawn(async move { bound.await.context("the TUN's queue length") });
+    }
     // Every minute, and at once on SIGUSR1, which the bench sends around each of its loads.
     let mut asked = signal(SignalKind::user_defined1()).context("listening for SIGUSR1")?;
     let report = async {

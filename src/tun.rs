@@ -4,7 +4,7 @@
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read},
-    os::fd::AsRawFd,
+    os::fd::{AsRawFd, FromRawFd},
     os::unix::fs::OpenOptionsExt,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
@@ -37,6 +37,52 @@ pub struct OffloadCounters {
     pub joined: AtomicU64,
     /// Packets from the kernel that were not what their header said.
     pub dropped: AtomicU64,
+}
+
+const SIOCGIFTXQLEN: libc::c_ulong = 0x8942;
+const SIOCSIFTXQLEN: libc::c_ulong = 0x8943;
+
+/// `struct ifreq` as SIOCGIFTXQLEN and SIOCSIFTXQLEN read it: the name, then the length.
+#[repr(C)]
+struct QueueLen {
+    name: [u8; libc::IFNAMSIZ],
+    len: libc::c_int,
+    _pad: [u8; 20],
+}
+
+impl QueueLen {
+    fn of(name: &str, len: libc::c_int) -> Self {
+        let mut req = Self {
+            name: [0; libc::IFNAMSIZ],
+            len,
+            _pad: [0; 20],
+        };
+        let n = name.len().min(libc::IFNAMSIZ - 1);
+        req.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+        req
+    }
+}
+
+fn queue_len_ioctl(request: libc::c_ulong, req: &mut QueueLen) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    const CLOEXEC: libc::c_int = libc::SOCK_CLOEXEC;
+    // Only Linux has TUN devices of this kind; elsewhere the call fails all the same.
+    #[cfg(not(target_os = "linux"))]
+    const CLOEXEC: libc::c_int = 0;
+    // SAFETY: a socket of our own, closed by the `OwnedFd` when it is dropped.
+    let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | CLOEXEC, 0) };
+    if socket < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `socket` is open, and owned by nothing else.
+    let socket = unsafe { std::os::fd::OwnedFd::from_raw_fd(socket) };
+    // SAFETY: both requests read, and SIOCGIFTXQLEN writes, one `struct ifreq`; `req` has its
+    // layout and size and lives for the whole call. The fd is open.
+    let rc = unsafe { libc::ioctl(socket.as_raw_fd(), request as _, std::ptr::from_mut(req)) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// `struct ifreq` as TUNSETIFF reads it: the name, then the flags, padded to 40 bytes.
@@ -171,7 +217,8 @@ impl Tun {
 
     /// Read as many packets as are waiting, up to about `max`, into `batch`, each in a buffer of
     /// `buffers`, cut to fit the tunnel. Waits for at least one. With offload, the kernel's packets
-    /// land in `big` first, and are cut from there into their buffers.
+    /// land in `big` first, and are cut from there into their buffers. Gives how many packets the
+    /// kernel handed over, before cutting: what its queue to this reader counts.
     pub async fn read_batch<B: Buffers>(
         &self,
         buffers: &mut B,
@@ -180,10 +227,11 @@ impl Tun {
         mtu: usize,
         counters: &OffloadCounters,
         big: &mut Vec<u8>,
-    ) -> io::Result<()> {
+    ) -> io::Result<usize> {
         if self.offload {
             big.resize(VNET_HDR_LEN + MAX_PACKET, 0);
         }
+        let mut handed = 0;
         loop {
             let mut guard = self.fd.readable().await?;
             while batch.len() < max {
@@ -196,7 +244,7 @@ impl Tun {
                     read_into(guard.get_inner(), &mut packet, mtu).map(|()| batch.push(packet))
                 };
                 match read {
-                    Ok(()) => {}
+                    Ok(()) => handed += 1,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         guard.clear_ready();
                         break;
@@ -205,9 +253,22 @@ impl Tun {
                 }
             }
             if !batch.is_empty() {
-                return Ok(());
+                return Ok(handed);
             }
         }
+    }
+
+    /// The length of the device's queue to its readers, in packets (`txqueuelen`).
+    pub fn queue_len(name: &str) -> io::Result<u32> {
+        let mut req = QueueLen::of(name, 0);
+        queue_len_ioctl(SIOCGIFTXQLEN, &mut req)?;
+        Ok(u32::try_from(req.len).unwrap_or(0))
+    }
+
+    /// Sets the length of the device's queue to its readers, in packets: each queue's ring.
+    pub fn set_queue_len(name: &str, len: u32) -> io::Result<()> {
+        let len = libc::c_int::try_from(len).map_err(|_| io::ErrorKind::InvalidInput)?;
+        queue_len_ioctl(SIOCSIFTXQLEN, &mut QueueLen::of(name, len))
     }
 
     /// What to write for `packets`: with offload, consecutive segments of a flow joined.

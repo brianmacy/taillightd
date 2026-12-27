@@ -7,6 +7,7 @@ use std::sync::{
 
 use std::mem::MaybeUninit;
 
+use anyhow::Context;
 use bytes::BufMut;
 use tailscale::{PacketMut, PacketReceiver, PacketSender};
 use tokio::sync::watch;
@@ -39,6 +40,8 @@ pub const MOST_QUEUES: usize = 16;
 pub struct QueueCounters {
     /// Packets read from the queue, after cutting.
     pub read: AtomicU64,
+    /// Packets that the kernel handed over from the queue, before cutting: what its ring counts.
+    pub handed: AtomicU64,
     /// Packets handed to the queue's writer, before joining.
     pub written: AtomicU64,
 }
@@ -59,15 +62,19 @@ pub async fn tun_to_tailnet(
         // Each batch is handed over, with its packets, to be sealed where they are. Reading stops
         // at BATCH packets, and the last read may add a whole cut packet's segments.
         let mut batch = Vec::with_capacity(BATCH + crate::offload::MOST_SEGMENTS);
-        tun.read_batch(
-            &mut buffers,
-            &mut batch,
-            BATCH,
-            mtu,
-            &counters.offload,
-            &mut big,
-        )
-        .await?;
+        let handed = tun
+            .read_batch(
+                &mut buffers,
+                &mut batch,
+                BATCH,
+                mtu,
+                &counters.offload,
+                &mut big,
+            )
+            .await?;
+        counters.queues[queue]
+            .handed
+            .fetch_add(handed as u64, Relaxed);
         counters.to_tailnet.fetch_add(batch.len() as u64, Relaxed);
         counters.queues[queue]
             .read
@@ -165,5 +172,83 @@ impl Fill for PacketMut {
     unsafe fn took(&mut self, n: usize) {
         // SAFETY: the caller wrote them, within the room that `room` showed.
         unsafe { self.advance_mut(n) };
+    }
+}
+
+/// The shortest queue that [`queue_len`] sets: a burst of small packets still fits while the rate
+/// is found again.
+const SHORTEST_QUEUE: u32 = 16;
+
+/// How long the readers' rate is measured before the queue's length follows it.
+const QUEUE_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The length of the TUN device's queue to a reader that takes `per_second` packets from it:
+/// what it reads in `wait`, so that a packet waits that long at most, from [`SHORTEST_QUEUE`] to
+/// `longest`, the length the device was made with.
+pub fn queue_len(per_second: f64, wait: std::time::Duration, longest: u32) -> u32 {
+    let len = (per_second * wait.as_secs_f64()).ceil();
+    // Saturating, as a float's `as` is.
+    (len as u32).clamp(SHORTEST_QUEUE.min(longest), longest)
+}
+
+/// Keeps the TUN device `name`'s queue to its readers as long as `wait` at their rate (ADR 0001,
+/// the TUN's queue): the kernel counts it in packets, and with offload each may be a joined
+/// 64 KiB, so that a count fit for single packets holds many times the time. The busiest of the
+/// `queues` sets it, as an idle one holds nothing. A length that changes by a quarter or less
+/// stays.
+pub async fn bound_queue(
+    name: String,
+    queues: usize,
+    wait: std::time::Duration,
+    counters: Arc<Counters>,
+) -> anyhow::Result<()> {
+    let longest = crate::tun::Tun::queue_len(&name)
+        .with_context(|| format!("reading {name}'s queue length"))?;
+    let mut now = longest;
+    let mut before = vec![0u64; queues];
+    let mut every = tokio::time::interval(QUEUE_WINDOW);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut at = tokio::time::Instant::now();
+    loop {
+        every.tick().await;
+        let secs = at.elapsed().as_secs_f64();
+        at = tokio::time::Instant::now();
+        let mut busiest = 0u64;
+        for (queue, before) in before.iter_mut().enumerate() {
+            let handed = counters.queues[queue].handed.load(Relaxed);
+            busiest = busiest.max(handed - *before);
+            *before = handed;
+        }
+        let want = queue_len(busiest as f64 / secs.max(1e-3), wait, longest);
+        if want.abs_diff(now) * 4 > now {
+            crate::tun::Tun::set_queue_len(&name, want)
+                .with_context(|| format!("setting {name}'s queue length"))?;
+            tracing::debug!(from = now, to = want, "the TUN's queue length");
+            now = want;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::queue_len;
+
+    /// What the readers take in the time allowed, from the shortest queue to the device's own.
+    #[test]
+    fn the_queue_holds_what_is_read_in_its_time() {
+        let five = Duration::from_millis(5);
+        // Joined UDP at about 5 Gbit/s: 10 000 packets of up to 64 KiB a second.
+        assert_eq!(queue_len(10_000.0, five, 500), 50);
+        // Single packets at a higher rate than the device's length holds in that time.
+        assert_eq!(queue_len(400_000.0, five, 500), 500);
+        assert_eq!(queue_len(0.0, five, 500), 16, "idle: the shortest");
+        assert_eq!(
+            queue_len(10_000.0, five, 10),
+            10,
+            "never more than the device's"
+        );
+        assert_eq!(queue_len(f64::INFINITY, five, 500), 500);
     }
 }

@@ -38,6 +38,9 @@
   a `check` waits, `-R` is refused at once instead of holding up the session that shows its link.
 - Changes to the ruleset come from nf_tables' own notifications over netlink, read with
   netlink-packet-netfilter; no `nft monitor` runs beside the daemon any more. (#27)
+- The TUN device's queue to taillightd is kept to what it reads in `tun.queue_ms` (5 ms), as the
+  kernel counts it in packets that with offload may each be 64 KiB: ping under a UDP download
+  faster than the tailnet takes waited 100-200 ms there. (ADR 0001, the TUN's queue)
 - **Fixed:** a reset sent for a connection the table doesn't know no longer makes the table look
   changed, which put it back with a warning and started every client's reset count again; only the
   counts' elements are left out of the comparison. (#34)

@@ -395,9 +395,22 @@ pub struct Tun {
     /// one on a machine of up to two cores to eight.
     #[serde(default)]
     pub queues: Option<usize>,
+    /// How long, in milliseconds, a packet may wait in the TUN device's queue to the reader at the
+    /// rate it reads: the kernel bounds that queue by a count of packets, which with offload may
+    /// each be 64 KiB, so its length follows the rate. 0 leaves the kernel's length.
+    #[serde(default = "Tun::default_queue_ms")]
+    pub queue_ms: u64,
 }
 
 impl Tun {
+    fn default_queue_ms() -> u64 {
+        5
+    }
+
+    pub fn queue_time(&self) -> Duration {
+        Duration::from_millis(self.queue_ms)
+    }
+
     fn default_name() -> String {
         "taillight0".into()
     }
@@ -422,6 +435,7 @@ impl Default for Tun {
             mtu: Self::default_mtu(),
             offload: true,
             queues: None,
+            queue_ms: Self::default_queue_ms(),
         }
     }
 }
