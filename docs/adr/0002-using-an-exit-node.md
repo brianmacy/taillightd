@@ -164,8 +164,11 @@ that the tests run. The output
 chain then marks the reply and the kernel routes it again by the main table, as while the TUN is
 there. What nothing routes again goes into the drop link and nowhere else, also once nftables is
 flushed: the block doesn't depend on nftables. A rule in the marks table refuses what goes into
-the drop link (a TCP reset, an ICMP error to the host itself), so that the host's own programs
-fail at once instead of waiting; that is a courtesy, not the block.
+the drop link without the mark (a TCP reset, an ICMP error to the host itself), so that the host's
+own programs fail at once instead of waiting; that is a courtesy, not the block. By the mark, not
+the link alone: the output chain's new route doesn't change the output interface that the later
+chains of the hook see, so a marked reply routed again by the main table still shows the drop
+link there.
 
 The two others were worse. Leaving `unreachable` and saying so locks the owner out of SSH on a
 server whose daemon stops or is being upgraded. `net.ipv4.tcp_fwmark_accept=1` changes how every

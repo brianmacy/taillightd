@@ -473,7 +473,9 @@ pub const MARKS_TABLE: &str = "taillightd_marks";
 /// get the mark back, those of the host's replies as they leave, where `type route` routes them
 /// again by it. New connections of marked sockets keep the mark the same way. What is left to go
 /// into the drop link is refused, so that the host's programs learn at once that it goes nowhere;
-/// the link drops it all the same, without this table too.
+/// the link drops it all the same, without this table too. Refused by the mark, not only by the
+/// link: a `type route` chain's new route doesn't change the output interface that the later chains
+/// of the hook see, so a marked answer that `leaving` sent another way still shows the drop link.
 pub fn marks_ruleset(tun: &str) -> String {
     let keep = !MASK;
     format!(
@@ -492,8 +494,8 @@ pub fn marks_ruleset(tun: &str) -> String {
          \t}}\n\
          \tchain refusing {{\n\
          \t\ttype filter hook output priority filter; policy accept;\n\
-         \t\toifname \"{DROP_LINK}\" meta l4proto tcp reject with tcp reset\n\
-         \t\toifname \"{DROP_LINK}\" reject with icmpx admin-prohibited\n\
+         \t\toifname \"{DROP_LINK}\" meta mark and {MASK:#x} != {MARK:#x} meta l4proto tcp reject with tcp reset\n\
+         \t\toifname \"{DROP_LINK}\" meta mark and {MASK:#x} != {MARK:#x} reject with icmpx admin-prohibited\n\
          \t}}\n\
          }}\n"
     )
