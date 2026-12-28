@@ -896,7 +896,45 @@ async fn new_device(
 ) -> anyhow::Result<Arc<Device>> {
     let device = Arc::new(Device::new(ts, auth_key).await?);
     daemon.set_device(device.clone());
+    tokio::spawn(log_control_messages(device.control_messages().await?));
     Ok(device)
+}
+
+/// Logs what control says is wrong with the node, such as why it sent no addresses, each time
+/// that changes, until the device stops.
+async fn log_control_messages(
+    mut messages: tokio::sync::watch::Receiver<
+        Arc<std::collections::BTreeMap<String, tailscale::DisplayMessage>>,
+    >,
+) {
+    let mut logged = std::collections::BTreeMap::new();
+    loop {
+        let now: std::collections::BTreeMap<_, _> = messages
+            .borrow_and_update()
+            .iter()
+            .map(|(id, message)| (id.clone(), control::Message::from_control(message)))
+            .collect();
+        for (id, message) in &now {
+            if logged.get(id) != Some(message) {
+                tracing::warn!(
+                    title = message.title,
+                    text = message.text,
+                    severity = message.severity,
+                    link = message.link.as_deref().unwrap_or_default(),
+                    "control says"
+                );
+            }
+        }
+        for (id, message) in &logged {
+            if !now.contains_key(id) {
+                tracing::info!(title = message.title, "control no longer says");
+            }
+        }
+        logged = now;
+        if messages.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// An auth key for the OAuth client's secret, however many attempts it takes: the machine may have started

@@ -57,3 +57,7 @@
   tailnet addresses that control has given, as a node may come without one of a family or without
   any (brianmacy/tailscale-rs#59), and shows a peer reached through a peer relay as `peer relay`
   and the relay server.
+- What control says is wrong with the node, such as why it sent it without addresses, is in
+  `status` (a `Control` line, and `control_messages`) and in the log (`control says`). Control's
+  text is cleaned first: control characters become spaces, each field has a limit, and a link is
+  kept whole and only if it is https. (brianmacy/tailscale-rs#59)

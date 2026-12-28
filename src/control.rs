@@ -146,7 +146,87 @@ pub struct Status {
     pub held_down: bool,
     /// What Tailnet Lock does; nothing while it is off.
     pub tailnet_lock: Option<TailnetLock>,
+    /// What control says is wrong with this node, such as why it sent no addresses.
+    pub control_messages: Vec<Message>,
     pub peers: Vec<Peer>,
+}
+
+/// One thing that control says is wrong with this node, cleaned for a terminal and a log: each
+/// control character, such as a line break or the start of an escape sequence, is a space, and
+/// each field is cut to a length that can be shown. A link is kept whole or dropped, never cut,
+/// and only an https one is kept.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Message {
+    pub title: String,
+    pub text: String,
+    /// How much it matters, as control says: `high`, `medium` or `low`.
+    pub severity: String,
+    /// Whether it affects this node's connections.
+    pub impacts_connectivity: bool,
+    /// What to do about it, if control says and its link may be shown: where to go.
+    pub link: Option<String>,
+    /// The link's text, such as "Learn more".
+    pub link_label: Option<String>,
+}
+
+impl Message {
+    pub fn from_control(message: &tailscale::DisplayMessage) -> Self {
+        let action = message.primary_action.as_ref();
+        let link = action.and_then(|action| link(&action.url));
+        Self {
+            title: cut(&message.title, 200),
+            text: cut(&message.text, 1000),
+            severity: cut(&message.severity, 20),
+            impacts_connectivity: message.impacts_connectivity,
+            link_label: link
+                .as_ref()
+                .and(action)
+                .map(|action| cut(&action.label, 60))
+                .filter(|label| !label.is_empty()),
+            link,
+        }
+    }
+
+    fn text(&self) -> String {
+        let mut text = match self.severity.is_empty() {
+            true => self.title.clone(),
+            false => format!("{} ({})", self.title, self.severity),
+        };
+        if !self.text.is_empty() {
+            text = format!("{text}: {}", self.text);
+        }
+        if let Some(link) = &self.link {
+            let label = self.link_label.as_deref().unwrap_or("see");
+            text = format!("{text}; {label}: {link}");
+        }
+        text
+    }
+}
+
+/// Control's text with each control character as a space and, past `most` characters, cut, with
+/// "…" in their place.
+fn cut(text: &str, most: usize) -> String {
+    let clean: String = text
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if clean.chars().count() <= most {
+        return clean;
+    }
+    let mut cut: String = clean.chars().take(most - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// Control's link whole, or none: one that isn't https, has a space or a control character in
+/// it, or is longer than 2048 bytes is dropped rather than cut.
+fn link(url: &str) -> Option<String> {
+    let fine = url.len() <= 2048
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+        && url::Url::parse(url).is_ok_and(|url| url.scheme() == "https" && url.host().is_some());
+    fine.then(|| url.to_owned())
 }
 
 /// The exit node this host uses (ADR 0002).
@@ -416,13 +496,18 @@ impl Daemon {
         };
         // All at once: a node that is slow to answer holds the status up for one wait, not for
         // one for each source.
-        let (authorized, node, lock, peers, paths) = tokio::join!(
+        let (authorized, node, lock, peers, paths, messages) = tokio::join!(
             timeout(ANSWER, device.is_authorized()),
             timeout(ANSWER, device.self_node()),
             timeout(ANSWER, device.tailnet_lock_status()),
             timeout(ANSWER, device.peers()),
             timeout(ANSWER, device.peer_paths()),
+            timeout(ANSWER, device.control_messages()),
         );
+        if let Ok(Ok(messages)) = messages {
+            let messages = messages.borrow().clone();
+            status.control_messages = messages.values().map(Message::from_control).collect();
+        }
         match authorized {
             Ok(Ok(AuthState::Authorized)) => status.state = State::Running,
             Ok(Ok(AuthState::NotAuthorized(url))) => {
@@ -888,6 +973,9 @@ impl Status {
         }
         if let Some(problem) = &self.problem {
             line("Problem", problem.clone());
+        }
+        for message in &self.control_messages {
+            line("Control", message.text());
         }
         let name = std::iter::once(&self.name).chain(&self.tags);
         line("Name", join(name));
@@ -1368,6 +1456,64 @@ mod tests {
         // An older daemon's status, without the field, still reads.
         let old: Status = serde_json::from_str(r#"{"version":"0.1.0","state":"running"}"#).unwrap();
         assert_eq!(old.tailnet_lock, None);
+    }
+
+    /// What control says reaches the status and the log without line breaks or escape
+    /// sequences, cut to a length that can be shown, with its link whole, https, or not at all.
+    #[test]
+    fn controls_messages_are_cleaned_before_they_are_shown() {
+        let message = |url: &str| tailscale::DisplayMessage {
+            title: "Sign in\x1b]0;x\x07 again".into(),
+            text: format!("line one\nline two {}", "x".repeat(2000)),
+            severity: "high".into(),
+            impacts_connectivity: true,
+            primary_action: Some(tailscale::DisplayMessageAction {
+                url: url.into(),
+                label: "Re\rauthenticate".into(),
+            }),
+        };
+        let kept = Message::from_control(&message("https://login.example.com/a/1"));
+        assert_eq!(kept.title, "Sign in ]0;x  again");
+        assert!(kept.text.starts_with("line one line two xxx"), "{kept:?}");
+        assert_eq!(kept.text.chars().count(), 1000);
+        assert!(kept.text.ends_with('…'));
+        assert_eq!(kept.link.as_deref(), Some("https://login.example.com/a/1"));
+        assert_eq!(kept.link_label.as_deref(), Some("Re authenticate"));
+
+        let long = format!("https://login.example.com/{}", "a".repeat(3000));
+        let dropped = [
+            "https://login.example.com/\x1b[2J",
+            "https://login.example.com/a b",
+            "http://login.example.com/a",
+            "javascript:alert(1)",
+            "",
+            &long,
+        ];
+        for url in dropped {
+            let message = Message::from_control(&message(url));
+            assert_eq!(
+                (&message.link, &message.link_label),
+                (&None, &None),
+                "{url:?}"
+            );
+        }
+
+        let status = Status {
+            control_messages: vec![kept],
+            ..Default::default()
+        };
+        let text = status.text();
+        let shown: Vec<&str> = text.lines().filter(|l| l.starts_with("Control")).collect();
+        assert_eq!(shown.len(), 1, "{text}");
+        assert!(
+            shown[0].starts_with("Control    Sign in ]0;x  again (high): line one line two x"),
+            "{text}"
+        );
+        assert!(
+            shown[0].ends_with("…; Re authenticate: https://login.example.com/a/1"),
+            "{text}"
+        );
+        assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
     }
 
     #[test]
