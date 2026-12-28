@@ -32,6 +32,12 @@
   send are taken, as many as Linux allows since it raised `UDP_MAX_SEGMENTS` from 64. (#17)
 - **Fixed:** a TCP packet with IPv6 extension headers no longer lets its flow's later segments,
   joined into one write, overtake it. (#17)
+- **Fixed:** under `when_gone: block` with a strict reverse-path check on the uplink, traffic that
+  the machine forwards (containers, VMs) could reach the default gateway's own address past the
+  exit node, as a container's DNS query to the router: only the machine's own was refused. The
+  forward hook refuses it now too.
+- **Fixed:** the check that puts the connection marks back after a change of the ruleset noticed
+  only a missing table; an emptied or deleted chain, or a deleted rule, is noticed now too.
 - **Fixed:** settings that taillightd can't read kept the package from being removed: `prerm`
   stopped when `taillightd exit-node off` failed. Removal now goes on, with a warning.
 - **Fixed:** SSH showed a check's message only to a session that opened while the login still

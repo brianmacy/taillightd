@@ -691,7 +691,7 @@ async fn use_exit_node(
         // they can't be, the gateways' routes are taken away first (ADR 0002, 5).
         let gone = match own && look {
             false => false,
-            true => match exit_use::marks_in_place().await {
+            true => match exit_use::marks_in_place(tun, &guarded).await {
                 Ok(there) => !there,
                 Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "can't look for the connection marks");

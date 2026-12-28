@@ -6,7 +6,7 @@
 //! longer wanted are taken away, so the table never stands empty while the host's traffic is
 //! looked up in it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Context;
 use ipnet::IpNet;
@@ -652,9 +652,10 @@ pub const MARKS_TABLE: &str = "taillightd_marks";
 /// of the hook see, so a marked answer that `leaving` sent another way still shows the drop link.
 pub fn marks_ruleset(tun: &str, gateways: &[Gateway]) -> String {
     let keep = !MASK;
-    // The host's own traffic to a gateway that [`Kind::Gateway`] routes by its uplink, refused
-    // there, as it would go into the tunnel; but not its answers to connections that came in,
-    // which have the mark by then (ADR 0002, 5).
+    // Traffic to a gateway that [`Kind::Gateway`] routes by its uplink, refused there, as it would
+    // go into the tunnel: the host's own, and what it forwards for containers and VMs, which table
+    // 52 routes the same way; but not answers to connections that came in, which have the mark by
+    // then (ADR 0002, 5).
     let gateways: String = gateways
         .iter()
         .map(|Gateway { dev, addr }| {
@@ -686,6 +687,10 @@ pub fn marks_ruleset(tun: &str, gateways: &[Gateway]) -> String {
          \t\toifname \"{DROP_LINK}\" meta mark and {MASK:#x} != {MARK:#x} reject with icmpx admin-prohibited\n\
          {gateways}\
          \t}}\n\
+         \tchain refusing_forwarded {{\n\
+         \t\ttype filter hook forward priority filter; policy accept;\n\
+         {gateways}\
+         \t}}\n\
          }}\n"
     )
 }
@@ -697,22 +702,63 @@ pub async fn mark_connections(tun: &str, gateways: &[Gateway]) -> anyhow::Result
         .context("installing the connection marks")
 }
 
-/// Whether the marks table is there: gone after `nft flush ruleset`, for one.
-pub async fn marks_in_place() -> anyhow::Result<bool> {
+/// Whether the marks table is there as [`mark_connections`] puts it with `tun` and `gateways`: its
+/// chains, each with its number of rules. Gone after `nft flush ruleset`, for one; and a chain
+/// that was flushed or deleted, or a rule deleted, is noticed too.
+pub async fn marks_in_place(tun: &str, gateways: &[Gateway]) -> anyhow::Result<bool> {
     let out = crate::host::output(
-        tokio::process::Command::new("nft").args(["list", "table", "inet", MARKS_TABLE]),
+        tokio::process::Command::new("nft").args(["-j", "list", "table", "inet", MARKS_TABLE]),
         None,
     )
     .await
     .context("running nft")?;
     if out.status.success() {
-        return Ok(true);
+        let listed = listed_chains(&out.stdout).context("nft's listing of the marks table")?;
+        return Ok(listed == chains_of(&marks_ruleset(tun, gateways)));
     }
     let error = String::from_utf8_lossy(&out.stderr);
     if error.contains("No such file or directory") {
         return Ok(false);
     }
     anyhow::bail!("nft list table: {}", error.trim());
+}
+
+/// The chains of a ruleset as [`marks_ruleset`] writes it, each with its number of rules.
+fn chains_of(ruleset: &str) -> BTreeMap<String, usize> {
+    let mut chains = BTreeMap::new();
+    let mut chain = None;
+    for line in ruleset.lines() {
+        if let Some(name) = line.strip_prefix("\tchain ") {
+            let name = name.trim_end_matches(" {").to_owned();
+            chains.insert(name.clone(), 0);
+            chain = Some(name);
+        } else if line == "\t}" {
+            chain = None;
+        } else if let Some(rule) = line.strip_prefix("\t\t")
+            && !rule.starts_with("type ")
+            && let Some(chain) = &chain
+        {
+            *chains.entry(chain.clone()).or_default() += 1;
+        }
+    }
+    chains
+}
+
+/// The chains of `nft -j list table`, each with its number of rules.
+fn listed_chains(json: &[u8]) -> anyhow::Result<BTreeMap<String, usize>> {
+    let listed: serde_json::Value = serde_json::from_slice(json)?;
+    let objects = listed["nftables"]
+        .as_array()
+        .context("no `nftables` list")?;
+    let mut chains = BTreeMap::new();
+    for object in objects {
+        if let Some(name) = object["chain"]["name"].as_str() {
+            chains.entry(name.to_owned()).or_insert(0);
+        } else if let Some(chain) = object["rule"]["chain"].as_str() {
+            *chains.entry(chain.to_owned()).or_insert(0) += 1;
+        }
+    }
+    Ok(chains)
 }
 
 /// Takes the marks table away, if it is there.
@@ -730,6 +776,41 @@ mod tests {
 
     fn net(s: &str) -> IpNet {
         s.parse().unwrap()
+    }
+
+    /// The marks table's chains and their rules, as written and as nft lists them.
+    #[test]
+    fn the_marks_chains_are_counted() {
+        let gateway = Gateway {
+            dev: "up0".into(),
+            addr: "198.18.5.1".parse().unwrap(),
+        };
+        let chains = chains_of(&marks_ruleset("tl0", &[gateway]));
+        let want: BTreeMap<String, usize> = [
+            ("arriving", 2),
+            ("leaving", 2),
+            ("refusing", 4),
+            ("refusing_forwarded", 2),
+        ]
+        .map(|(name, n)| (name.to_owned(), n))
+        .into();
+        assert_eq!(chains, want);
+        assert_eq!(
+            chains_of(&marks_ruleset("tl0", &[]))["refusing_forwarded"],
+            0
+        );
+        let json = br#"{"nftables": [{"metainfo": {"version": "1.0.6"}},
+            {"table": {"family": "inet", "name": "taillightd_marks", "handle": 9}},
+            {"chain": {"family": "inet", "table": "taillightd_marks", "name": "arriving", "handle": 1}},
+            {"chain": {"family": "inet", "table": "taillightd_marks", "name": "refusing_forwarded", "handle": 4}},
+            {"rule": {"family": "inet", "table": "taillightd_marks", "chain": "arriving", "handle": 5}},
+            {"rule": {"family": "inet", "table": "taillightd_marks", "chain": "arriving", "handle": 6}}]}"#;
+        let listed = listed_chains(json).unwrap();
+        let want: BTreeMap<String, usize> = [("arriving", 2), ("refusing_forwarded", 0)]
+            .map(|(name, n)| (name.to_owned(), n))
+            .into();
+        assert_eq!(listed, want);
+        assert!(listed_chains(b"{}").is_err());
     }
 
     /// A sysctl that has the value already isn't written, so a read-only /proc/sys that a
@@ -1611,7 +1692,7 @@ mod tests {
         };
         // Named namespaces are the machine's: those left by a run that failed go first. The
         // gateway, and behind it a peer of the tunnel, which echoes.
-        for ns in ["tlgw", "tlpeer"] {
+        for ns in ["tlgw", "tlpeer", "tlfwd"] {
             let _ = Command::new("ip").args(["netns", "del", ns]).status();
             ip(&format!("netns add {ns}"));
         }
@@ -1664,9 +1745,10 @@ mod tests {
         ]);
         // The gateway counts what this host sends it, and what goes past it.
         let counts = "table inet count {\n\
-            \tcounter dns {}\n\tcounter peer {}\n\tcounter lan {}\n\
+            \tcounter dns {}\n\tcounter peer {}\n\tcounter lan {}\n\tcounter forwarded {}\n\
             \tchain in {\n\
             \t\ttype filter hook prerouting priority -300; policy accept;\n\
+            \t\tiifname \"up1\" ip saddr 198.19.2.2 ip daddr 198.18.5.1 counter name forwarded\n\
             \t\tiifname \"up1\" ip saddr 198.18.5.2 ip daddr 198.18.5.1 th dport 53 counter name dns\n\
             \t\tiifname \"up1\" ip saddr 198.18.5.2 ip daddr 203.0.113.77 th dport 9 counter name peer\n\
             \t\tiifname \"up1\" ip saddr 198.18.5.2 ip daddr 198.18.5.9 th dport 9 counter name lan\n\
@@ -1692,6 +1774,35 @@ mod tests {
             })
         };
 
+        let forwarded = || -> u64 {
+            let listed = run(
+                "ip",
+                &[
+                    "netns",
+                    "exec",
+                    "tlgw",
+                    "nft",
+                    "list",
+                    "counter",
+                    "inet",
+                    "count",
+                    "forwarded",
+                ],
+            );
+            let words: Vec<&str> = listed.split_whitespace().collect();
+            let at = words.iter().position(|w| *w == "packets").unwrap();
+            words[at + 1].parse().unwrap()
+        };
+        // A container or VM that this host forwards for, without NAT, so that the gateway tells
+        // its packets from the host's own.
+        ip("link add f0 type veth peer name f1 netns tlfwd");
+        ip("link set f0 up");
+        ip("addr add 198.19.2.1/24 dev f0");
+        ip("-n tlfwd link set f1 up");
+        ip("-n tlfwd addr add 198.19.2.2/24 dev f1");
+        ip("-n tlfwd route add default via 198.19.2.1");
+        sysctl("ipv4/ip_forward", "1");
+
         // The TUN, held as the daemon holds it, and nobody reading it.
         let holder = spawn(&[
             "python3",
@@ -1700,8 +1811,11 @@ mod tests {
         ]);
         ip("link set tl52 up");
         ip("addr add 100.64.0.5/32 dev tl52");
-        sysctl("ipv4/conf/all/rp_filter", "1");
+        // Strict on the uplink only (the kernel takes the stricter of `all` and the device's),
+        // loose where the forwarded client comes in, so that its packets aren't dropped there.
+        sysctl("ipv4/conf/all/rp_filter", "0");
         sysctl("ipv4/conf/up0/rp_filter", "1");
+        sysctl("ipv4/conf/f0/rp_filter", "2");
         loosen("tl52").unwrap();
         // Found as the daemon finds them, from this namespace's /proc and /sys.
         let routes = std::fs::read_to_string("/proc/net/route").unwrap();
@@ -1835,6 +1949,29 @@ mod tests {
             "{refused:?} after {:?}",
             asked.elapsed()
         );
+        // Nor does the forwarded client's, to the router's resolver or anything else of it: the
+        // gateway's route is for the host's ARP, and the refusal is in the forward hook too.
+        let before = forwarded();
+        let sent = Command::new("ip")
+            .args(["netns", "exec", "tlfwd", "python3", "-c"])
+            .arg(
+                "import socket\n\
+                 for port in (53, 9):\n\
+                 \x20   u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n\
+                 \x20   for _ in range(5): u.sendto(b'q', ('198.18.5.1', port))\n\
+                 \x20   t = socket.socket(); t.settimeout(1)\n\
+                 \x20   try: t.connect(('198.18.5.1', port))\n\
+                 \x20   except OSError: pass\n\
+                 print('sent')",
+            )
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&sent.stdout), "sent\n", "{sent:?}");
+        assert_eq!(
+            forwarded(),
+            before,
+            "a forwarded client reached the gateway"
+        );
         // On and off, in the daemon's order, while the probes go on.
         let before = counted();
         let probing = std::thread::spawn(move || probes(8.0));
@@ -1876,18 +2013,81 @@ mod tests {
         let flushed = Instant::now();
         run("nft", &["flush", "ruleset"]);
         changes.next(settle).await.unwrap();
-        assert!(!marks_in_place().await.unwrap());
+        assert!(
+            !marks_in_place("tl52", std::slice::from_ref(&gateway))
+                .await
+                .unwrap()
+        );
         mark_connections("tl52", std::slice::from_ref(&gateway))
             .await
             .unwrap();
         let window = flushed.elapsed();
-        assert!(marks_in_place().await.unwrap());
+        assert!(
+            marks_in_place("tl52", std::slice::from_ref(&gateway))
+                .await
+                .unwrap()
+        );
         eprintln!("the marks were back {window:?} after the flush (settling {settle:?})");
         assert!(window < Duration::from_secs(2), "{window:?}");
         let before = counted();
         probes(1.0);
         assert_eq!(counted(), before, "leaked once the marks were back");
-        for ns in ["tlgw", "tlpeer"] {
+        // An emptied chain, or one rule less, is told of too, and seen.
+        for change in [
+            "flush chain inet taillightd_marks refusing_forwarded",
+            "delete chain inet taillightd_marks refusing_forwarded",
+        ] {
+            mark_connections("tl52", std::slice::from_ref(&gateway))
+                .await
+                .unwrap();
+            changes.next(settle).await.unwrap();
+            assert!(
+                marks_in_place("tl52", std::slice::from_ref(&gateway))
+                    .await
+                    .unwrap()
+            );
+            run("nft", &change.split(' ').collect::<Vec<_>>());
+            changes.next(settle).await.unwrap();
+            assert!(
+                !marks_in_place("tl52", std::slice::from_ref(&gateway))
+                    .await
+                    .unwrap(),
+                "{change}"
+            );
+        }
+        mark_connections("tl52", std::slice::from_ref(&gateway))
+            .await
+            .unwrap();
+        let listed = run(
+            "nft",
+            &["-a", "list", "chain", "inet", MARKS_TABLE, "leaving"],
+        );
+        let handle = listed
+            .lines()
+            .filter_map(|line| line.rsplit_once("# handle ").map(|(_, h)| h.trim()))
+            .next_back()
+            .unwrap()
+            .to_owned();
+        changes.next(settle).await.unwrap();
+        run(
+            "nft",
+            &[
+                "delete",
+                "rule",
+                "inet",
+                MARKS_TABLE,
+                "leaving",
+                "handle",
+                &handle,
+            ],
+        );
+        changes.next(settle).await.unwrap();
+        assert!(
+            !marks_in_place("tl52", std::slice::from_ref(&gateway))
+                .await
+                .unwrap()
+        );
+        for ns in ["tlgw", "tlpeer", "tlfwd"] {
             ip(&format!("netns del {ns}"));
         }
     }

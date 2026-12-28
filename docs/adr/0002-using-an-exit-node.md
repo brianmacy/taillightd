@@ -204,7 +204,8 @@ traffic to the LAN past the tunnel. So, for the gateway alone:
   host answers. The marks table's `refusing` chain refuses what the host's programs send there
   without the mark, by that uplink: a TCP reset, the rest an ICMP error at once, so that a query to a
   resolver on the router fails at once instead of waiting; answers to connections that came in have
-  the mark and pass. ARP doesn't pass that hook.
+  the mark and pass. ARP doesn't pass that hook. Table 52 routes forwarded traffic too, a
+  container's or a VM's, so the `refusing_forwarded` chain refuses the same in the forward hook.
 - In order: the refusal before the route when one is set, the route before the refusal when one is
   taken away; for another gateway or uplink, the new refusal, its route, then the old ones away. If
   the refusal can't be set, no gateway is routed, and the warning says that the tunnel may stall.
