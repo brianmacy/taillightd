@@ -97,3 +97,9 @@ if exit_rule || drop_link; then
     exit 1
 fi
 [[ ! -e /var/lib/taillightd && ! -e /usr/bin/taillightd ]]
+# Settings that taillightd can't read don't keep the package from being removed: it says so.
+sudo apt-get install -y "$DEB"
+echo "exit_node: [" | sudo tee /etc/taillightd/taillightd.yaml > /dev/null
+removed=$(sudo apt-get purge -y taillightd 2>&1) || { echo "$removed" >&2; exit 1; }
+grep -q "could not take away its exit node's rules" <<< "$removed"
+[[ ! -e /usr/bin/taillightd ]]
