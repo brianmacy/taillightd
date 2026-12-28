@@ -32,6 +32,10 @@
   send are taken, as many as Linux allows since it raised `UDP_MAX_SEGMENTS` from 64. (#17)
 - **Fixed:** a TCP packet with IPv6 extension headers no longer lets its flow's later segments,
   joined into one write, overtake it. (#17)
+- **Fixed:** SSH showed a check's message only to a session that opened while the login still
+  waited for it. One that opened later, after the check was done or when the client sent its
+  `-R` requests first, never saw it. The first session of the connection now shows it, once, as
+  Go's Tailscale SSH shows it in a banner.
 - SSH: port forwarding where the policy allows it (`ssh -L`, `-W` and `-R`), with sockets opened
   as the local user in a process of its own that has become the user; `-R` on loopback only. The
   client's environment variables that the rule's `acceptEnv` names are passed on, never the

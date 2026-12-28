@@ -268,6 +268,7 @@ async fn connection(
         channels: JoinSet::new(),
         forwarded: Arc::new(Semaphore::new(FORWARDED)),
         listening: HashMap::new(),
+        unshown: Unshown::default(),
     };
     let mut running = std::pin::pin!(async {
         // Not spawned: the connection ends with this.
@@ -372,6 +373,35 @@ struct Connection {
     forwarded: Arc<Semaphore>,
     /// The ports listened on for the client, by the address and port it asked for.
     listening: HashMap<(String, u32), tokio::task::AbortHandle>,
+    /// The last check's message, until a session has shown it.
+    unshown: Unshown,
+}
+
+/// A check's message that no session has shown yet. The login may be allowed before any session
+/// opens, as when the check is done elsewhere or quickly, or a client sends its `-R` requests
+/// first; the first session then shows it all the same, once for the connection, as Go's
+/// Tailscale SSH shows it in a banner before the login is done.
+#[derive(Clone, Default)]
+struct Unshown(Arc<std::sync::Mutex<Option<String>>>);
+
+impl Unshown {
+    fn set(&self, login: &Login) {
+        if let Login::Waiting(message) = login {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(message.clone());
+        }
+    }
+
+    fn take(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// `message` has been shown: unless a later check's has come since.
+    fn shown(&self, message: &str) {
+        let mut unshown = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if unshown.as_deref() == Some(message) {
+            *unshown = None;
+        }
+    }
 }
 
 impl Grant {
@@ -446,10 +476,12 @@ impl Handler for Connection {
             tracing::info!(%peer, ?user, reason, "SSH login refused");
             return Ok(Auth::reject());
         }
+        self.unshown.set(&first);
         self.login.send_replace(Some(first));
         let (login, settings) = (self.login.clone(), self.settings.clone());
+        let unshown = self.unshown.clone();
         self.channels.spawn(async move {
-            let reason = match follow(client, &login, &settings, peer, user).await {
+            let reason = match follow(client, &login, &unshown, &settings, peer, user).await {
                 Ok(reason) => reason,
                 Err(e) => format!("{e:#}"),
             };
@@ -476,6 +508,7 @@ impl Handler for Connection {
             id: channel.id(),
             handle: session.handle(),
             login: self.login.subscribe(),
+            unshown: self.unshown.clone(),
             settings: self.settings.clone(),
             peer: self.peer,
             own: self.own,
@@ -658,6 +691,7 @@ impl Handler for Connection {
 async fn follow(
     mut client: Client,
     login: &watch::Sender<Option<Login>>,
+    unshown: &Unshown,
     settings: &Settings,
     peer: IpAddr,
     user: String,
@@ -671,7 +705,9 @@ async fn follow(
             _ => {}
         }
         let next: Verdict = client.next().await?.context("taillightd has stopped")?;
-        login.send_replace(Some(next.into()));
+        let next = Login::from(next);
+        unshown.set(&next);
+        login.send_replace(Some(next));
     };
     tracing::info!(%peer, ?user, local_user = grant.local_user, "SSH login");
 
@@ -751,6 +787,7 @@ struct SessionTask {
     id: ChannelId,
     handle: Handle,
     login: watch::Receiver<Option<Login>>,
+    unshown: Unshown,
     settings: Arc<Settings>,
     peer: SocketAddr,
     own: SocketAddr,
@@ -882,11 +919,17 @@ impl SessionTask {
             let login = self.login.borrow_and_update().clone();
             match login {
                 Some(Login::Allowed(grant)) => {
+                    if let Some(check) = self.unshown.take() {
+                        say(out, &check, terminal).await?;
+                    }
                     say(out, &grant.message, terminal).await?;
                     return Ok(Ok(grant));
                 }
                 Some(Login::Refused(reason)) => return Ok(Err(reason)),
-                Some(Login::Waiting(message)) => say(out, &message, terminal).await?,
+                Some(Login::Waiting(message)) => {
+                    self.unshown.shown(&message);
+                    say(out, &message, terminal).await?;
+                }
                 None => {}
             }
             self.login.changed().await?;
@@ -1626,6 +1669,12 @@ mod tests {
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                         vec![yes]
                     }
+                    Request::Ssh { user, .. } if user == "late-mux" => vec![
+                        Verdict::Wait {
+                            message: "open https://example.com/a/4".into(),
+                        },
+                        yes.clone(),
+                    ],
                     Request::Ssh { user, .. } if user == "late" => vec![
                         Verdict::Wait {
                             message: "open https://example.com/a/1".into(),
@@ -1755,12 +1804,46 @@ mod tests {
         assert_eq!((ran.code, ran.out.as_str()), (255, ""), "{ran:?}");
         let ran = client.run(&[], "late", "id -un", "").await;
         assert_eq!(ran.out, "root\n", "{ran:?}");
+        assert!(ran.err.contains("https://example.com/a/1"), "{ran:?}");
         // `-R` while the login waits for its check: refused at once, so the session's message
         // shows and the session runs, instead of the connection hanging on the request.
         let options = ["-R", "127.0.0.1:0:127.0.0.1:9"];
         let ran = client.run(&options, "late-forwarder", "echo ran", "").await;
         assert_eq!(ran.out, "ran\n", "{ran:?}");
         assert!(ran.err.contains("https://example.com/a/3"), "{ran:?}");
+        // A check done before the first session opens, as through a connection that OpenSSH
+        // shares (`ControlMaster`): the first session shows its message all the same, and only
+        // the first.
+        let mux = dir.path().join("mux.sock");
+        let mux_option = format!("ControlPath={}", mux.display());
+        let mut master = Command::new("ssh")
+            .args(["-F", "none", "-o", "UserKnownHostsFile=/dev/null"])
+            .args(["-o", "StrictHostKeyChecking=no", "-o", "LogLevel=ERROR"])
+            .args(["-o", "BatchMode=yes", "-p", &port.to_string()])
+            .args(["-M", "-N", "-o", &mux_option, "late-mux@127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !mux.exists() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(mux.exists(), "the shared connection is up");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let options = ["-o", &mux_option];
+        let ran = client.run(&options, "late-mux", "echo ran", "").await;
+        assert_eq!(ran.out, "ran\n", "{ran:?}");
+        assert!(ran.err.contains("https://example.com/a/4"), "{ran:?}");
+        let ran = client.run(&options, "late-mux", "echo again", "").await;
+        assert_eq!(
+            (ran.out.as_str(), ran.err.as_str()),
+            ("again\n", ""),
+            "{ran:?}"
+        );
+        master.kill().await.unwrap();
 
         // A file transfer.
         let (from, to) = (dir.path().join("from"), dir.path().join("to"));
