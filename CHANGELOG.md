@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased (after 0.1.0)
+## 0.2.0 (2026-12-28)
+
+Known limits of this release:
+
+- After taillightd restarts, its clients' traffic stops for about 2.7 s, or about 7.5 s when a
+  client's first handshake with the restarted node is lost and the client waits for its own retry
+  5 s later. (#33)
+- With one client sending UDP one datagram at a time, the ping's p99 under load is 4.7 ms against
+  0.1.0's 2.0 (median of 7 rounds), at 1.5 Gbit/s against 1.7. That is the one case of the twelve
+  measured where 0.2.0 is more than 10 % worse.
+- All speeds were measured on one arm64 machine only. (#24)
 
 - Using an exit node: `exit_node: { use: <node> }` sends the machine's traffic through another
   node, by Go's table 52 and rules, with the node's own sockets past it by the mark `0x80000`.
@@ -67,7 +77,7 @@
 - **Changed:** only the first three `nameserver` lines of `resolv.conf` are asked, as glibc does;
   a fourth or later one used to be asked too.
 - Built on tailscale-rs `0.8.0+brianmacy.37`. Control sees the node's version as
-  `taillightd-0.1.0`, no longer as a bare number that it compared with Tailscale's releases and
+  `taillightd-0.2.0`, no longer as a bare number that it compared with Tailscale's releases and
   marked as without their security updates (brianmacy/tailscale-rs#58). `status` lists only the
   tailnet addresses that control has given, as a node may come without one of a family or without
   any (brianmacy/tailscale-rs#59), and shows a peer reached through a peer relay as `peer relay`
