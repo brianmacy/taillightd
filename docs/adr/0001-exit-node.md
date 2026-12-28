@@ -281,7 +281,16 @@ medians, then the range:
 - One client with GSO: 0.1.0 ran at 10.1 Gbit/s in 3 of 7 rounds and at about 8.2 in the others; q20
   ran at 7.9-8.1 in all 7. The median there is the slower mode for both.
 - Four clients sending one datagram a time: one round of q20 ran at 5.00 Gbit/s with a p99 of
-  340 ms; its other six were 7.33-7.66 and 19.1-38.0 ms. Not explained yet.
+  340 ms; its other six were 7.33-7.66 and 19.1-38.0 ms. Seen once: in 20 more rounds of that
+  case, with the queue's length, the drops and both nodes' CPU kept for each, the p99 was 19.4-67.6
+  ms and the slowest round 4.11 Gbit/s.
+- Where h17 differs from 0.1.0, step by step, 7 alternating rounds: 6ed7eb0 (nf_tables over
+  netlink) is 0.1.0 within its ranges in all three cases. 575d2d5 (UDP offload on the TUN) is the
+  step for one client's GSO download: 8.38 to 8.14 Gbit/s, p99 19.7 to 30.0 ms, and the exit
+  node's CPU 232 to 280 %, as it cuts the kernel's joined datagrams itself. Four clients one
+  datagram a send, and TCP with four clients, stay within each other's ranges at every step.
+- TCP with four clients, down, on q20 with `queue_ms` 0 and 5, 7 rounds each: 11.53 and 11.78
+  Gbit/s, p99 14.8 (12.3-21.2) and 14.2 (10.7-17.7) ms. The bound doesn't make its p99.
 - The UDP cases are overload (50-94 % lost), and their p99 spreads over a factor of two between
   rounds in all three builds.
 - Not measured: a slower machine, where the same time is fewer packets, and upload, whose queue is
