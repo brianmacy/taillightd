@@ -52,11 +52,13 @@ for n in json.load(sys.stdin):
   done
   $HS nodes approve-routes -i "$id" -r 0.0.0.0/0,::/0 > /dev/null
 }
+# A node whose program doesn't start ends the run: its rounds would measure nothing.
 start() { # node
   case $1 in
-    go) sh /bench/scripts/go-exit-up.sh > /dev/null 2>&1 ;;
-    *) TL_BIN=$(binary "$1") TL_CFG=$(settings "$1") sh /bench/scripts/rs-up.sh > /dev/null || exit 1 ;;
-  esac
+    go) sh "$HERE/go-exit-up.sh" > /dev/null 2>&1 ;;
+    *) TL_BIN=$(binary "$1") TL_CFG=$(settings "$1") sh "$HERE/rs-up.sh" > /dev/null ;;
+  esac || { echo "$(name "$1") did not start" >&2; exit 1; }
+  [ -n "$(pid "$1")" ] || { echo "$(name "$1") is not running after its start" >&2; exit 1; }
 }
 name() { echo "${1%%=*}"; }
 host() { case $1 in go) echo exit-go ;; *) echo exit-rs ;; esac; }
@@ -69,7 +71,7 @@ pid() {
   esac
 }
 stop() {
-  case $1 in go) sh /bench/scripts/stop.sh go-exit ;; *) sh /bench/scripts/stop.sh rs ;; esac
+  case $1 in go) sh "$HERE/stop.sh" go-exit ;; *) sh "$HERE/stop.sh" rs ;; esac
   n=0; while [ -n "$(pid "$1")" ] && [ $n -lt 50 ]; do sleep 0.2; n=$((n + 1)); done
 }
 ticks() { awk '{print $14 + $15}' /proc/$1/stat; }
