@@ -215,7 +215,8 @@ pub struct Peer {
     pub address: Option<IpAddr>,
     pub os: String,
     pub online: Option<bool>,
-    /// How it is reached: an address, or `relay` and the region. Nothing while it is idle.
+    /// How it is reached: an address, `relay` and the DERP region, or `peer relay` and the relay
+    /// server. Nothing while it is idle.
     pub path: Option<String>,
 }
 
@@ -385,7 +386,10 @@ impl Daemon {
         }
         if let Ok(Ok(node)) = node {
             let address = &node.tailnet_address;
-            status.addresses = vec![address.ipv4.addr().into(), address.ipv6.addr().into()];
+            // Control may send a node without an address of a family, or with none (#59).
+            let v4 = address.ipv4.map(|net| IpAddr::from(net.addr()));
+            let v6 = address.ipv6.map(|net| IpAddr::from(net.addr()));
+            status.addresses = v4.into_iter().chain(v6).collect();
             status.name = node.hostname.clone();
             status.tags = node.tags.clone();
             status.key_expires = node.node_key_expiry.map(|at| at.to_string());
@@ -408,7 +412,7 @@ impl Daemon {
                 .iter()
                 .map(|peer| Peer {
                     name: peer.hostname.clone(),
-                    address: Some(peer.tailnet_address.ipv4.addr().into()),
+                    address: peer.tailnet_address.ipv4.map(|net| net.addr().into()),
                     os: peer.os.clone(),
                     online: match peer.status {
                         NodeStatus::Unknown => None,
@@ -418,6 +422,7 @@ impl Daemon {
                     path: paths.get(&peer.node_key).map(|path| match path {
                         PeerPath::Direct(address) => address.to_string(),
                         PeerPath::Relay(region) => format!("relay {region}").trim_end().to_owned(),
+                        PeerPath::PeerRelay { server, .. } => format!("peer relay {server}"),
                     }),
                 })
                 .collect();
@@ -432,7 +437,7 @@ impl Daemon {
             .await
             .ok()?
             .ok()??;
-        Some(node.tailnet_address.ipv4.addr().into())
+        Some(node.tailnet_address.ipv4?.addr().into())
     }
 
     /// The rules' answer now. The outer `None` means that the node doesn't know the tailnet yet.
@@ -523,8 +528,13 @@ impl Daemon {
             let device = self.current_device().context("the node has stopped")?;
             let node = device.self_node().await?;
             let own = match peer {
-                IpAddr::V4(_) => node.tailnet_address.ipv4.addr().to_string(),
-                IpAddr::V6(_) => node.tailnet_address.ipv6.addr().to_string(),
+                IpAddr::V4(_) => node.tailnet_address.ipv4.map(|net| net.addr().to_string()),
+                IpAddr::V6(_) => node.tailnet_address.ipv6.map(|net| net.addr().to_string()),
+            };
+            let Some(own) = own else {
+                return Ok(Verdict::no(
+                    "this node has no tailnet address of the peer's family",
+                ));
             };
             let url = policy::expand(
                 &action.hold_and_delegate,

@@ -292,6 +292,19 @@ async fn stop(device: &Device) {
     }
 }
 
+/// What control and the tailnet's admins see of the node: taillightd and its version, which
+/// control shows as `taillightd-0.1.0` and doesn't take for a release of Tailscale's own client;
+/// no package says how it was installed, it doesn't update itself, and its keys are in a plain file.
+fn identify(ts: &mut tailscale::Config) {
+    ts.client_name = Some("taillightd".into());
+    ts.app_info = tailscale::AppInfo {
+        version: Some(env!("CARGO_PKG_VERSION").into()),
+        package: None,
+        allows_update: false,
+        state_encrypted: Some(false),
+    };
+}
+
 async fn start_device(
     config: &Config,
     name: String,
@@ -304,15 +317,7 @@ async fn start_device(
     // clients don't leave it for those few seconds. A new one offers nothing until it forwards.
     let restarting = config.key_file.exists();
     let mut ts = tailscale::Config::default_with_key_file(&config.key_file).await?;
-    ts.client_name = Some("taillightd".into());
-    // What control and the tailnet's admins see of it: no package says how it was installed, it
-    // doesn't update itself, and its keys are in a plain file.
-    ts.app_info = tailscale::AppInfo {
-        version: Some(env!("CARGO_PKG_VERSION").into()),
-        package: None,
-        allows_update: false,
-        state_encrypted: Some(false),
-    };
+    identify(&mut ts);
     ts.requested_hostname = Some(name);
     ts.requested_tags = config.tags.clone();
     // The chain of Tailnet Lock's updates, kept beside the keys: with it, the node checks peers'
@@ -1049,6 +1054,16 @@ async fn offer(device: &Device, routes: Vec<IpNet>, daemon: &Daemon) -> anyhow::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Control gets the node's version as taillightd's, such as `taillightd-0.1.0`: a bare number
+    /// it would compare with Tailscale's releases, and mark the node as without their updates.
+    #[test]
+    fn control_is_told_whose_version_it_is() {
+        let mut ts = tailscale::Config::default();
+        identify(&mut ts);
+        let version = ts_control::Config::from(&ts).format_version();
+        assert_eq!(version, format!("taillightd-{}", env!("CARGO_PKG_VERSION")));
+    }
 
     #[test]
     fn spans_only_when_debugging() {

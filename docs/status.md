@@ -26,7 +26,7 @@ it doesn't know. A field that the running daemon is too old to send has its empt
 | `ssh` | bool | Whether SSH is on (`ssh` in the settings). |
 | `held_down` | bool | Whether `taillightd down` holds back its routes. |
 | `tailnet_lock` | object or null | `null` while Tailnet Lock is off. Else `locked_out` (bool: this node isn't signed, so no client can use it), `problem` (string or null), `left_out` (array of peer names without a good signature). |
-| `peers` | array of objects | Each with `name`, `address` (its IPv4 tailnet address, or null), `os`, `online` (bool or null when unknown), and `path` (how it is reached now: an `address:port`, or `relay` and a region; null while idle). |
+| `peers` | array of objects | Each with `name`, `address` (its IPv4 tailnet address, or null), `os`, `online` (bool or null when unknown), and `path` (how it is reached now: an `address:port`, `relay` and a DERP region, or `peer relay` and the relay server's `address:port`; null while idle). |
 
 An example:
 

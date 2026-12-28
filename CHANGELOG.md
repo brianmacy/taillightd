@@ -24,3 +24,9 @@
   netlink-packet-netfilter; no `nft monitor` runs beside the daemon any more. (#27)
 - **Changed:** only the first three `nameserver` lines of `resolv.conf` are asked, as glibc does;
   a fourth or later one used to be asked too.
+- Built on tailscale-rs `0.8.0+brianmacy.37`. Control sees the node's version as
+  `taillightd-0.1.0`, no longer as a bare number that it compared with Tailscale's releases and
+  marked as without their security updates (brianmacy/tailscale-rs#58). `status` lists only the
+  tailnet addresses that control has given, as a node may come without one of a family or without
+  any (brianmacy/tailscale-rs#59), and shows a peer reached through a peer relay as `peer relay`
+  and the relay server.
