@@ -623,22 +623,30 @@ fn reload(
 /// stop under `when_gone: block` left. Settings that can't be read or changed don't keep `off`
 /// from that.
 async fn set_exit_node(path: &std::path::Path, node: Option<&str>) -> anyhow::Result<()> {
-    let changed = std::fs::read_to_string(path)
+    // Settings that can't be changed safely are left as they are, with what to write by hand.
+    let edited = std::fs::read_to_string(path)
         .with_context(|| format!("reading {}", path.display()))
         .and_then(|text| {
-            let changed = edit::exit_node_use(&text, node)
+            let edited = edit::exit_node_use(&text, node)
                 .with_context(|| format!("changing {}", path.display()))?;
-            if changed != text {
-                edit::replace(path, &changed)?;
+            if edited.text != text {
+                edit::replace(path, &edited.text)?;
             }
-            Ok(changed)
-        });
-    let config = match (changed, node) {
-        (Ok(text), _) => Config::parse(&text)?,
+            Ok(edited)
+        })
+        .with_context(|| format!("{} is unchanged: {}", path.display(), edit::by_hand(node)));
+    let config = match (edited, node) {
+        (Ok(edited), _) => {
+            for note in &edited.notes {
+                println!("{note}");
+            }
+            Config::parse(&edited.text)?
+        }
         (Err(e), Some(_)) => return Err(e),
+        // `off` still lets the machine out directly, if taillightd isn't running, and fails.
         (Err(e), None) => {
-            eprintln!("warning: {e:#}");
-            return exit_node_rules_off(path).await;
+            exit_node_rules_off(path).await?;
+            return Err(e);
         }
     };
     let what = match node {
@@ -666,25 +674,33 @@ async fn set_exit_node(path: &std::path::Path, node: Option<&str>) -> anyhow::Re
 
 /// `taillightd exit-node off --rules-only`, as the package does when it is removed: what a stop
 /// under `when_gone: block` left, taken away, with the settings as they are. Where they can't be
-/// read, from the default table, with taillightd's own marks.
+/// read, only what is recognizably taillightd's: its rules for the default table, the drop link
+/// and its marks' nftables table; the table's routes stay, unused.
 async fn exit_node_rules_off(path: &std::path::Path) -> anyhow::Result<()> {
     let run = std::path::Path::new(RUN_DIR);
-    let (table, own, _only) = match Config::load(path) {
-        Ok(config) => (
-            config.exit_node.table,
-            config.firewall == config::Firewall::Own,
-            only_instance(state_dir(&config), run)?.into(),
-        ),
-        Err(e) => {
-            let default = config::ExitNode::default().table;
-            eprintln!(
-                "warning: {e:#}: taking away what table {default} and taillightd's own marks hold"
-            );
-            // The state folder is in the settings: only the machine's lock is taken.
-            (default, true, vec![lock(run)?])
+    let e = match Config::load(path) {
+        Ok(config) => {
+            let _only = only_instance(state_dir(&config), run)?;
+            let own = config.firewall == config::Firewall::Own;
+            return exit_node_off(config.exit_node.table, own).await;
         }
+        Err(e) => e,
     };
-    exit_node_off(table, own).await
+    let table = config::ExitNode::default().table;
+    eprintln!(
+        "warning: {e:#}: taking away only what is taillightd's own: its rules for table {table}, its drop link {} and its nftables table {}",
+        exit_use::DROP_LINK,
+        exit_use::MARKS_TABLE
+    );
+    // The state folder is in the settings: only the machine's lock is taken.
+    let _run = lock(run)?;
+    let was = exit_use::remove_ours(table).await?;
+    exit_use::unmark_connections().await?;
+    match was {
+        true => println!("this machine goes out directly again"),
+        false => println!("nothing to take away: this machine already goes out directly"),
+    }
+    Ok(())
 }
 
 /// `taillightd exit-node off`: what a stop under `when_gone: block` left, taken away.
@@ -1936,12 +1952,26 @@ while True:
         gets_out();
         let now = Config::load(&settings).unwrap().exit_node;
         assert!(now.use_node.is_none() && !now.offer, "{now:?}");
-        // As the package's removal does, with settings that can't be read: from table 52.
+        // As the package's removal does, with settings that can't be read: only what is
+        // recognizably taillightd's goes, not a route of somebody else's in table 52.
         assert!(block_early(&config).await.unwrap(), "blocked again");
+        ip("route add blackhole 192.0.2.77/32 table 52");
         assert!(std::net::TcpStream::connect_timeout(&to, Duration::from_secs(3)).is_err());
         std::fs::write(&settings, "exit_node: [\n").unwrap();
         exit_node_rules_off(&settings).await.unwrap();
         gets_out();
+        let left = Command::new("ip")
+            .args(["route", "show", "table", "52"])
+            .output()
+            .unwrap();
+        let left = String::from_utf8_lossy(&left.stdout);
+        assert!(left.contains("192.0.2.77"), "{left}");
+        assert!(!crate::tun::has_link(exit_use::DROP_LINK));
+        let marks = Command::new("nft")
+            .args(["list", "table", "inet", exit_use::MARKS_TABLE])
+            .status()
+            .unwrap();
+        assert!(!marks.success(), "the marks table stayed");
         assert_eq!(
             std::fs::read_to_string(&settings).unwrap(),
             "exit_node: [\n"

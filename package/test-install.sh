@@ -97,10 +97,37 @@ if exit_rule || drop_link; then
     exit 1
 fi
 [[ ! -e /var/lib/taillightd && ! -e /usr/bin/taillightd ]]
+# Removing the package keeps the settings, a conffile, as they are: a reinstall uses the same exit
+# node again. Nobody signs in, so the boot step's rules show that it does.
+sudo apt-get install -y "$DEB"
+# The running node offers itself: it follows only after a restart, and the command says so.
+if sudo taillightd exit-node use egress-2 2>&1 | tee /tmp/use; then
+    echo "a node that offers itself was said to use an exit node at once" >&2
+    exit 1
+fi
+grep -q "no longer offers itself" /tmp/use
+grep -q "once it starts again" /tmp/use
+sudo systemctl restart taillightd
+sudo apt-get remove -y taillightd
+if exit_rule; then
+    echo "removing the package left the exit node's rules" >&2
+    exit 1
+fi
+grep -q 'use: "egress-2"' /etc/taillightd/taillightd.yaml
+sudo apt-get install -y "$DEB"
+grep -q 'use: "egress-2"' /etc/taillightd/taillightd.yaml
+sudo systemctl start taillightd-block.service
+exit_rule
+sudo taillightd status | grep -q egress-2
+sudo apt-get purge -y taillightd
+if exit_rule; then
+    echo "purging the package left the exit node's rules" >&2
+    exit 1
+fi
 # Settings that taillightd can't read don't keep the package from being removed: it takes away
-# what table 52 and its own marks hold, and says so.
+# what is recognizably its own, and says so.
 sudo apt-get install -y "$DEB"
 echo "exit_node: [" | sudo tee /etc/taillightd/taillightd.yaml > /dev/null
 removed=$(sudo apt-get purge -y taillightd 2>&1) || { echo "$removed" >&2; exit 1; }
-grep -q "taking away what table 52 and taillightd's own marks hold" <<< "$removed"
+grep -q "taking away only what is taillightd's own" <<< "$removed"
 [[ ! -e /usr/bin/taillightd ]]

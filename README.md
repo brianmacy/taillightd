@@ -204,10 +204,14 @@ leaves. At boot `taillightd-block.service` (pulled in by `taillightd.service`; o
 it, the machine goes out directly until taillightd starts. If that can't be done, the log and `status`
 say the machine goes out directly though it shouldn't.
 `sudo taillightd exit-node use egress-2` and `sudo taillightd exit-node off` change `use` in the settings,
-keeping their comments, and a running taillightd follows at once; `off` writes `offer: false` too, so the
-machine is then only in the tailnet. With taillightd stopped, `off` also lets the machine out directly
-again and takes that link away; `exit-node off --rules-only` does only that, leaving the settings as they
-are, also when they can't be read (then from table 52), as removing the package does. With `direct`, the machine goes out
+keeping their comments, order, owner and mode, and a running taillightd follows at once; if it can't, the
+command fails and says why. `use` turns a written `offer: true` into `false`; `off` writes `offer: false`
+where `offer` isn't written, so that the machine doesn't start offering itself, and leaves a written one;
+both say so. Settings they can't change safely (`exit_node: { ... }`) stay as they are, and the command
+says what to write by hand. With taillightd stopped, `off` also lets the machine out directly again and
+takes that link away; `exit-node off --rules-only` does only that, leaving the settings as they are, as
+removing the package does (only `purge` takes the settings away). Where it can't read them, it takes away
+only what is recognizably its own: its rules for table 52, the drop link and its nftables table. With `direct`, the machine goes out
 directly while the node is gone, and when taillightd stops. `status` says which node it uses and whether
 it is there. `systemctl reload taillightd` reads `use`, `allow_lan` and `when_gone` again, also starting or
 stopping to use one; to offer itself instead, or another `table`, taillightd starts again. The node's own names are looked up with the uplink's resolvers

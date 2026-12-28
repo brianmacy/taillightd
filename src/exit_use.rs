@@ -337,6 +337,26 @@ mod linux {
 
     /// Takes the rules and the table away: the host's traffic goes by the main table again.
     pub async fn remove(table: u32) -> anyhow::Result<()> {
+        remove_rules(table).await?;
+        for route in routes_of(table).await? {
+            delete(&route, table).await?;
+        }
+        crate::tun::remove_persistent(DROP_LINK).context("taking the drop link away")?;
+        Ok(())
+    }
+
+    /// Takes away only what is recognizably taillightd's, for settings that can't be read: its
+    /// rules for `table`, exactly as it writes them, and the drop link with its routes. Other
+    /// routes in `table` stay, unused once no rule looks it up. Whether there was anything.
+    pub async fn remove_ours(table: u32) -> anyhow::Result<bool> {
+        let rules = in_place(table).await?;
+        remove_rules(table).await?;
+        let link = crate::tun::has_link(DROP_LINK);
+        crate::tun::remove_persistent(DROP_LINK).context("taking the drop link away")?;
+        Ok(rules || link)
+    }
+
+    async fn remove_rules(table: u32) -> anyhow::Result<()> {
         for family in ["-4", "-6"] {
             let have = rules_of(family).await?;
             for (pref, rule) in rules(table) {
@@ -348,10 +368,6 @@ mod linux {
                 }
             }
         }
-        for route in routes_of(table).await? {
-            delete(&route, table).await?;
-        }
-        crate::tun::remove_persistent(DROP_LINK).context("taking the drop link away")?;
         Ok(())
     }
 

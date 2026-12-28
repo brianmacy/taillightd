@@ -245,7 +245,10 @@ Limits, which `status` and the log state with the sysctl that lifts them,
   written) and, with taillightd stopped, removes the rules, table 52, the drop link and the marks'
   chains; a running taillightd does that itself. The next start with `exit_node.use` set puts them
   back. Removing the package runs `exit-node off --rules-only` (`prerm`), which leaves the
-  settings, a conffile, as they are, and works also when they can't be read.
+  settings, a conffile, as they are, so a reinstall uses the same node. Where it can't read them,
+  it takes away only what is recognizably taillightd's (its rules at their priorities for table
+  52, the drop link, its marks' nftables table), not routes someone else may have put in table
+  52, which no rule looks up once those are gone; its exit code says whether that worked.
 - With `direct`, a stop removes everything at once, as the firewall's table is removed now.
 
 **From the start, before the device.** After a reboot nothing of the last run is left, and the
@@ -302,7 +305,10 @@ exit_node:
   out directly. A node that doesn't offer itself has its sockets marked from the start for that,
   as Go's always are. Offering instead, or another table, still needs a restart; a reload says so
   in the log, and the command fails with it. The commands change only `exit_node.use` (and
-  `offer: false`) in the YAML, line by line, keeping comments; a `{ ... }` flow form is refused.
+  `offer`) in the YAML, line by line, keeping comments and order, and write it beside the old
+  file and rename it, with its owner and mode. `off` writes `offer: false` only where `offer`
+  isn't written; `use` turns `offer: true` into `false`; both say so. A `{ ... }` flow form is
+  left as it is, with what to write by hand.
   `taillightd status` shows the choice, its state, `allow_lan` and `when_gone`.
 
 ### 7. Containers and VMs that this host forwards for
