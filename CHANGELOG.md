@@ -24,9 +24,11 @@
   uplink check to end; `status` asks the node's sources at once, so a slow node holds it up 2 s,
   not up to 12 s. A DNS query reads UDP answers into 4 KiB, as Go does, and asks over TCP for a
   longer one. (#25)
-- UDP offload on the TUN device (Linux 6.2 and later): UDP that the kernel hands over joined,
-  as QUIC sends it, is cut here, and a flow's datagrams of one size are joined for the kernel.
-  The `forwarding` log line says whether the kernel offloads UDP. Up to 128 datagrams of one
+- UDP offload on the TUN device (Linux 6.2 and later), for writes: a flow's datagrams of one
+  size are joined for the kernel, for 2.4 times 0.1.0's upload with GSO and four clients. What
+  comes from the internet is handed over one datagram at a time, as before: with USO that way too,
+  a download cost a fifth more CPU and half again the ping (ADR 0001). The `forwarding` log line
+  says whether the kernel takes joined UDP. Up to 128 datagrams of one
   send are taken, as many as Linux allows since it raised `UDP_MAX_SEGMENTS` from 64. (#17)
 - **Fixed:** a TCP packet with IPv6 extension headers no longer lets its flow's later segments,
   joined into one write, overtake it. (#17)

@@ -106,8 +106,8 @@ pub struct Tun {
     fd: AsyncFd<File>,
     /// Whether a virtio-net header goes before each packet, and the kernel offloads.
     offload: bool,
-    /// Whether the kernel offloads UDP too (Linux 6.2 and later): it hands over and takes UDP
-    /// datagrams of a flow joined into one packet.
+    /// Whether the kernel takes UDP datagrams of a flow joined into one packet (Linux 6.2 and
+    /// later). It hands them over one by one, as USO isn't asked for that way.
     udp: bool,
 }
 
@@ -202,9 +202,12 @@ impl Tun {
             let set = |features: libc::c_uint| unsafe {
                 libc::ioctl(file.as_raw_fd(), TUNSETOFFLOAD as _, features)
             };
-            // A kernel before 6.2 refuses features that it doesn't know (EINVAL).
+            // A kernel before 6.2 refuses features that it doesn't know (EINVAL); one that knows
+            // USO takes a flow's UDP datagrams joined into one write. USO isn't kept for what the
+            // kernel hands over: cutting its joined datagrams here cost a fifth more CPU and half
+            // again the ping for a download, and won nothing (ADR 0001).
             udp = set(tcp | TUN_F_USO4 | TUN_F_USO6) == 0;
-            if !udp && set(tcp) < 0 {
+            if set(tcp) < 0 {
                 // The header stays with this fd; closing it takes the interface away too.
                 return Err(io::Error::last_os_error()).context("TUNSETOFFLOAD");
             }
@@ -219,7 +222,7 @@ impl Tun {
         self.offload
     }
 
-    /// Whether the kernel offloads UDP too.
+    /// Whether the kernel takes joined UDP datagrams.
     pub fn udp_offload(&self) -> bool {
         self.udp
     }
@@ -919,8 +922,9 @@ mod tests {
     }
 
     /// UDP sent in one go with `UDP_SEGMENT`, as QUIC sends it, crosses two TUN devices with
-    /// offload, over IPv4 and IPv6: where the kernel offloads UDP it hands the datagrams over
-    /// joined, they are cut, joined again for the far end, and arrive as they were sent. So do as
+    /// offload, over IPv4 and IPv6: the kernel hands the datagrams over one by one, as USO isn't
+    /// asked for that way; where it takes UDP joined, they are joined for the far end, and arrive
+    /// as they were sent. So do as
     /// many small datagrams in one send as the kernel takes: 128, or 64 before Linux raised
     /// `UDP_MAX_SEGMENTS`.
     #[test]
@@ -984,6 +988,32 @@ mod tests {
             .map(|n| n.parse::<u32>().unwrap_or(0));
         let version = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
         assert_eq!(udp, version >= (6, 2), "UDP offload on {release}");
+        // It was asked for TCP's offloads and the checksum, and not for UDP's.
+        let features = std::process::Command::new("ethtool")
+            .args(["-k", "tla"])
+            .output()
+            .expect("ethtool");
+        assert!(features.status.success(), "ethtool: {features:?}");
+        let features = String::from_utf8_lossy(&features.stdout);
+        let feature = |name: &str| {
+            let line = features.lines().find(|l| l.trim_start().starts_with(name));
+            line.unwrap_or_else(|| panic!("no {name} in {features}"))
+                .split(':')
+                .nth(1)
+                .unwrap_or_default()
+                .trim()
+                .starts_with("on")
+        };
+        let wanted = [
+            ("tx-checksumming:", true),
+            ("tx-tcp-segmentation:", true),
+            ("tx-tcp6-segmentation:", true),
+            ("tx-tcp-ecn-segmentation:", true),
+            ("tx-udp-segmentation:", false),
+        ];
+        for (name, on) in wanted {
+            assert_eq!(feature(name), on, "{name} in {features}");
+        }
         let counters = Arc::new(OffloadCounters::default());
         let wires = [
             rt.spawn(wire(here.clone(), there.clone(), counters.clone())),
@@ -1037,7 +1067,8 @@ mod tests {
         let (cut, joined) = (counters.cut.load(Relaxed), counters.joined.load(Relaxed));
         println!("UDP offload {udp}: {cut} cut, {joined} joined");
         assert_eq!(counters.dropped.load(Relaxed), 0);
-        assert_eq!(cut > 0, udp, "{cut} cut");
+        // The kernel hands the datagrams over one by one, and takes them joined.
+        assert_eq!(cut, 0, "{cut} cut");
         assert_eq!(joined > 0, udp, "{joined} joined");
     }
 

@@ -289,6 +289,22 @@ medians, then the range:
   step for one client's GSO download: 8.38 to 8.14 Gbit/s, p99 19.7 to 30.0 ms, and the exit
   node's CPU 232 to 280 %, as it cuts the kernel's joined datagrams itself. Four clients one
   datagram a send, and TCP with four clients, stay within each other's ranges at every step.
+- So USO is asked of the TUN device for writes only (2026-12-28): the kernel takes a flow's
+  datagrams joined, which is the upload's gain, and hands what comes from the internet over one
+  datagram at a time, as 0.1.0 had it. Writes need no feature on the device; asking for USO only
+  tells the kernel that it may join what it hands over. q20 against that change (x1), 7
+  alternating rounds, Gbit/s, p99 ms, exit node CPU:
+
+  | Case | q20 | USO for writes only |
+  |---|---|---|
+  | UDP GSO, 1 client, down | 7.73 (6.61-8.83), 24.8 (21.6-52.7), 275 % | 8.22 (7.25-9.80), 22.1 (18.5-42.7), 230 % |
+  | UDP one a send, 4 clients, down | 6.80 (4.68-7.39), 33.6 (18.1-86.0) | 7.16 (6.25-7.55), 22.0 (18.7-43.3) |
+  | UDP GSO, 4 clients, up | 3.62 (2.68-3.82), 66.9 (55.7-161) | 3.71 (3.53-3.85), 68.1 (65.0-246) |
+  | UDP one a send, 4 clients, up | 2.87 (2.18-3.17), 40.9 (25.6-63.1) | 3.03 (2.82-3.15), 38.4 (31.2-46.9) |
+
+  The upload keeps what the offload won over 0.1.0 (1.54 Gbit/s with GSO and four clients), and
+  the download is back to 0.1.0's CPU. The kernel would still hand joined datagrams over only to a
+  device that asked for USO; the code that cuts them stays, for TCP's and for a kernel that does.
 - TCP with four clients, down, on q20 with `queue_ms` 0 and 5, 7 rounds each: 11.53 and 11.78
   Gbit/s, p99 14.8 (12.3-21.2) and 14.2 (10.7-17.7) ms. The bound doesn't make its p99.
 - The UDP cases are overload (50-94 % lost), and their p99 spreads over a factor of two between
@@ -553,7 +569,7 @@ paths direct. Five rounds, taking turns with Go's exit node; medians, and in bra
 | 2b | Changing the offered routes while running | withdrawing the exit routes when the uplink fails | **built**: branch `runtime-routes` (5af80ca, on `advertise-routes`), `Device::set_advertised_routes`; the routes are shared with the control actor, so a withdrawal outlives reconnects; test in `ts_runtime` |
 | 3 | Peer API with DoH at `/dns-query`, `Hostinfo.Services` (`peerapi4`, `peerapi6`, `peerapi-dns-proxy`), the filter letting peer-API traffic through, and a filter query for Go's access check (`CheckTCP(peer, 0.0.0.0, 53)`) | **Go clients' DNS.** From reading Go: a client whose exit node reports capability ≥ 26 sends all DNS to that node's DoH URL (`exitNodeCanProxyDNS`). Without a peer API that URL is broken. Taillight sends plain DNS through the exit node, which works now | **built**: fork branch `peerapi-dns-19` (on `.19`, `runtime-routes-19` and ts-app's `peerapi-taildrop`, whose `Device::set_peerapi_port` sets the port): the `peerapi-dns-proxy` service, the exemption (new TCP connections to the node's own addresses at that port only) and `Device::allows_tcp`; tests in `ts_control`, `ts_dataplane` and an end-to-end `ts_runtime` test (a peer whose rules open only port 53 reaches the peer API and nothing else). The DoH server is in taillightd (`src/doh.rs`). Measured with Go's client (second pass) |
 | 4 | Recovery after the exit node restarts | the restart pause | **built**: fork branch `unknown-session-handshake` (11a85de, off `.19`), not in Go: when a known peer keeps sending for a session the node lost, the node starts a handshake with it after 250 ms, at most once per peer every 5 s. taillightd also keeps a fixed `udp_port`. Gap with both: 2.1–2.9 s in 12 of 13 runs, 7.3 s in one (third and fourth pass). For clients on the same LAN, the fork's `disco-introductions` (for `.21`) learns their addresses from disco pings (fifth pass). Left: the 2 s start, for which the TUN and table could come up before control answers |
-| 5 | Throughput (a third of Go's) | busy exit nodes | **built**: segmentation offload on the TUN device in taillightd (sixth pass, #17), batched UDP with GSO/GRO, crypto on several cores and receivers by flow in the fork (`.34`): faster than Go in every case, with less CPU and no drops (eighth pass). UDP offload on the TUN device too, from Linux 6.2 (after 0.1.0, not measured yet). Left: at full load with four clients the ping's tail is 1-5 ms longer than Go's |
+| 5 | Throughput (a third of Go's) | busy exit nodes | **built**: segmentation offload on the TUN device in taillightd (sixth pass, #17), batched UDP with GSO/GRO, crypto on several cores and receivers by flow in the fork (`.34`): faster than Go in every case, with less CPU and no drops (eighth pass). UDP offload on the TUN device too, for writes, from Linux 6.2 (after 0.1.0): 2.4 times 0.1.0's upload with GSO. Left: at full load with four clients the ping's tail is 1-5 ms longer than Go's |
 | 6 | The node's runtime does not end on its own after `Device::shutdown` | clean restarts | worked around with `shutdown_timeout`; upstream PR 470 ("don't panic on runtime shutdown") is related; look at it in the fork |
 | 7 | The host's LANs were read once at start | guest Wi-Fi on hosts whose addresses change | **built**: followed as the kernel reports each change of addresses and links, and the table is replaced when they changed |
 | 9 | The peer API's DNS answered every name; Go refuses names in the netmap's `DNS.ExitNodeFilteredSet` | Go parity | **built**: fork branch `exit-dns-filter` (aa1508e, on `peerapi-dns`): `StateUpdate::exit_node_filtered_set` and `Device::exit_node_dns_allows` (Go's matching: exact names, dot-prefixed suffixes, everything refused before the first netmap); taillightd answers a filtered name with `REFUSED` and the question, as Go. Tests in `ts_control`, `ts_runtime` (end to end through a node) and `src/doh.rs`. Not done: Go also lets the node's own untagged user in without the rule check; an exit node is normally tagged |
