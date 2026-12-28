@@ -203,15 +203,23 @@ leaves. At boot `taillightd-block.service` (pulled in by `taillightd.service`; o
 `rc-update add taillightd-block boot`) holds the rest back from before the network comes up; without
 it, the machine goes out directly until taillightd starts. If that can't be done, the log and `status`
 say the machine goes out directly though it shouldn't.
-`sudo taillightd exit-node off`, with taillightd stopped, lets the machine out directly again and takes
-that link away; removing the package does it too. With `direct`, the machine goes out
+`sudo taillightd exit-node use egress-2` and `sudo taillightd exit-node off` change `use` in the settings,
+keeping their comments, and a running taillightd follows at once; `off` writes `offer: false` too, so the
+machine is then only in the tailnet. With taillightd stopped, `off` also lets the machine out directly
+again and takes that link away; `exit-node off --rules-only` does only that, leaving the settings as they
+are, also when they can't be read (then from table 52), as removing the package does. With `direct`, the machine goes out
 directly while the node is gone, and when taillightd stops. `status` says which node it uses and whether
-it is there. `systemctl reload taillightd` reads `use`, `allow_lan` and `when_gone` again; starting or
-stopping to use one takes a restart. The node's own names are looked up with the uplink's resolvers
+it is there. `systemctl reload taillightd` reads `use`, `allow_lan` and `when_gone` again, also starting or
+stopping to use one; to offer itself instead, or another `table`, taillightd starts again. The node's own names are looked up with the uplink's resolvers
 (systemd-resolved's own ones, past its stub), and the last addresses found are kept for when none answers.
-DNS for the rest of the machine is left as it is: resolvers on the machine's own networks (a home
-router) need `allow_lan`, or they go into the tunnel, where the exit node doesn't let them through; the log
-warns of that at start.
+With systemd-resolved, the rest of the machine's names are looked up through the exit node, with
+`exit_node.resolvers` (Quad9 unless given) and the routing domain `~.` on the TUN's link. The one
+exception: names in a domain that another link names itself, such as a LAN's `lan` or `home.arpa` from
+its DHCP, go to that link's resolvers, which with `allow_lan` are reached directly. If another link has
+`~.` too, the log warns, as names then go both ways. Without systemd-resolved, or with `resolvers: []`, DNS
+is left as it is: resolvers on the machine's own networks (a home router) need `allow_lan`, or they go into
+the tunnel, where the exit node doesn't let them through, and with `allow_lan` they answer past the exit
+node; the log warns of either.
 
 With `firewall: external`, the host's firewall has to keep those connections' marks itself
 ([docs/firewall.md](docs/firewall.md)): say so with `external_marks: true`. Not tested on a real tailnet yet.

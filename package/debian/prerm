@@ -5,10 +5,11 @@ if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
 fi
 # A node that used an exit node with `when_gone: block` leaves the machine going nowhere but
 # through it when it stops: once taillightd is gone, nothing would let it out again.
-# Settings it can't read must not keep the package from going: it goes, with a warning. What it
+# `--rules-only` leaves the settings, a conffile, as they are. Where it can't read them, it takes
+# away what the default table holds; if even that fails, the package goes, with a warning. What it
 # left is in the kernel only, and with the package gone nothing puts it back at the next boot.
 if [ "$1" = remove ] && [ -f /etc/taillightd/taillightd.yaml ]; then
-    if ! /usr/bin/taillightd exit-node off /etc/taillightd/taillightd.yaml; then
+    if ! /usr/bin/taillightd exit-node off --rules-only /etc/taillightd/taillightd.yaml; then
         echo "Warning: taillightd could not take away its exit node's rules (above). If this machine" >&2
         echo "used an exit node with \`when_gone: block\`, it may reach nothing until it restarts." >&2
     fi

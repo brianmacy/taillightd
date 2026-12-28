@@ -51,6 +51,8 @@ pub enum Request {
     Down,
     /// Offers the routes again. Answered with the [`Status`].
     Up,
+    /// Reads the settings again, as SIGHUP does: answered with [`Reloaded`].
+    Reload,
     /// May this device log in as this user? The answer is [`Verdict`]s up to a final one.
     Ssh {
         peer: IpAddr,
@@ -71,6 +73,23 @@ pub enum Request {
         #[serde(default)]
         keep_alive: bool,
     },
+}
+
+/// What came of a [`Request::Reload`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reloaded {
+    /// Whether taillightd does as the settings say now.
+    pub followed: bool,
+    pub message: String,
+}
+
+impl Reloaded {
+    pub fn new(followed: bool, message: impl Into<String>) -> Self {
+        Self {
+            followed,
+            message: message.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -360,6 +379,11 @@ pub struct Daemon {
     told: watch::Sender<Option<bool>>,
     /// Rounds of the uplink watcher: while they come, the daemon makes progress.
     rounds: std::sync::atomic::AtomicU64,
+    /// [`Request::Reload`]s, each with where its answer goes, for the task that reads the settings
+    /// again; it takes the receiver.
+    reloads: tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<Reloaded>>,
+    reload_requests:
+        Mutex<Option<tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<Reloaded>>>>,
 }
 
 #[derive(Default)]
@@ -374,6 +398,7 @@ struct Now {
 
 impl Daemon {
     pub fn new(config: &Config, name: String) -> Self {
+        let (reloads, reload_requests) = tokio::sync::mpsc::channel(4);
         Self {
             started: Instant::now(),
             name,
@@ -384,7 +409,32 @@ impl Daemon {
             held: watch::Sender::new(false),
             told: watch::Sender::new(None),
             rounds: Default::default(),
+            reloads,
+            reload_requests: Mutex::new(Some(reload_requests)),
         }
+    }
+
+    /// The [`Request::Reload`]s, for the one task that answers them; `None` after the first call.
+    pub fn reload_requests(
+        &self,
+    ) -> Option<tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<Reloaded>>> {
+        self.reload_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    async fn reload(&self) -> Reloaded {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        if self.reloads.send(answer).await.is_err() {
+            return Reloaded::new(false, "taillightd is stopping");
+        }
+        answered.await.unwrap_or_else(|_| {
+            Reloaded::new(
+                false,
+                "taillightd stopped before it read its settings again",
+            )
+        })
     }
 
     /// One more round of the uplink watcher.
@@ -465,6 +515,11 @@ impl Daemon {
     /// How the exit node that this host uses is.
     pub fn using(&self, using: Using) {
         self.change(|now| now.using = Some(using));
+    }
+
+    /// This host uses no exit node any more.
+    pub fn not_using(&self) {
+        self.change(|now| now.using = None);
     }
 
     fn current_device(&self) -> Option<Arc<Device>> {
@@ -860,6 +915,7 @@ async fn answer(conn: UnixStream, daemon: &Daemon) -> anyhow::Result<()> {
                 send(&mut out, &verdict).await
             }
             Request::Device { peer } => send(&mut out, &daemon.device_of(peer).await).await,
+            Request::Reload => send(&mut out, &daemon.reload().await).await,
             Request::SshWatch {
                 peer,
                 user,
@@ -932,6 +988,23 @@ impl Client {
             None => Ok(None),
         }
     }
+}
+
+/// Asks the daemon to read its settings again, as [`Request::Reload`]: what came of it.
+pub async fn reload(socket: &Path) -> anyhow::Result<Reloaded> {
+    let mut client = Client::ask(socket, &Request::Reload).await?;
+    let answer = timeout(ANSWER * 5, client.next()).await;
+    answer
+        .context("taillightd does not answer")??
+        .context("taillightd has just stopped")
+}
+
+/// Whether a daemon answers at `socket`.
+pub fn runs(socket: &Path) -> bool {
+    !matches!(
+        std::os::unix::net::UnixStream::connect(socket),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)
+    )
 }
 
 /// The device that has `peer`, as [`Request::Device`]; `None` also when the daemon can't say.

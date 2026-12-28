@@ -72,6 +72,9 @@ pub struct ExitNode {
     pub table: u32,
     /// With `firewall: external`: the host's firewall marks connections as ADR 0002 says.
     pub external_marks: bool,
+    /// With systemd-resolved, the resolvers that the machine's names are looked up with, through
+    /// the exit node; none leaves the machine's DNS as it is.
+    pub resolvers: Vec<std::net::IpAddr>,
     /// Given as the old `exit_node: true` or `false`, which means `offer` until 1.0.
     pub old_form: bool,
 }
@@ -85,10 +88,17 @@ impl Default for ExitNode {
             when_gone: WhenGone::Block,
             table: 52,
             external_marks: false,
+            resolvers: QUAD9
+                .iter()
+                .map(|ip| ip.parse().expect("an address"))
+                .collect(),
             old_form: false,
         }
     }
 }
+
+/// Quad9's resolvers, the default `exit_node.resolvers`.
+const QUAD9: [&str; 4] = ["9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"];
 
 /// What happens to the host's traffic while the exit node it uses is gone.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -116,6 +126,8 @@ struct ExitNodeTable {
     table: Option<u32>,
     #[serde(default)]
     external_marks: bool,
+    #[serde(default)]
+    resolvers: Option<Vec<std::net::IpAddr>>,
 }
 
 impl ExitNode {
@@ -142,6 +154,7 @@ impl ExitNode {
                     when_gone: table.when_gone,
                     table: table.table.unwrap_or(52),
                     external_marks: table.external_marks,
+                    resolvers: table.resolvers.unwrap_or_else(|| Self::default().resolvers),
                     old_form: false,
                 }
             }
@@ -555,7 +568,13 @@ impl Config {
                  as docs/adr/0002-using-an-exit-node.md says, and `exit_node.external_marks: true`"
             );
         }
-        if !exit_node.offer && exit_node.use_node.is_none() && self.advertise_routes.is_empty() {
+        // `exit_node: { offer: false }` with nothing else is a machine that is only in the tailnet,
+        // as `taillightd exit-node off` leaves one; the old `exit_node: false` says nothing of that.
+        if exit_node.old_form
+            && !exit_node.offer
+            && exit_node.use_node.is_none()
+            && self.advertise_routes.is_empty()
+        {
             bail!("nothing to do: set `exit_node.offer`, `exit_node.use` or `advertise_routes`");
         }
         Ok(())
@@ -697,6 +716,8 @@ mod tests {
         assert!(old.offer && old.old_form && old.use_node.is_none());
         let routes = with("exit_node: false\n").map(|_| ());
         assert!(routes.is_err(), "nothing to do");
+        let only_in_the_tailnet = with("exit_node:\n  offer: false\n").unwrap();
+        assert!(!only_in_the_tailnet.offer && only_in_the_tailnet.use_node.is_none());
         let using = with("exit_node:\n  use: egress-2\n  allow_lan: true\n").unwrap();
         assert_eq!(
             using,
@@ -740,7 +761,6 @@ mod tests {
             ("name: taillight0", "name: tl 0"),
             ("name: taillight0", "name: .."),
             ("name: taillight0", "name: default"),
-            ("  offer: true", "  offer: false"),
             ("  # use: egress-2", "  use: egress-2"),
             ("  offer: true", "  offer: false\n  use: auto"),
             (

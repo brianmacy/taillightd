@@ -24,7 +24,8 @@ What exists:
   admin console doesn't show which exit node the node uses. The node works without it.
 - **taillightd** puts the tailnet's routes in the main table, and its firewall accepts what
   arrives on the TUN for its own tailnet address (`chain input`), which covers the replies to the
-  host's own flows. It does not manage the host's DNS (`/etc/resolv.conf`).
+  host's own flows. It does not edit `/etc/resolv.conf`; with systemd-resolved, it sets the TUN's
+  link's resolvers (8).
 
 ## How Go does it (BSD, read for behaviour)
 
@@ -240,9 +241,11 @@ Limits, which `status` and the log state with the sysctl that lifts them,
   flush in the namespace test, 200 ms of it the default `changes.settle_ms`.
 - The log says so at `systemctl stop`: "exit node: blocking; this host has no internet until
   taillightd runs again or `taillightd exit-node off`".
-- **`taillightd exit-node off`** removes the rules, table 52, the drop link and the marks' chains.
-  The next start
-  with `exit_node.use` set puts them back. Removing the package runs it (`prerm`).
+- **`taillightd exit-node off`** changes the settings to use none (`use` taken out, `offer: false`
+  written) and, with taillightd stopped, removes the rules, table 52, the drop link and the marks'
+  chains; a running taillightd does that itself. The next start with `exit_node.use` set puts them
+  back. Removing the package runs `exit-node off --rules-only` (`prerm`), which leaves the
+  settings, a conffile, as they are, and works also when they can't be read.
 - With `direct`, a stop removes everything at once, as the firewall's table is removed now.
 
 **From the start, before the device.** After a reboot nothing of the last run is left, and the
@@ -291,10 +294,15 @@ exit_node:
   measured latency. Chosen again only when it goes away, not on every change in latency, so
   that flows aren't moved. In the same release as the named choice, in a commit of its own after
   it.
-- **Changing the choice while running:** `systemctl reload` (SIGHUP) reads `exit_node.use`,
-  `allow_lan` and `when_gone` again and applies them without a restart: table 52's routes stay
-  on the TUN, and only the peer that the fork routes to changes, so there is no gap but the new
-  path's setup. Other changes to the YAML still need a restart; a reload says so in the log.
+- **Changing the choice while running:** `systemctl reload` (SIGHUP), or `taillightd exit-node
+  use` and `off` over the control socket, read `exit_node.use`, `allow_lan` and `when_gone` again
+  and apply them without a restart: table 52's routes stay on the TUN, and only the peer that the
+  fork routes to changes, so there is no gap but the new path's setup. Starting to use one puts
+  the rules and table in place as a start does; stopping takes them away and sends the machine
+  out directly. A node that doesn't offer itself has its sockets marked from the start for that,
+  as Go's always are. Offering instead, or another table, still needs a restart; a reload says so
+  in the log, and the command fails with it. The commands change only `exit_node.use` (and
+  `offer: false`) in the YAML, line by line, keeping comments; a `{ ... }` flow form is refused.
   `taillightd status` shows the choice, its state, `allow_lan` and `when_gone`.
 
 ### 7. Containers and VMs that this host forwards for
@@ -309,17 +317,30 @@ the node's address, and the exit node drops them. Decision: they follow the host
 - Test: a network namespace that the host forwards for reaches the internet with the exit node's
   address, and nothing at all with the exit node gone and `block`.
 
-### 8. DNS for the host: explicit, and no DNS manager for now
+### 8. DNS for the host: through the exit node, by systemd-resolved
 
-`exit_node.dns: system | exit_node`, default `system`:
+The host's names go through the exit node by default, also with `allow_lan`, where a LAN
+resolver would otherwise answer them past it.
 
-- **`system`:** the host's resolvers as they are. Queries to a public resolver go through the
-  exit node like any traffic. Queries to a LAN resolver need `allow_lan`; if a nameserver in
-  `resolv.conf` (or systemd-resolved's upstreams behind its stub) is in a local subnet and
-  `allow_lan` is off, taillightd warns at the start, in its log. (The daemon's own lookups don't depend on this: 2.)
-- **`exit_node`:** a stub on the TUN address at port 53 forwards to the exit node's peer API DoH,
-  as Go does. The host's `resolv.conf` still has to point at it. A second phase: it needs the
-  fork's peer API client side.
+- **With systemd-resolved:** the TUN's link gets `exit_node.resolvers` (Quad9 unless given) and
+  the routing domain `~.`, with `resolvectl dns`, `domain` and `default-route`. A query goes to the
+  link whose routing or search domain matches it most closely, and `~.` matches every name, so
+  only names in a domain that another link names itself (a LAN's `lan` or `home.arpa`, from its
+  DHCP) go to that link's resolvers; the rest go to the resolvers on the TUN, through the exit
+  node. That exception is the point of it with `allow_lan`, and the reason it isn't a leak of
+  public names. If another link has `~.` too, resolved asks both, and the log warns, naming the
+  link. The settings are taken away (`resolvectl revert`) when the host stops using an exit node,
+  and resolved forgets them anyway when the TUN goes at a stop. A reload follows a change of
+  `resolvers`.
+- **Without systemd-resolved,** or with `resolvers: []`: the host's resolvers as they are.
+  Queries to a public resolver go through the exit node like any traffic. Queries to a LAN
+  resolver need `allow_lan`, and then go past the exit node; if a nameserver in `resolv.conf` (or
+  systemd-resolved's upstreams behind its stub) is in a local subnet and `allow_lan` is off,
+  taillightd warns at the start, in its log, and with `allow_lan` it warns that names may be
+  looked up past the exit node. taillightd doesn't edit `resolv.conf`. (The daemon's own lookups
+  don't depend on this: 2.)
+- **The exit node's own DNS** (a stub forwarding to its peer API DoH, as Go's 100.100.100.100)
+  waits for the fork's peer API client side.
 
 ### 9. Kernel settings
 
@@ -359,6 +380,6 @@ the node's address, and the exit node drops them. Decision: they follow the host
 - Fork changes before the routing: the socket mark (done) and the resolver hook (2).
 - taillightd gains a second routing mode, with rules, a table and chains that outlive a stop
   under `block`, and a command to remove them.
-- DNS through the exit node waits for the fork's peer API client. Until then, `system` with a
-  public resolver, or with `allow_lan`, covers the cases in #31.
+- DNS through the exit node's own resolvers waits for the fork's peer API client. Until then,
+  public resolvers on the TUN's link, by systemd-resolved, take the host's names through it (8).
 - `Hostinfo.ExitNodeID` is reported once the fork sends it: a separate fork issue.

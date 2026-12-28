@@ -20,7 +20,9 @@ use tracing_subscriber::{
 mod cli;
 mod config;
 mod control;
+mod dns;
 mod doh;
+mod edit;
 mod enroll;
 mod exit_use;
 mod firewall;
@@ -69,9 +71,13 @@ usage: taillightd <command> [config.yaml]
   check    check the settings
   run      run the node (the service taillightd does)
   ssh      let the tailnet log in (the service taillightd-ssh does)
+  exit-node use <node>
+           send this machine's traffic through that exit node (a name or tailnet address):
+           the settings are changed, and a running taillightd follows them at once
   exit-node off
-           while taillightd is stopped, let this machine out directly again, where
-           `exit_node: { use: ..., when_gone: block }` left it going nowhere
+           let this machine out directly again: the settings use no exit node, and what
+           `when_gone: block` left in place is taken away; with --rules-only, only that, with
+           the settings as they are (the package's removal does it)
   exit-node block
            with those settings, let nothing out until taillightd runs and its exit node
            is there (taillightd-block.service does it at boot)
@@ -92,6 +98,7 @@ fn main() -> anyhow::Result<()> {
         args.len() != before
     };
     let (json, v4, v6) = (flag("--json"), flag("-4"), flag("-6"));
+    let rules_only = flag("--rules-only");
     // `ping` takes a peer before the settings.
     let target = match args.first().map(String::as_str) {
         Some("ping") if args.len() >= 2 => Some(args.remove(1)),
@@ -99,11 +106,15 @@ fn main() -> anyhow::Result<()> {
     };
     let exit_node = match args.first().map(String::as_str) {
         Some("exit-node") => match args.get(1).map(String::as_str) {
-            Some("off" | "block") => Some(args.remove(1)),
+            Some("off" | "block") => Some((args.remove(1), None)),
+            Some("use") if args.len() >= 3 => Some((args.remove(1), Some(args.remove(1)))),
             _ => bail!(USAGE),
         },
         _ => None,
     };
+    if rules_only && !matches!(&exit_node, Some((what, _)) if what == "off") {
+        bail!(USAGE);
+    }
     let (command, path) = match args.as_slice() {
         [command] => (command.as_str(), PathBuf::from(DEFAULT_CONFIG)),
         [command, path] => (command.as_str(), PathBuf::from(path)),
@@ -124,14 +135,16 @@ fn main() -> anyhow::Result<()> {
             println!("{}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        "exit-node" => {
-            let config = Config::load(&path)?;
-            let _only = only_instance(state_dir(&config), std::path::Path::new(RUN_DIR))?;
-            match exit_node.as_deref() {
-                Some("block") => block_on(exit_node_block(&config)),
-                _ => block_on(exit_node_off(&config)),
+        "exit-node" => match exit_node {
+            Some((what, _)) if what == "block" => {
+                let config = Config::load(&path)?;
+                let _only = only_instance(state_dir(&config), std::path::Path::new(RUN_DIR))?;
+                block_on(exit_node_block(&config))
             }
-        }
+            Some((_, Some(node))) => block_on(set_exit_node(&path, Some(&node))),
+            _ if rules_only => block_on(exit_node_rules_off(&path)),
+            _ => block_on(set_exit_node(&path, None)),
+        },
         "check" => {
             let config = Config::load(&path)?;
             println!("{} is valid; offers {:?}", path.display(), config.routes());
@@ -253,7 +266,9 @@ async fn run(config: Config, path: &std::path::Path) -> anyhow::Result<()> {
     let local = control::serve(control::listen(&config.socket)?, daemon.clone());
     // Ready once `status` can answer: signing in may wait for long, on control or on a person.
     notify::send("READY=1");
-    if config.exit_node.use_node.is_some() {
+    // A node that doesn't offer may start to use an exit node on a reload: its sockets have the
+    // mark from the start, as Go's always do, so that its own traffic never enters its tunnel.
+    if !config.exit_node.offer {
         own_sockets_past_the_tunnel(&config)?;
         block_before_the_device(&config, &daemon).await;
     }
@@ -266,7 +281,7 @@ async fn run(config: Config, path: &std::path::Path) -> anyhow::Result<()> {
         result = work => result,
         result = local => result,
         () = watchdog(&config, &daemon) => unreachable!(),
-        result = reloads(path, &exit_node) => result,
+        result = reloads(path, &daemon, &exit_node) => result,
         _ = terminate.recv() => Ok(()),
         _ = interrupt.recv() => Ok(()),
     };
@@ -284,7 +299,7 @@ async fn run(config: Config, path: &std::path::Path) -> anyhow::Result<()> {
     if let Some(device) = daemon.take_device() {
         stop(&device).await;
     }
-    if config.exit_node.use_node.is_some() {
+    if !config.exit_node.offer {
         stop_using(&config, &exit_node.borrow()).await;
     }
     // The next one replaces it, but until then nobody should wait at it.
@@ -393,7 +408,10 @@ async fn exit_node_block(config: &Config) -> anyhow::Result<()> {
 /// through the exit node, and the connection marks, so connections from elsewhere are still
 /// answered; with `direct`, nothing.
 async fn stop_using(config: &Config, exit: &config::ExitNode) {
-    if exit.when_gone == config::WhenGone::Block {
+    if let Err(e) = dns::give_back(&config.tun.name).await {
+        tracing::warn!(error = %format!("{e:#}"), "taking the tunnel's resolvers away");
+    }
+    if exit.use_node.is_some() && exit.when_gone == config::WhenGone::Block {
         tracing::warn!(
             "this machine reaches the internet only through the exit node, also while taillightd is stopped: `taillightd exit-node off` lets it out directly"
         );
@@ -464,6 +482,53 @@ async fn put_gateways(
 /// Warns if the machine's resolvers are on its own networks, which without `allow_lan` go into the
 /// tunnel, where the exit node doesn't let them through: the machine's names then go unanswered.
 /// The node's own lookups are not affected: they go past the tunnel.
+/// The machine's names, while it uses `exit`'s node (ADR 0002, 8): with systemd-resolved and
+/// `resolvers`, through the exit node, but for the domains that other links name; otherwise as
+/// they were, with a warning where that leaves them unanswered or past the exit node.
+async fn look_names_up(config: &Config, exit: &config::ExitNode) {
+    let tun = &config.tun.name;
+    let warn_of_lan = async || {
+        if exit.allow_lan {
+            tracing::warn!(
+                "with `allow_lan`, this machine's names are looked up by the resolvers its settings name, which may be on its own network, past the exit node"
+            );
+        } else {
+            match host::lan_subnets(tun).await {
+                Ok(lan) => warn_of_lan_resolvers(config, &lan),
+                Err(e) => tracing::warn!(error = %format!("{e:#}"), "this machine's networks"),
+            }
+        }
+    };
+    if exit.resolvers.is_empty() {
+        if let Err(e) = dns::give_back(tun).await {
+            tracing::warn!(error = %format!("{e:#}"), "taking the tunnel's resolvers away");
+        }
+        warn_of_lan().await;
+        return;
+    }
+    if !dns::resolved_runs() {
+        tracing::warn!(
+            "without systemd-resolved, this machine's names are looked up as /etc/resolv.conf says, not with `exit_node.resolvers`"
+        );
+        warn_of_lan().await;
+        return;
+    }
+    if let Err(e) = dns::take(tun, &exit.resolvers).await {
+        tracing::error!(error = %format!("{e:#}"), "the tunnel's resolvers couldn't be set");
+        warn_of_lan().await;
+        return;
+    }
+    tracing::info!(resolvers = ?exit.resolvers, "this machine's names are looked up through the exit node");
+    match dns::others_with_all(tun).await {
+        Ok(others) if !others.is_empty() => tracing::warn!(
+            links = ?others,
+            "these links have the routing domain `~.` too: names are looked up by their resolvers as well as through the exit node"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %format!("{e:#}"), "other links' domains"),
+    }
+}
+
 fn warn_of_lan_resolvers(config: &Config, lan: &[IpNet]) {
     let resolv_conf = config
         .peer_api
@@ -486,44 +551,147 @@ fn warn_of_lan_resolvers(config: &Config, lan: &[IpNet]) {
     }
 }
 
-/// On SIGHUP, reads the settings again for the exit node that this machine uses: which one, and
-/// `allow_lan` and `when_gone`, are followed at once. Nothing else is: to start or stop using one,
-/// offering, or another table, taillightd starts again. Settings that don't load change nothing.
+/// On SIGHUP or [`control::Request::Reload`] (`taillightd exit-node use` and `off`), reads the
+/// settings again for the exit node that this machine uses: which one, whether one is used at
+/// all, and `allow_lan` and `when_gone`, are followed at once. Nothing else is: to offer one or
+/// no longer, or another table, taillightd starts again. Settings that don't load change nothing.
 async fn reloads(
     path: &std::path::Path,
+    daemon: &Daemon,
     exit_node: &tokio::sync::watch::Sender<config::ExitNode>,
 ) -> anyhow::Result<()> {
     let mut hangup = signal(SignalKind::hangup()).context("listening for SIGHUP")?;
+    let mut asked = daemon.reload_requests();
     loop {
-        hangup.recv().await;
-        let new = match Config::load(path) {
-            Ok(config) => config.exit_node,
-            Err(e) => {
-                tracing::error!(error = %format!("{e:#}"), "the settings don't load; nothing changes");
-                continue;
-            }
+        let answer = tokio::select! {
+            _ = hangup.recv() => None,
+            Some(answer) = async {
+                match &mut asked {
+                    Some(asked) => asked.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => Some(answer),
         };
-        let old = exit_node.borrow().clone();
-        match exit_use::reloadable(&old, &new) {
-            Ok(true) => {
-                tracing::info!(?new, "the exit node's settings, read again");
-                exit_node.send_replace(new);
-            }
-            Ok(false) => tracing::info!("the exit node's settings are as they were"),
-            Err(why) => tracing::error!(
-                why,
-                "taillightd has to start again for that; nothing changes"
-            ),
+        let outcome = reload(path, exit_node);
+        if let Some(answer) = answer {
+            _ = answer.send(outcome);
         }
     }
 }
 
+/// One reading of the settings for [`reloads`]: what came of it, as the log and the command say.
+fn reload(
+    path: &std::path::Path,
+    exit_node: &tokio::sync::watch::Sender<config::ExitNode>,
+) -> control::Reloaded {
+    let new = match Config::load(path) {
+        Ok(config) => config.exit_node,
+        Err(e) => {
+            let e = format!("{e:#}");
+            tracing::error!(error = %e, "the settings don't load; nothing changes");
+            return control::Reloaded::new(false, format!("the settings don't load: {e}"));
+        }
+    };
+    let old = exit_node.borrow().clone();
+    match exit_use::reloadable(&old, &new) {
+        Ok(true) => {
+            tracing::info!(?new, "the exit node's settings, read again");
+            exit_node.send_replace(new);
+            control::Reloaded::new(true, "taillightd follows the settings now")
+        }
+        Ok(false) => {
+            tracing::info!("the exit node's settings are as they were");
+            control::Reloaded::new(true, "taillightd already does as the settings say")
+        }
+        Err(why) => {
+            tracing::error!(
+                why,
+                "taillightd has to start again for that; nothing changes"
+            );
+            control::Reloaded::new(
+                false,
+                format!(
+                    "{why}: taillightd does that once it starts again (systemctl restart taillightd)"
+                ),
+            )
+        }
+    }
+}
+
+/// `taillightd exit-node use NODE` and `off`: the settings changed to use `node` or none, and
+/// followed at once: by the daemon if it runs; if it doesn't, with `off`, by taking away what a
+/// stop under `when_gone: block` left. Settings that can't be read or changed don't keep `off`
+/// from that.
+async fn set_exit_node(path: &std::path::Path, node: Option<&str>) -> anyhow::Result<()> {
+    let changed = std::fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))
+        .and_then(|text| {
+            let changed = edit::exit_node_use(&text, node)
+                .with_context(|| format!("changing {}", path.display()))?;
+            if changed != text {
+                edit::replace(path, &changed)?;
+            }
+            Ok(changed)
+        });
+    let config = match (changed, node) {
+        (Ok(text), _) => Config::parse(&text)?,
+        (Err(e), Some(_)) => return Err(e),
+        (Err(e), None) => {
+            eprintln!("warning: {e:#}");
+            return exit_node_rules_off(path).await;
+        }
+    };
+    let what = match node {
+        Some(node) => format!("the settings use {}", control::shown(node)),
+        None => "the settings use no exit node".into(),
+    };
+    if control::runs(&config.socket) {
+        let reloaded = control::reload(&config.socket).await?;
+        if !reloaded.followed {
+            bail!("{what}, but {}", reloaded.message);
+        }
+        println!("{what}: {}", reloaded.message);
+        return Ok(());
+    }
+    println!("{what}; taillightd is not running");
+    match node {
+        Some(_) => Ok(()),
+        None => {
+            let _only = only_instance(state_dir(&config), std::path::Path::new(RUN_DIR))?;
+            let own = config.firewall == config::Firewall::Own;
+            exit_node_off(config.exit_node.table, own).await
+        }
+    }
+}
+
+/// `taillightd exit-node off --rules-only`, as the package does when it is removed: what a stop
+/// under `when_gone: block` left, taken away, with the settings as they are. Where they can't be
+/// read, from the default table, with taillightd's own marks.
+async fn exit_node_rules_off(path: &std::path::Path) -> anyhow::Result<()> {
+    let run = std::path::Path::new(RUN_DIR);
+    let (table, own, _only) = match Config::load(path) {
+        Ok(config) => (
+            config.exit_node.table,
+            config.firewall == config::Firewall::Own,
+            only_instance(state_dir(&config), run)?.into(),
+        ),
+        Err(e) => {
+            let default = config::ExitNode::default().table;
+            eprintln!(
+                "warning: {e:#}: taking away what table {default} and taillightd's own marks hold"
+            );
+            // The state folder is in the settings: only the machine's lock is taken.
+            (default, true, vec![lock(run)?])
+        }
+    };
+    exit_node_off(table, own).await
+}
+
 /// `taillightd exit-node off`: what a stop under `when_gone: block` left, taken away.
-async fn exit_node_off(config: &Config) -> anyhow::Result<()> {
-    let table = config.exit_node.table;
+async fn exit_node_off(table: u32, own: bool) -> anyhow::Result<()> {
     let was = exit_use::in_place(table).await?;
     exit_use::remove(table).await?;
-    if config.firewall == config::Firewall::Own {
+    if own {
         exit_use::unmark_connections().await?;
     }
     match was {
@@ -543,9 +711,41 @@ async fn use_exit_node(
     daemon: &Daemon,
     mut exit_node: tokio::sync::watch::Receiver<config::ExitNode>,
 ) -> anyhow::Result<()> {
-    if config.exit_node.use_node.is_none() {
+    if config.exit_node.offer {
         return std::future::pending().await;
     }
+    loop {
+        while exit_node.borrow_and_update().use_node.is_none() {
+            exit_node
+                .changed()
+                .await
+                .context("following the settings")?;
+        }
+        use_while_named(config, device, daemon, &mut exit_node).await?;
+        // The settings name none any more (`taillightd exit-node off`): out directly again.
+        let prefs = tailscale::RoutePrefs {
+            exit_node: None,
+            accept_subnet_routes: true,
+        };
+        device.set_route_prefs(prefs).await?;
+        let table = exit_node.borrow().table;
+        dns::give_back(&config.tun.name).await?;
+        exit_use::remove(table).await?;
+        if config.firewall == config::Firewall::Own {
+            exit_use::unmark_connections().await?;
+        }
+        daemon.not_using();
+        tracing::info!("no exit node any more: this machine goes out directly");
+    }
+}
+
+/// [`use_exit_node`] while the settings name an exit node; returns once they name none.
+async fn use_while_named(
+    config: &Config,
+    device: &Device,
+    daemon: &Daemon,
+    exit_node: &mut tokio::sync::watch::Receiver<config::ExitNode>,
+) -> anyhow::Result<()> {
     let tun = &config.tun.name;
     // With `firewall: external`, the host's own (docs/firewall.md), and no refusals of ours: no
     // gateway is routed by its uplink then.
@@ -557,9 +757,6 @@ async fn use_exit_node(
         exit_use::loosen(tun)?;
         guarded = exit_use::routed_gateways(config.exit_node.table).await?;
         exit_use::mark_connections(tun, &guarded).await?;
-    }
-    if !config.exit_node.allow_lan {
-        warn_of_lan_resolvers(config, &host::lan_subnets(tun).await?);
     }
     let mut changes = device.peer_changes().await?;
     // The kernel tells of another gateway or uplink, and nf_tables of a flushed ruleset, which
@@ -580,9 +777,17 @@ async fn use_exit_node(
     let mut every = tokio::time::interval(config.uplink.interval());
     let settle = config.changes.settle();
     let mut last = None;
+    let mut names: Option<(Vec<std::net::IpAddr>, bool)> = None;
     loop {
         let exit = exit_node.borrow_and_update().clone();
-        let wanted = exit.use_node.as_ref().context("no exit node to use")?;
+        let Some(wanted) = exit.use_node.as_ref() else {
+            return Ok(());
+        };
+        let names_now = (exit.resolvers.clone(), exit.allow_lan);
+        if names.as_ref() != Some(&names_now) {
+            look_names_up(config, &exit).await;
+            names = Some(names_now);
+        }
         let peer = match wanted.parse::<std::net::IpAddr>() {
             Ok(ip) => device.peer_by_tailnet_ip(ip).await?,
             Err(_) => device.peer_by_name(wanted).await?,
@@ -1655,7 +1860,16 @@ while True:
         std::thread::sleep(Duration::from_millis(500));
 
         let example = include_str!("../config/taillightd.example.yaml");
-        let config = Config::parse(&example.replace("  offer: true", "  use: egress-2")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let text = example.replace("  offer: true", "  use: egress-2").replace(
+            "key_file: /var/lib/taillightd/keys.json",
+            &format!(
+                "key_file: {}/keys.json\nsocket: {}/taillightd.sock",
+                dir.path().display(),
+                dir.path().display()
+            ),
+        );
+        let config = Config::parse(&text).unwrap();
         assert_eq!(config.exit_node.when_gone, config::WhenGone::Block);
         exit_use::mark_own();
         assert!(block_early(&config).await.unwrap(), "blocked");
@@ -1708,12 +1922,30 @@ while True:
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        // `exit-node off` lets it out again.
-        exit_node_off(&config).await.unwrap();
-        let mut out = std::net::TcpStream::connect_timeout(&to, Duration::from_secs(3)).unwrap();
-        let mut hi = String::new();
-        out.read_to_string(&mut hi).unwrap();
-        assert_eq!(hi, "hi");
+        // `exit-node off`, with no daemon, lets it out again, and the settings use none.
+        let settings = dir.path().join("taillightd.yaml");
+        std::fs::write(&settings, &text).unwrap();
+        set_exit_node(&settings, None).await.unwrap();
+        let gets_out = || {
+            let mut out =
+                std::net::TcpStream::connect_timeout(&to, Duration::from_secs(3)).unwrap();
+            let mut hi = String::new();
+            out.read_to_string(&mut hi).unwrap();
+            assert_eq!(hi, "hi");
+        };
+        gets_out();
+        let now = Config::load(&settings).unwrap().exit_node;
+        assert!(now.use_node.is_none() && !now.offer, "{now:?}");
+        // As the package's removal does, with settings that can't be read: from table 52.
+        assert!(block_early(&config).await.unwrap(), "blocked again");
+        assert!(std::net::TcpStream::connect_timeout(&to, Duration::from_secs(3)).is_err());
+        std::fs::write(&settings, "exit_node: [\n").unwrap();
+        exit_node_rules_off(&settings).await.unwrap();
+        gets_out();
+        assert_eq!(
+            std::fs::read_to_string(&settings).unwrap(),
+            "exit_node: [\n"
+        );
         let _ = serving.kill();
         let _ = serving.wait();
         ip("netns del tlbup");

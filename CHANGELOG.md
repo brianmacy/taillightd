@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased (after 0.2.0)
+
+- `taillightd exit-node use <node>` and `exit-node off` change the settings, keeping their
+  comments, and a running taillightd follows at once, also when it starts or stops using an exit
+  node, which no longer takes a restart (nor does it for `systemctl reload`). `off` with
+  taillightd stopped takes the rules away as before; `--rules-only`, which the package's removal
+  uses, leaves the settings as they are. `exit_node: { offer: false }` alone is accepted now: a
+  machine only in the tailnet.
+- With systemd-resolved, a machine that uses an exit node looks its names up through it: the
+  TUN's link gets `exit_node.resolvers` (Quad9 unless given) and `~.`, so only the domains that
+  another link names itself (a LAN's own) go to that link's resolvers. `resolvers: []`, or no
+  systemd-resolved, leaves DNS as it was, with the warnings as before.
+
 ## 0.2.0 (2026-12-28)
 
 Known limits of this release:

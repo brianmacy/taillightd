@@ -619,15 +619,12 @@ pub fn own(socket: &impl std::os::fd::AsRawFd) -> std::io::Result<()> {
 }
 
 /// Whether `new` settings can replace `old` while the node runs, and whether they change anything:
-/// which node is used, `allow_lan` and `when_gone` can; starting or stopping to use one, offering
-/// one, and the table can't, as the node's sockets and the firewall are set up for them at start.
+/// which node is used, starting or stopping to use one, `allow_lan`, `when_gone` and `resolvers` can; offering
+/// one and the table can't, as the node's sockets and the firewall are set up for them at start.
 pub fn reloadable(
     old: &crate::config::ExitNode,
     new: &crate::config::ExitNode,
 ) -> Result<bool, &'static str> {
-    if old.use_node.is_some() != new.use_node.is_some() {
-        return Err("starting or stopping to use an exit node");
-    }
     if old.offer != new.offer {
         return Err("offering an exit node or no longer");
     }
@@ -970,6 +967,7 @@ mod tests {
         );
     }
 
+    /// Which node, and whether one is used at all, change while it runs; offering doesn't.
     #[test]
     fn only_some_settings_change_while_it_runs() {
         use crate::config::{ExitNode, WhenGone};
@@ -992,8 +990,14 @@ mod tests {
                 when_gone: WhenGone::Direct,
                 ..old.clone()
             },
+            // `taillightd exit-node off`, and `use` again after it.
+            ExitNode {
+                use_node: None,
+                ..old.clone()
+            },
         ] {
             assert_eq!(reloadable(&old, &new), Ok(true), "{new:?}");
+            assert_eq!(reloadable(&new, &old), Ok(true), "{new:?}");
         }
         for new in [
             ExitNode {

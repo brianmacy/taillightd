@@ -45,6 +45,10 @@ exit_node:
   # when_gone: block
   # The routing table for the default routes, as Go's.
   # table: 52
+  # With systemd-resolved, the machine's names are looked up with these, through the exit node,
+  # but for the domains that its other links name (a LAN's own, with allow_lan). [] leaves its
+  # DNS as it is. Quad9 unless given.
+  # resolvers: [9.9.9.9, 149.112.112.112, "2620:fe::fe", "2620:fe::9"]
 
 # Subnets to offer as well, as `tailscale set --advertise-routes`. Clients of the exit node can
 # reach this machine's LANs only through routes offered here ("guest Wi-Fi", as in Go).
