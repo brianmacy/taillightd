@@ -58,6 +58,8 @@ start() { # node
     go) sh "$HERE/go-exit-up.sh" > /dev/null 2>&1 ;;
     *) TL_BIN=$(binary "$1") TL_CFG=$(settings "$1") sh "$HERE/rs-up.sh" > /dev/null ;;
   esac || { echo "$(name "$1") did not start" >&2; exit 1; }
+  # Until its exec has finished, pgrep doesn't find it by name.
+  for _ in $(seq 50); do [ -n "$(pid "$1")" ] && break; sleep 0.1; done
   [ -n "$(pid "$1")" ] || { echo "$(name "$1") is not running after its start" >&2; exit 1; }
 }
 name() { echo "${1%%=*}"; }
@@ -215,7 +217,9 @@ for r in $(seq 1 "$ROUNDS"); do
     for ns in $CLIENTS; do until cl "$ns" set --exit-node="$ip" 2> /dev/null; do sleep 0.5; done; done
     # Measure only once every client reaches the exit node directly, not through DERP.
     for ns in $CLIENTS; do cl "$ns" ping --until-direct -c 60 "$ip" > /dev/null 2>&1; done
-    n=0; while paths "$node" | grep -q relayed && [ $n -lt 60 ]; do sleep 0.5; n=$((n + 1)); done
+    n=0; while paths "$node" | grep -q relayed && [ $n -lt 60 ]; do
+      # Traffic from each client, as a path may still be on its way up.
+      for ns in $CLIENTS; do ip netns exec "$ns" ping -c 5 -i 0.05 -W1 $T > /dev/null 2>&1; done; sleep 0.5; n=$((n + 1)); done
     if ! ready; then echo "$r $(name "$node") no way out" | tee -a "$OUT"; stop "$node"; continue; fi
     # Idle: after a rest, as the first seconds after a start are another thing (ADR 0001, eighth pass).
     sleep "${IDLE_REST:-60}"
