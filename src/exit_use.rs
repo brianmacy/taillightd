@@ -695,17 +695,29 @@ pub fn marks_ruleset(tun: &str, gateways: &[Gateway]) -> String {
     )
 }
 
+/// The marks table as nft listed it right after [`mark_connections`] put it in place, with the
+/// ruleset it was made from: what [`marks_in_place`] compares with, rule by rule.
+static INSTALLED: std::sync::Mutex<Option<(String, Vec<serde_json::Value>)>> =
+    std::sync::Mutex::new(None);
+
 /// Installs the marks table, replacing it, with the refusals of `gateways`.
 pub async fn mark_connections(tun: &str, gateways: &[Gateway]) -> anyhow::Result<()> {
-    crate::firewall::nft(&marks_ruleset(tun, gateways))
+    let ruleset = marks_ruleset(tun, gateways);
+    crate::firewall::nft(&ruleset)
         .await
-        .context("installing the connection marks")
+        .context("installing the connection marks")?;
+    // Without a listing, only the chains and their numbers of rules are compared.
+    let listed = list_marks()
+        .await
+        .ok()
+        .flatten()
+        .and_then(|json| rules_of(&json).ok());
+    *INSTALLED.lock().unwrap_or_else(|e| e.into_inner()) = listed.map(|rules| (ruleset, rules));
+    Ok(())
 }
 
-/// Whether the marks table is there as [`mark_connections`] puts it with `tun` and `gateways`: its
-/// chains, each with its number of rules. Gone after `nft flush ruleset`, for one; and a chain
-/// that was flushed or deleted, or a rule deleted, is noticed too.
-pub async fn marks_in_place(tun: &str, gateways: &[Gateway]) -> anyhow::Result<bool> {
+/// `nft -j list table` of the marks table; `None` if it isn't there.
+async fn list_marks() -> anyhow::Result<Option<Vec<u8>>> {
     let out = crate::host::output(
         tokio::process::Command::new("nft").args(["-j", "list", "table", "inet", MARKS_TABLE]),
         None,
@@ -713,14 +725,55 @@ pub async fn marks_in_place(tun: &str, gateways: &[Gateway]) -> anyhow::Result<b
     .await
     .context("running nft")?;
     if out.status.success() {
-        let listed = listed_chains(&out.stdout).context("nft's listing of the marks table")?;
-        return Ok(listed == chains_of(&marks_ruleset(tun, gateways)));
+        return Ok(Some(out.stdout));
     }
     let error = String::from_utf8_lossy(&out.stderr);
     if error.contains("No such file or directory") {
-        return Ok(false);
+        return Ok(None);
     }
     anyhow::bail!("nft list table: {}", error.trim());
+}
+
+/// Whether the marks table is there as [`mark_connections`] puts it with `tun` and `gateways`: its
+/// chains, each with its number of rules, and the rules themselves as nft listed them once they
+/// were put in place. Gone after `nft flush ruleset`, for one; a chain that was flushed or
+/// deleted, a rule deleted, or one replaced by another, is noticed too.
+pub async fn marks_in_place(tun: &str, gateways: &[Gateway]) -> anyhow::Result<bool> {
+    let Some(json) = list_marks().await? else {
+        return Ok(false);
+    };
+    let ruleset = marks_ruleset(tun, gateways);
+    let listed = listed_chains(&json).context("nft's listing of the marks table")?;
+    if listed != chains_of(&ruleset) {
+        return Ok(false);
+    }
+    let installed = INSTALLED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match installed {
+        Some((made_from, rules)) if made_from == ruleset => Ok(rules_of(&json)? == rules),
+        _ => Ok(true),
+    }
+}
+
+/// The chains and rules of `nft -j list table`, without their handles, which a table put in place
+/// again changes.
+fn rules_of(json: &[u8]) -> anyhow::Result<Vec<serde_json::Value>> {
+    let listed: serde_json::Value = serde_json::from_slice(json)?;
+    let objects = listed["nftables"]
+        .as_array()
+        .context("no `nftables` list")?;
+    Ok(objects
+        .iter()
+        .filter(|object| object.get("chain").is_some() || object.get("rule").is_some())
+        .map(|object| {
+            let mut object = object.clone();
+            for kind in ["chain", "rule"] {
+                if let Some(inner) = object.get_mut(kind).and_then(|o| o.as_object_mut()) {
+                    inner.remove("handle");
+                }
+            }
+            object
+        })
+        .collect())
 }
 
 /// The chains of a ruleset as [`marks_ruleset`] writes it, each with its number of rules.
@@ -811,6 +864,12 @@ mod tests {
             .into();
         assert_eq!(listed, want);
         assert!(listed_chains(b"{}").is_err());
+        // Handles go: a table put in place again lists the same.
+        let again = String::from_utf8_lossy(json)
+            .replace("\"handle\": 5", "\"handle\": 15")
+            .replace("\"handle\": 1}", "\"handle\": 11}");
+        assert_eq!(rules_of(json).unwrap(), rules_of(again.as_bytes()).unwrap());
+        assert_eq!(rules_of(json).unwrap().len(), 4);
     }
 
     /// A sysctl that has the value already isn't written, so a read-only /proc/sys that a
@@ -2079,6 +2138,45 @@ mod tests {
                 "leaving",
                 "handle",
                 &handle,
+            ],
+        );
+        changes.next(settle).await.unwrap();
+        assert!(
+            !marks_in_place("tl52", std::slice::from_ref(&gateway))
+                .await
+                .unwrap()
+        );
+        // One rule replaced by another, in place: the same number of rules.
+        mark_connections("tl52", std::slice::from_ref(&gateway))
+            .await
+            .unwrap();
+        let listed = run(
+            "nft",
+            &["-a", "list", "chain", "inet", MARKS_TABLE, "leaving"],
+        );
+        let handle = listed
+            .lines()
+            .filter_map(|line| line.rsplit_once("# handle ").map(|(_, h)| h.trim()))
+            .next_back()
+            .unwrap()
+            .to_owned();
+        changes.next(settle).await.unwrap();
+        assert!(
+            marks_in_place("tl52", std::slice::from_ref(&gateway))
+                .await
+                .unwrap()
+        );
+        run(
+            "nft",
+            &[
+                "replace",
+                "rule",
+                "inet",
+                MARKS_TABLE,
+                "leaving",
+                "handle",
+                &handle,
+                "accept",
             ],
         );
         changes.next(settle).await.unwrap();
