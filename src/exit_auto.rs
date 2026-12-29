@@ -97,7 +97,8 @@ impl Traffic {
         }
     }
 
-    /// Notes the packets sent so far; returns whether any were sent since the last look.
+    /// Notes the packets sent so far; returns whether the host sends, more than a packet a second
+    /// since the last look: its own probes and pings, a few every 10 s, don't count.
     pub fn note(&mut self, sent: u64, now: Instant) -> bool {
         let (before, at) = self.seen;
         let packets = sent.saturating_sub(before);
@@ -106,7 +107,7 @@ impl Traffic {
             self.busy_at = now;
         }
         self.seen = (sent, now);
-        packets > 0
+        packets > seconds
     }
 
     /// Whether the host has been quiet for [`QUIET_AFTER`], so flows may move to another node.
@@ -340,9 +341,10 @@ mod tests {
         // 100 packets in 2 s: busy.
         assert!(traffic.note(100, start + Duration::from_secs(2)));
         assert!(!traffic.quiet(start + Duration::from_secs(31)));
-        // Then 10 in 10 s: not busy, quiet once 30 s have passed since it was.
-        assert!(traffic.note(110, start + Duration::from_secs(12)));
-        assert!(!traffic.note(110, start + Duration::from_secs(20)));
+        // Then 20 in 10 s: sending, not busy, and quiet once 30 s have passed since it was.
+        assert!(traffic.note(120, start + Duration::from_secs(12)));
+        // The host's own probes, 4 in 8 s, aren't sending.
+        assert!(!traffic.note(124, start + Duration::from_secs(20)));
         assert!(!traffic.quiet(start + Duration::from_secs(20)));
         assert!(traffic.quiet(start + Duration::from_secs(32)));
         assert_eq!(probe_pause(true, false), PROBE_RETRY);

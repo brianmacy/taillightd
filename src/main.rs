@@ -972,13 +972,9 @@ async fn use_while_named(
                 .find(|peer| peer.stable_id.0 == node)
                 .map(|peer| peer.node_key);
             let (measuring, device) = (measuring.clone(), device.clone());
-            let before = daemon.counters.from_tailnet.load(Relaxed);
-            let counters = daemon.counters.clone();
             tokio::spawn(async move {
                 let began = tokio::time::Instant::now();
-                let answered = exit_auto::probe_round(&resolvers, wait).await
-                    // Anything that came back from the tailnet meanwhile says it works too.
-                    || counters.from_tailnet.load(Relaxed) > before;
+                let answered = exit_auto::probe_round(&resolvers, wait).await;
                 let tunnel = match (answered, key) {
                     (false, Some(key)) => device.peer_health().await.ok().and_then(|health| {
                         let (_, health) = health.into_iter().find(|(k, _)| *k == key)?;
