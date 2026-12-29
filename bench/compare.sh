@@ -17,7 +17,10 @@
 # node's CPU seconds per GB, and packets dropped on the exit node and the clients. drops_exit counts
 # the exit namespace's UDP errors (a full receive buffer once, also apart as drops_kernel) and
 # interface drops and, for a taillightd that reports on SIGUSR1,
-# what it and its tailscale-rs device dropped (drops_tl, also apart). The TCP counters of all the
+# what it and its tailscale-rs device dropped (drops_tl, also apart). tl_where says where, and
+# in_socket: what the device saw dropped in its direct sockets' buffers, which drops_kernel already
+# counts and drops_tl leaves out. Both count a GRO bundle that the kernel dropped as one, not as the
+# datagrams in it. The TCP counters of all the
 # senders and receivers tell lost packets from reordered ones: reorder (SACK, timestamp and Reno
 # reordering seen), dsack (retransmits the receiver already had: spurious), ofo (segments that
 # arrived out of order).
@@ -110,14 +113,15 @@ print(sums['TCPSACKReorder'] + sums['TCPTSReorder'] + sums['TCPRenoReorder'], su
 # What taillightd and its device dropped, from the report it logs on SIGUSR1; nothing for a build
 # without it, which SIGUSR1 would end.
 tlstats() { # node
-  case $1 in go) echo 0 0 0 0 0 0 0; return ;; esac
-  LC_ALL=C grep -q 'listening for SIGUSR1' "$(binary "$1")" || { echo 0 0 0 0 0 0 0; return; }
+  case $1 in go) echo 0 0 0 0 0 0 0 0; return ;; esac
+  LC_ALL=C grep -q 'listening for SIGUSR1' "$(binary "$1")" || { echo 0 0 0 0 0 0 0 0; return; }
   kill -USR1 "$(pid "$1")"; sleep 0.5
   grep 'taillightd: packets ' /var/log/taillightd.log | tail -1 | sed 's/\x1b\[[0-9;]*m//g' | python3 -c "
 import re, sys
 line = sys.stdin.read()
 print(*(sum(int(n) for n in re.findall(r'\b' + k + r'=(\d+)', line))
-        for k in ('to_underlay', 'to_overlay', 'from_underlay', 'without_session', 'refused', 'dropped', 'queue_full')))
+        for k in ('to_underlay', 'to_overlay', 'from_underlay', 'without_session', 'refused', 'dropped', 'queue_full',
+                  'in_socket')))
 "
 }
 ping_stats() { # file [count sent, 200 by default]
@@ -180,9 +184,10 @@ run_case() { # round node case
   python3 - "$r" "$(name "$node")" "$c" "$((t1 - t0))" "$((e1 - e0))" "$((d1 - d0))" "$(ping_stats /tmp/ping)" "$n" "$l0" "$l1" "$tcp0" "$tcp1" "$((k1 - k0))" <<'PY'
 import json, sys
 r, node, case, ticks, edrop, cdrop, ping, n, l0, l1, tcp0, tcp1, kdrop = sys.argv[1:]
-kinds = ('to_underlay', 'to_overlay', 'from_underlay', 'without_session', 'refused', 'offload', 'queue_full')
+kinds = ('to_underlay', 'to_overlay', 'from_underlay', 'without_session', 'refused', 'offload', 'queue_full', 'in_socket')
 tl = [int(b) - int(a) for a, b in zip(l0.split(), l1.split())]
-tdrop = sum(tl)
+# in_socket is the device's count of the receive buffer's drops, which drops_kernel has already: shown, not added.
+tdrop = sum(tl[:-1])
 where = ','.join(f'{k}:{v}' for k, v in zip(kinds, tl) if v) or '-'
 
 reorder, dsack, ofo = (int(b) - int(a) for a, b in zip(tcp0.split(), tcp1.split()))

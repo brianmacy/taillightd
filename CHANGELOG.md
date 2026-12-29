@@ -2,6 +2,11 @@
 
 ## Unreleased (after 0.2.0)
 
+- `status` shows what the tailscale-rs device dropped, by where (`Dropped`, and `dropped` in
+  `--json`), and the minute's log line and the bench's drop report have `in_socket`: what the
+  kernel dropped in a direct UDP socket's full receive buffer before the device read it. The
+  kernel counts a GRO bundle of datagrams there as one. The bench shows it in `tl_where` but
+  leaves it out of `drops_tl`, since `drops_kernel` already counts the same drops.
 - `taillightd exit-node use <node>` and `exit-node off` change the settings, keeping their
   comments, and a running taillightd follows at once, also when it starts or stops using an exit
   node, which no longer takes a restart (nor does it for `systemctl reload`). `off` with

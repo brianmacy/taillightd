@@ -326,7 +326,9 @@ NODES="go new=/bench/tl/taillightd" FAMILY=4 bench/idle.sh 3   # idle.py sums it
 ```
 
 taillightd logs what it forwarded and dropped every minute, and at once on `SIGUSR1`: its own counters and those
-of its tailscale-rs device, by where the packets were lost. The bench reads them around each load.
+of its tailscale-rs device, by where the packets were lost. The bench reads them around each load. `status`
+shows the device's (`Dropped`, and `dropped` in `--json`), among them `in_socket`: what the kernel dropped in a
+direct UDP socket's full receive buffer, where it counts a GRO bundle of datagrams as one.
 
 ## Checks
 

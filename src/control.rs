@@ -160,6 +160,8 @@ pub struct Status {
     pub dns: Option<String>,
     pub to_tailnet_packets: u64,
     pub from_tailnet_packets: u64,
+    /// What the tailscale-rs device dropped since it started; nothing until there is one.
+    pub dropped: Option<Dropped>,
     pub ssh: bool,
     /// Whether `taillightd down` holds back its routes.
     pub held_down: bool,
@@ -168,6 +170,56 @@ pub struct Status {
     /// What control says is wrong with this node, such as why it sent no addresses.
     pub control_messages: Vec<Message>,
     pub peers: Vec<Peer>,
+}
+
+/// What the tailscale-rs device dropped, by where (`tailscale::DroppedPackets`).
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Dropped {
+    pub to_underlay: u64,
+    pub to_overlay: u64,
+    pub from_underlay: u64,
+    pub without_session: u64,
+    pub disco: u64,
+    pub stun: u64,
+    /// In a direct socket's receive buffer, before the device read it. The kernel counts a GRO
+    /// bundle of datagrams there as one.
+    pub in_socket: u64,
+}
+
+impl Dropped {
+    fn from_device(dropped: &tailscale::DroppedPackets) -> Self {
+        Self {
+            to_underlay: dropped.to_underlay,
+            to_overlay: dropped.to_overlay,
+            from_underlay: dropped.from_underlay,
+            without_session: dropped.without_session,
+            disco: dropped.disco,
+            stun: dropped.stun,
+            in_socket: dropped.in_socket,
+        }
+    }
+
+    fn text(&self) -> String {
+        let counts = [
+            ("to_underlay", self.to_underlay),
+            ("to_overlay", self.to_overlay),
+            ("from_underlay", self.from_underlay),
+            ("without_session", self.without_session),
+            ("disco", self.disco),
+            ("stun", self.stun),
+            ("in_socket", self.in_socket),
+        ];
+        let counts: Vec<String> = counts
+            .iter()
+            .filter(|(_, count)| *count > 0)
+            .map(|(kind, count)| format!("{kind} {count}"))
+            .collect();
+        match counts.is_empty() {
+            true => "nothing by the device".into(),
+            false => format!("by the device: {}", counts.join(", ")),
+        }
+    }
 }
 
 /// One thing that control says is wrong with this node, cleaned for a terminal and a log: each
@@ -551,14 +603,18 @@ impl Daemon {
         };
         // All at once: a node that is slow to answer holds the status up for one wait, not for
         // one for each source.
-        let (authorized, node, lock, peers, paths, messages) = tokio::join!(
+        let (authorized, node, lock, peers, paths, messages, dropped) = tokio::join!(
             timeout(ANSWER, device.is_authorized()),
             timeout(ANSWER, device.self_node()),
             timeout(ANSWER, device.tailnet_lock_status()),
             timeout(ANSWER, device.peers()),
             timeout(ANSWER, device.peer_paths()),
             timeout(ANSWER, device.control_messages()),
+            timeout(ANSWER, device.dropped_packets()),
         );
+        if let Ok(Ok(dropped)) = dropped {
+            status.dropped = Some(Dropped::from_device(&dropped));
+        }
         if let Ok(Ok(messages)) = messages {
             let messages = messages.borrow().clone();
             status.control_messages = messages.values().map(Message::from_control).collect();
@@ -1098,6 +1154,9 @@ impl Status {
                 self.from_tailnet_packets, self.to_tailnet_packets
             ),
         );
+        if let Some(dropped) = &self.dropped {
+            line("Dropped", dropped.text());
+        }
         line("SSH", if self.ssh { "on" } else { "off" }.into());
         if let Some(lock) = &self.tailnet_lock {
             line("Lock", lock.text());
@@ -1453,6 +1512,32 @@ mod tests {
             line.contains("`sysctl -w net.ipv4.conf.eth0.rp_filter=2`"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn status_says_what_the_device_dropped() {
+        let mut device = tailscale::DroppedPackets::default();
+        device.from_underlay = 2;
+        device.in_socket = 37;
+        let dropped = Dropped::from_device(&device);
+        assert_eq!((dropped.from_underlay, dropped.in_socket), (2, 37));
+        let status = Status {
+            dropped: Some(dropped),
+            ..Default::default()
+        };
+        let text = status.text();
+        assert!(
+            text.contains("Dropped    by the device: from_underlay 2, in_socket 37"),
+            "{text}"
+        );
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["dropped"]["in_socket"], 37);
+        let none = Status {
+            dropped: Some(Dropped::default()),
+            ..Default::default()
+        };
+        assert!(none.text().contains("Dropped    nothing by the device"));
+        assert!(!Status::default().text().contains("Dropped"));
     }
 
     #[test]

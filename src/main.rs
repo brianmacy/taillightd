@@ -1284,6 +1284,7 @@ async fn serve(
                 to_overlay = device_dropped.as_ref().map(|d| d.to_overlay),
                 from_underlay = device_dropped.as_ref().map(|d| d.from_underlay),
                 without_session = device_dropped.as_ref().map(|d| d.without_session),
+                in_socket = device_dropped.as_ref().map(|d| d.in_socket),
                 disco = device_dropped.as_ref().map(|d| d.disco),
                 stun = device_dropped.as_ref().map(|d| d.stun),
                 to_tailnet = counters.to_tailnet.load(Relaxed),

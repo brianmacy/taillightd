@@ -24,6 +24,7 @@ it doesn't know. A field that the running daemon is too old to send has its empt
 | `dns` | string or null | What keeps exit node clients from DNS through the peer API: no resolver answers, or `resolv.conf` can't be read. `null` while nothing does. |
 | `to_tailnet_packets` | number | Packets forwarded into the tailnet since it started. |
 | `from_tailnet_packets` | number | Packets forwarded from the tailnet since it started. |
+| `dropped` | object or null | What the tailscale-rs device dropped since it started, by where; `null` until there is a device. `to_underlay` (encrypted for peers, waited too long to be sent), `to_overlay` (from peers, decrypted, not taken in time), `from_underlay` (from peers, arrived faster than they could be decrypted), `without_session` (for peers without a WireGuard session yet), `disco` and `stun` (path finding, asked again), `in_socket` (dropped by the kernel in a direct UDP socket's full receive buffer before the device read them; Linux only; the kernel counts a GRO bundle of datagrams there as one, not each datagram). All numbers. |
 | `ssh` | bool | Whether SSH is on (`ssh` in the settings). |
 | `held_down` | bool | Whether `taillightd down` holds back its routes. |
 | `tailnet_lock` | object or null | `null` while Tailnet Lock is off. Else `locked_out` (bool: this node isn't signed, so no client can use it), `problem` (string or null), `left_out` (array of peer names without a good signature). |
@@ -51,6 +52,7 @@ An example:
   "dns": null,
   "to_tailnet_packets": 120034,
   "from_tailnet_packets": 98213,
+  "dropped": { "to_underlay": 0, "to_overlay": 0, "from_underlay": 0, "without_session": 3, "disco": 0, "stun": 0, "in_socket": 12 },
   "ssh": false,
   "held_down": false,
   "tailnet_lock": null,
