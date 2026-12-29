@@ -2,6 +2,12 @@
 
 ## Unreleased (after 0.2.0)
 
+- `exit_node.use` takes a list, tried in order, with `auto` for any other node that offers
+  itself, as Taillight chooses (its ADR 0007, through the `taillight-exitnodes` crate): DNS
+  probes through the node in use fail it over to the next that works, and pings of every exit
+  node once a minute rank `auto`'s. `auto_switch: when_idle` (the default) or `never` says
+  whether `auto` moves to a clearly better node while the machine is quiet. `exit-node use`
+  takes several names, and `status` shows which node is in use and why, and each one's score.
 - `status` shows what the tailscale-rs device dropped, by where (`Dropped`, and `dropped` in
   `--json`), and the minute's log line and the bench's drop report have `in_socket`: what the
   kernel dropped in a direct UDP socket's full receive buffer before the device read it. The

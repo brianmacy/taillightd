@@ -24,20 +24,26 @@ pub const OLD_FORM_REPLACED: &str =
 /// No `exit_node` written, which offers by default, and one added for `use`.
 pub const NO_LONGER_OFFERING: &str = "this machine no longer offers itself as an exit node";
 
-/// The settings text with `exit_node.use` set to `node`, or, with `None`, with no exit node used:
+/// The settings text with `exit_node.use` set to `node`, the exit nodes in the order they are
+/// tried, or, with `None`, with no exit node used:
 /// `use` taken out, and `offer: false` written where `offer` isn't, as a node that uses none would
 /// offer itself by default; an `offer` that is written stays. For `use`, `offer: true` becomes
 /// `false`. The result is checked as `taillightd check` does.
-pub fn exit_node_use(text: &str, node: Option<&str>) -> anyhow::Result<Edited> {
+pub fn exit_node_use(text: &str, node: Option<&[String]>) -> anyhow::Result<Edited> {
     let mut notes = Vec::new();
     if let Some(node) = node
-        && node.trim().is_empty()
+        && (node.is_empty() || node.iter().any(|name| name.trim().is_empty()))
     {
         bail!("no exit node named");
     }
+    if let Some(node) = node
+        && let Err(why) = taillight_exitnodes::validate(&trimmed(Some(node)))
+    {
+        bail!("{why}");
+    }
     // Settings that already do as asked stay as they are: `off` doesn't stop a machine offering.
     if let Ok(config) = Config::parse(text)
-        && config.exit_node.use_node.as_deref() == node.map(str::trim)
+        && config.exit_node.use_nodes == trimmed(node)
     {
         return Ok(Edited {
             text: text.to_owned(),
@@ -51,7 +57,7 @@ pub fn exit_node_use(text: &str, node: Option<&str>) -> anyhow::Result<Edited> {
         None => {
             if let Some(node) = node {
                 out.push("exit_node:".into());
-                out.push(format!("  use: {}", scalar(node)));
+                out.push(format!("  use: {}", use_value(node)));
                 notes.push(NO_LONGER_OFFERING);
             }
         }
@@ -69,7 +75,7 @@ pub fn exit_node_use(text: &str, node: Option<&str>) -> anyhow::Result<Edited> {
                             notes.push(OLD_FORM_REPLACED);
                         }
                         out[at] = "exit_node:".into();
-                        out.insert(at + 1, format!("  use: {}", scalar(node)));
+                        out.insert(at + 1, format!("  use: {}", use_value(node)));
                     }
                     None => return checked(text, None, notes),
                 }
@@ -111,10 +117,10 @@ pub fn exit_node_use(text: &str, node: Option<&str>) -> anyhow::Result<Edited> {
                 }
                 match (node, using) {
                     (Some(node), Some(i)) => {
-                        out[i] = format!("{indent}use: {}", scalar(node));
+                        out[i] = format!("{indent}use: {}", use_value(node));
                     }
                     (Some(node), None) => {
-                        out.insert(at + 1, format!("{indent}use: {}", scalar(node)));
+                        out.insert(at + 1, format!("{indent}use: {}", use_value(node)));
                     }
                     (None, using) => {
                         if offering.is_none() {
@@ -137,12 +143,16 @@ pub fn exit_node_use(text: &str, node: Option<&str>) -> anyhow::Result<Edited> {
 }
 
 /// `text`, if it loads and uses `node`.
-fn checked(text: &str, node: Option<&str>, notes: Vec<&'static str>) -> anyhow::Result<Edited> {
+fn checked(
+    text: &str,
+    node: Option<&[String]>,
+    notes: Vec<&'static str>,
+) -> anyhow::Result<Edited> {
     let config = Config::parse(text).context("the settings, changed")?;
-    if config.exit_node.use_node.as_deref() != node.map(str::trim) {
+    if config.exit_node.use_nodes != trimmed(node) {
         bail!(
             "the settings, changed, would use {:?}",
-            config.exit_node.use_node
+            config.exit_node.use_nodes
         );
     }
     if node.is_none() && config.exit_node.offer && !config.exit_node.old_form {
@@ -155,11 +165,11 @@ fn checked(text: &str, node: Option<&str>, notes: Vec<&'static str>) -> anyhow::
 }
 
 /// What to write by hand where the settings can't be changed safely.
-pub fn by_hand(node: Option<&str>) -> String {
+pub fn by_hand(node: Option<&[String]>) -> String {
     match node {
         Some(node) => format!(
             "change it by hand: under `exit_node:`, write `use: {}` and `offer: false`",
-            scalar(node)
+            use_value(node)
         ),
         None => "change it by hand: under `exit_node:`, take `use:` out and write `offer: false` if `offer` isn't written".into(),
     }
@@ -169,6 +179,25 @@ pub fn by_hand(node: Option<&str>) -> String {
 fn is_key(line: &str, name: &str) -> bool {
     line.strip_prefix(name)
         .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// The names, trimmed; none for `None`.
+fn trimmed(node: Option<&[String]>) -> Vec<String> {
+    node.unwrap_or_default()
+        .iter()
+        .map(|name| name.trim().to_owned())
+        .collect()
+}
+
+/// `use`'s value: one name, or a list of them in the order they are tried.
+fn use_value(node: &[String]) -> String {
+    match node {
+        [one] => scalar(one),
+        several => {
+            let names: Vec<String> = several.iter().map(|name| scalar(name)).collect();
+            format!("[{}]", names.join(", "))
+        }
+    }
 }
 
 /// A YAML scalar for a node's name or address: quoted, so that no name means something else.
@@ -213,12 +242,18 @@ mod tests {
     const BASE: &str = "# The node.\nkey_file: k\n";
 
     fn uses(text: &str) -> Option<String> {
-        Config::parse(text).unwrap().exit_node.use_node
+        let nodes = Config::parse(text).unwrap().exit_node.use_nodes;
+        (!nodes.is_empty()).then(|| nodes.join(", "))
     }
 
     fn edit(text: &str, node: Option<&str>) -> (String, Vec<&'static str>) {
-        let edited = exit_node_use(text, node).unwrap();
+        let node = node.map(|node| vec![node.to_owned()]);
+        let edited = exit_node_use(text, node.as_deref()).unwrap();
         (edited.text, edited.notes)
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
     }
 
     /// No exit_node key: one is written for `use`, and `off` has nothing to change; settings that
@@ -287,8 +322,8 @@ mod tests {
         assert_eq!(edit(text, None), (text.into(), vec![]));
         assert!(exit_node_use("key_file: k\nexit_node: { use: nas }\n", None).is_err());
         // Settings that don't load aren't changed.
-        assert!(exit_node_use("exit_node: [\n", Some("nas")).is_err());
-        assert!(by_hand(Some("nas")).contains("use: \"nas\""));
+        assert!(exit_node_use("exit_node: [\n", Some(&names(&["nas"]))).is_err());
+        assert!(by_hand(Some(&names(&["nas"]))).contains("use: \"nas\""));
     }
 
     /// A name with YAML's own characters stays a name.
@@ -296,7 +331,27 @@ mod tests {
     fn names_are_quoted() {
         let (text, _) = edit(BASE, Some("a: \"b\" # c"));
         assert_eq!(uses(&text).as_deref(), Some("a: \"b\" # c"));
-        assert!(exit_node_use(BASE, Some("  ")).is_err());
+        assert!(exit_node_use(BASE, Some(&names(&["  "]))).is_err());
+    }
+
+    /// Several exit nodes, tried in order, with `auto`: written as a list, and read back as one.
+    #[test]
+    fn a_list_of_exit_nodes() {
+        let list = names(&["nas", "auto"]);
+        let edited = exit_node_use(BASE, Some(&list)).unwrap();
+        assert_eq!(
+            edited.text,
+            "# The node.\nkey_file: k\nexit_node:\n  use: [\"nas\", \"auto\"]\n"
+        );
+        assert_eq!(uses(&edited.text).as_deref(), Some("nas, auto"));
+        // One of them again: a scalar.
+        let (one, _) = edit(&edited.text, Some("mini"));
+        assert_eq!(uses(&one).as_deref(), Some("mini"));
+        assert!(one.contains("  use: \"mini\"\n"), "{one}");
+        // A list that the settings would refuse isn't written.
+        let twice = exit_node_use(BASE, Some(&names(&["nas", "NAS"]))).unwrap_err();
+        assert!(twice.to_string().contains("twice"), "{twice}");
+        assert!(exit_node_use(BASE, Some(&[])).is_err());
     }
 
     /// The file is replaced whole, with its owner and permissions, and nothing is left beside it.

@@ -304,8 +304,14 @@ fn link(url: &str) -> Option<String> {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Using {
-    /// As the configuration names it.
+    /// As the configuration names them, in the order they are tried.
     pub node: String,
+    /// The name of the exit node in use, if one is.
+    pub chosen: Option<String>,
+    /// Why it was chosen, such as `nas (first choice)`.
+    pub label: Option<String>,
+    /// Every exit node that offers itself, in the order they are tried, with its score.
+    pub candidates: Vec<taillight_exitnodes::Candidate>,
     /// Whether it is there and offers itself: then the host's traffic goes through it.
     pub there: bool,
     /// Whether the host's traffic goes out directly while it isn't, instead of nowhere.
@@ -322,6 +328,30 @@ pub struct Using {
 }
 
 impl Using {
+    /// The exit nodes that offer themselves, for status: each with its score, or why it has none.
+    fn candidates_text(&self) -> Option<String> {
+        if self.candidates.is_empty() {
+            return None;
+        }
+        let each = self.candidates.iter().map(|node| {
+            let mut text = match node.score_ms {
+                Some(score) => format!("{} {score} ms", node.name),
+                None => format!("{} unmeasured", node.name),
+            };
+            if !node.direct {
+                text.push_str(" by relay");
+            }
+            if node.loss_percent > 0 {
+                text.push_str(&format!(", {} % lost", node.loss_percent));
+            }
+            if node.failed_recently {
+                text.push_str(", failed recently");
+            }
+            text
+        });
+        Some(each.collect::<Vec<_>>().join("; "))
+    }
+
     fn text(&self) -> String {
         if let Some(why) = &self.not_blocked {
             return format!(
@@ -330,7 +360,10 @@ impl Using {
             );
         }
         match (self.there, self.direct_when_gone) {
-            (true, _) => format!("{}: this machine's traffic goes through it", self.node),
+            (true, _) => format!(
+                "{}: this machine's traffic goes through it",
+                self.label.as_deref().unwrap_or(&self.node)
+            ),
             (false, false) => format!(
                 "{} is not there: this machine reaches the internet only once it is",
                 self.node
@@ -1114,6 +1147,9 @@ impl Status {
         line("Exit node", self.exit_node_text());
         if let Some(using) = &self.using {
             line("Using", using.text());
+            if let Some(candidates) = using.candidates_text() {
+                line("Exits", candidates);
+            }
             if !using.strict_rp_filter.is_empty() {
                 line(
                     "Neighbours",
@@ -1488,6 +1524,54 @@ mod tests {
         ));
         status.using = None;
         assert_eq!(using(&status), "");
+    }
+
+    /// A list with `auto`: which one is in use and why, and each exit node with its score.
+    #[test]
+    fn status_says_how_the_exit_nodes_are_chosen() {
+        let candidate =
+            |name: &str, score: Option<u32>, direct: bool| taillight_exitnodes::Candidate {
+                id: format!("id-{name}"),
+                name: name.into(),
+                score_ms: score,
+                round_trip_ms: score,
+                direct,
+                ..Default::default()
+            };
+        let mut far = candidate("egress-3", Some(140), false);
+        far.loss_percent = 20;
+        far.failed_recently = true;
+        let status = Status {
+            using: Some(Using {
+                node: "egress-2, auto".into(),
+                chosen: Some("egress-2".into()),
+                label: Some("egress-2 (first choice)".into()),
+                candidates: vec![
+                    candidate("egress-2", Some(12), true),
+                    far,
+                    candidate("egress-4", None, true),
+                ],
+                there: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let text = status.text();
+        assert!(
+            text.contains(
+                "Using      egress-2 (first choice): this machine's traffic goes through it"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Exits      egress-2 12 ms; egress-3 140 ms by relay, 20 % lost, failed recently; egress-4 unmeasured"),
+            "{text}"
+        );
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["using"]["chosen"], "egress-2");
+        assert_eq!(json["using"]["candidates"][1]["score_ms"], 140);
+        let back: Status = serde_json::from_value(json).unwrap();
+        assert_eq!(back, status);
     }
 
     #[test]

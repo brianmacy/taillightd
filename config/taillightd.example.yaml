@@ -34,9 +34,14 @@ exit_node:
   # as before 0.2, still mean this, with a warning, until 1.0.)
   offer: true
   # Or send this host's own internet traffic out through another exit node: its name or
-  # tailnet address. Not both: offering and using at once is refused, as in Go. See
-  # docs/adr/0002-using-an-exit-node.md.
+  # tailnet address, or a list of them tried in order, with `auto` for any other that offers
+  # itself, the best measured first. Not both: offering and using at once is refused, as in Go.
+  # See docs/adr/0002-using-an-exit-node.md.
   # use: egress-2
+  # use: [egress-2, egress-3, auto]
+  # Whether `auto` moves from a working exit node to a clearly better one: `when_idle`, only
+  # while this host's traffic is quiet, or `never`, only when the one in use fails.
+  # auto_switch: when_idle
   # Whether the host's LANs stay off the tunnel. Link-local addresses (a cloud's metadata
   # service), multicast and broadcast always do.
   # allow_lan: false

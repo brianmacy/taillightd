@@ -24,6 +24,7 @@ mod dns;
 mod doh;
 mod edit;
 mod enroll;
+mod exit_auto;
 mod exit_use;
 mod firewall;
 mod forward;
@@ -71,9 +72,10 @@ usage: taillightd <command> [config.yaml]
   check    check the settings
   run      run the node (the service taillightd does)
   ssh      let the tailnet log in (the service taillightd-ssh does)
-  exit-node use <node>
-           send this machine's traffic through that exit node (a name or tailnet address):
-           the settings are changed, and a running taillightd follows them at once
+  exit-node use <node>...
+           send this machine's traffic through those exit nodes, tried in this order (names,
+           tailnet addresses, or `auto` for any other): the settings are changed, and a running
+           taillightd follows them at once
   exit-node off
            let this machine out directly again: the settings use no exit node, and what
            `when_gone: block` left in place is taken away; with --rules-only, only that, with
@@ -107,7 +109,19 @@ fn main() -> anyhow::Result<()> {
     let exit_node = match args.first().map(String::as_str) {
         Some("exit-node") => match args.get(1).map(String::as_str) {
             Some("off" | "block") => Some((args.remove(1), None)),
-            Some("use") if args.len() >= 3 => Some((args.remove(1), Some(args.remove(1)))),
+            Some("use") if args.len() >= 3 => {
+                // The names, then the settings file if one is given: it has a `/` or ends in
+                // `.yaml`, which no node's name does.
+                let is_path = |arg: &String| {
+                    arg.contains('/') || arg.ends_with(".yaml") || arg.ends_with(".yml")
+                };
+                let end = match args.last() {
+                    Some(last) if args.len() > 3 && is_path(last) => args.len() - 1,
+                    _ => args.len(),
+                };
+                let nodes: Vec<String> = args.drain(2..end).collect();
+                Some((args.remove(1), Some(nodes)))
+            }
             _ => bail!(USAGE),
         },
         _ => None,
@@ -141,7 +155,7 @@ fn main() -> anyhow::Result<()> {
                 let _only = only_instance(state_dir(&config), std::path::Path::new(RUN_DIR))?;
                 block_on(exit_node_block(&config))
             }
-            Some((_, Some(node))) => block_on(set_exit_node(&path, Some(&node))),
+            Some((_, Some(nodes))) => block_on(set_exit_node(&path, Some(&nodes))),
             _ if rules_only => block_on(exit_node_rules_off(&path)),
             _ => block_on(set_exit_node(&path, None)),
         },
@@ -336,9 +350,10 @@ fn own_sockets_past_the_tunnel(config: &Config) -> anyhow::Result<()> {
 /// daemon goes on, as the node is needed to put it right, and says so in the log and in `status`
 /// until the exit node's own round puts the rules in place.
 async fn block_before_the_device(config: &Config, daemon: &Daemon) {
-    let Some(node) = &config.exit_node.use_node else {
+    if !config.exit_node.uses() {
         return;
-    };
+    }
+    let node = config.exit_node.use_nodes.join(", ");
     let not_blocked = match block_early(config).await {
         Ok(false) => return,
         Ok(true) => {
@@ -355,7 +370,7 @@ async fn block_before_the_device(config: &Config, daemon: &Daemon) {
         }
     };
     daemon.using(control::Using {
-        node: node.clone(),
+        node,
         not_blocked,
         ..Default::default()
     });
@@ -365,7 +380,7 @@ async fn block_before_the_device(config: &Config, daemon: &Daemon) {
 /// settings use an exit node with `when_gone: block`; whether they do.
 async fn block_early(config: &Config) -> anyhow::Result<bool> {
     let exit = &config.exit_node;
-    if exit.use_node.is_none() || exit.when_gone != config::WhenGone::Block {
+    if !exit.uses() || exit.when_gone != config::WhenGone::Block {
         return Ok(false);
     }
     let tun = &config.tun.name;
@@ -411,7 +426,7 @@ async fn stop_using(config: &Config, exit: &config::ExitNode) {
     if let Err(e) = dns::give_back(&config.tun.name).await {
         tracing::warn!(error = %format!("{e:#}"), "taking the tunnel's resolvers away");
     }
-    if exit.use_node.is_some() && exit.when_gone == config::WhenGone::Block {
+    if exit.uses() && exit.when_gone == config::WhenGone::Block {
         tracing::warn!(
             "this machine reaches the internet only through the exit node, also while taillightd is stopped: `taillightd exit-node off` lets it out directly"
         );
@@ -622,7 +637,7 @@ fn reload(
 /// followed at once: by the daemon if it runs; if it doesn't, with `off`, by taking away what a
 /// stop under `when_gone: block` left. Settings that can't be read or changed don't keep `off`
 /// from that.
-async fn set_exit_node(path: &std::path::Path, node: Option<&str>) -> anyhow::Result<()> {
+async fn set_exit_node(path: &std::path::Path, node: Option<&[String]>) -> anyhow::Result<()> {
     // Settings that can't be changed safely are left as they are, with what to write by hand.
     let edited = std::fs::read_to_string(path)
         .with_context(|| format!("reading {}", path.display()))
@@ -650,7 +665,7 @@ async fn set_exit_node(path: &std::path::Path, node: Option<&str>) -> anyhow::Re
         }
     };
     let what = match node {
-        Some(node) => format!("the settings use {}", control::shown(node)),
+        Some(node) => format!("the settings use {}", control::shown(&node.join(", "))),
         None => "the settings use no exit node".into(),
     };
     if control::runs(&config.socket) {
@@ -731,7 +746,7 @@ async fn use_exit_node(
         return std::future::pending().await;
     }
     loop {
-        while exit_node.borrow_and_update().use_node.is_none() {
+        while !exit_node.borrow_and_update().uses() {
             exit_node
                 .changed()
                 .await
@@ -753,6 +768,28 @@ async fn use_exit_node(
         daemon.not_using();
         tracing::info!("no exit node any more: this machine goes out directly");
     }
+}
+
+/// What a probe or a round of pings measured, for the choice of exit node.
+enum Measured {
+    /// A round of probes through the node in use, with what the tunnel says of it if none answered.
+    Probed {
+        node: String,
+        answered: bool,
+        tunnel: Option<taillight_exitnodes::Tunnel>,
+        began: tokio::time::Instant,
+    },
+    /// Each exit node's round trips.
+    Pinged(Vec<(String, Vec<Option<Duration>>)>),
+}
+
+/// The name of the peer with the stable id `node`, for the log.
+fn shown_node(peers: &[taillight_exitnodes::Peer], node: &str) -> String {
+    let name = peers
+        .iter()
+        .find(|peer| peer.id == node)
+        .map(|peer| peer.name.as_str());
+    name.unwrap_or(node).to_owned()
 }
 
 /// [`use_exit_node`] while the settings name an exit node; returns once they name none.
@@ -794,28 +831,45 @@ async fn use_while_named(
     let settle = config.changes.settle();
     let mut last = None;
     let mut names: Option<(Vec<std::net::IpAddr>, bool)> = None;
+    // The choice between the exit nodes, with what the probes and pings measure, which come back
+    // from their tasks by `measured`.
+    let mut failover = taillight_exitnodes::Failover::default();
+    let (measuring, mut measured) = tokio::sync::mpsc::channel::<Measured>(4);
+    let mut traffic = exit_auto::Traffic::new(
+        daemon.counters.to_tailnet.load(Relaxed),
+        tokio::time::Instant::now(),
+    );
+    let (mut probe_at, mut ping_at) = (tokio::time::Instant::now(), tokio::time::Instant::now());
+    let (mut probing, mut pinging) = (false, false);
+    let mut probed: Option<String> = None;
     loop {
         let exit = exit_node.borrow_and_update().clone();
-        let Some(wanted) = exit.use_node.as_ref() else {
+        if !exit.uses() {
             return Ok(());
-        };
+        }
+        let wanted = exit.use_nodes.join(", ");
+        let wanted = &wanted;
         let names_now = (exit.resolvers.clone(), exit.allow_lan);
         if names.as_ref() != Some(&names_now) {
             look_names_up(config, &exit).await;
             names = Some(names_now);
         }
-        let peer = match wanted.parse::<std::net::IpAddr>() {
-            Ok(ip) => device.peer_by_tailnet_ip(ip).await?,
-            Err(_) => device.peer_by_name(wanted).await?,
-        };
-        let there = peer
-            .filter(|peer| {
-                peer.offers_exit_node()
-                    && !peer.expired
-                    && !matches!(peer.status, tailscale::NodeStatus::Offline(_))
-            })
-            .map(|peer| peer.stable_id);
-        let direct = there.is_none() && exit.when_gone == config::WhenGone::Direct;
+        let nodes = device.peers().await?;
+        let paths = device.peer_paths().await.unwrap_or_default();
+        let peers = exit_auto::peers(&nodes, &paths);
+        let at = tokio::time::Instant::now();
+        let busy = traffic.note(daemon.counters.to_tailnet.load(Relaxed), at);
+        let choice = failover.choose(&exit.wanted(), &peers, traffic.quiet(at), at.into_std());
+        let there = choice
+            .node
+            .as_ref()
+            .map(|id| tailscale::StableNodeId(id.clone()));
+        let chosen = choice
+            .node
+            .as_ref()
+            .and_then(|id| peers.iter().find(|peer| peer.id == *id))
+            .map(|peer| peer.name.clone());
+        let direct = !choice.default_routes;
         let lan = if exit.allow_lan {
             host::lan_subnets(tun).await?
         } else {
@@ -831,9 +885,16 @@ async fn use_while_named(
             true => exit_use::gateways(&routes, &strict, &lan),
             false => Vec::new(),
         };
-        let now = (wanted.clone(), there, direct, lan, gateways, strict);
-        if last.as_ref() != Some(&now) {
-            let (wanted, there, direct, lan, gateways, strict) = &now;
+        let now = (
+            (wanted.clone(), choice.label.clone()),
+            there,
+            direct,
+            lan,
+            gateways,
+            strict,
+        );
+        if last.as_ref().map(|(before, _)| before) != Some(&now) {
+            let ((wanted, label), there, direct, lan, gateways, strict) = &now;
             let prefs = tailscale::RoutePrefs {
                 exit_node: there.clone(),
                 accept_subnet_routes: true,
@@ -849,7 +910,11 @@ async fn use_while_named(
                     .cloned()
                     .collect(),
             };
-            if !strict.is_empty() && last.as_ref().is_none_or(|(.., before)| before != strict) {
+            if !strict.is_empty()
+                && last
+                    .as_ref()
+                    .is_none_or(|((.., before), _)| before != strict)
+            {
                 tracing::warn!(
                     interfaces = ?strict,
                     "{}",
@@ -857,7 +922,11 @@ async fn use_while_named(
                 );
             }
             match (there, direct) {
-                (Some(_), _) => tracing::info!(node = wanted, ?lan, "using the exit node"),
+                (Some(_), _) => tracing::info!(
+                    node = label.as_deref().unwrap_or(wanted),
+                    ?lan,
+                    "using the exit node"
+                ),
                 (None, true) => tracing::warn!(
                     node = wanted,
                     "the exit node is not there: going out directly"
@@ -867,16 +936,79 @@ async fn use_while_named(
                     "the exit node is not there: this machine's traffic goes nowhere until it is"
                 ),
             }
+            last = Some((now, stalling));
+        }
+        if let Some(((_, there, _, _, _, strict), stalling)) = &last {
             daemon.using(control::Using {
                 node: wanted.clone(),
+                chosen: chosen.clone(),
+                label: choice.label.clone(),
+                candidates: failover.status(&exit.wanted(), &peers, at.into_std()),
                 there: there.is_some(),
                 direct_when_gone: exit.when_gone == config::WhenGone::Direct,
                 strict_rp_filter: strict.clone(),
-                stalling,
+                stalling: stalling.clone(),
                 not_blocked: None,
             });
-            last = Some(now);
         }
+        // A round of probes through the node in use when due, and pings of every exit node.
+        let in_use = failover.current().map(str::to_owned);
+        if in_use.is_none() {
+            probed = None;
+        }
+        if let Some(node) = in_use.filter(|_| !probing && at >= probe_at) {
+            probing = true;
+            let wait = match probed.as_deref() == Some(node.as_str()) {
+                true => exit_auto::PROBE_WAIT,
+                false => exit_auto::PROBE_FIRST_WAIT,
+            };
+            probed = Some(node.clone());
+            let resolvers = match exit.resolvers.is_empty() {
+                true => config::ExitNode::default().resolvers,
+                false => exit.resolvers.clone(),
+            };
+            let key = nodes
+                .iter()
+                .find(|peer| peer.stable_id.0 == node)
+                .map(|peer| peer.node_key);
+            let (measuring, device) = (measuring.clone(), device.clone());
+            let before = daemon.counters.from_tailnet.load(Relaxed);
+            let counters = daemon.counters.clone();
+            tokio::spawn(async move {
+                let began = tokio::time::Instant::now();
+                let answered = exit_auto::probe_round(&resolvers, wait).await
+                    // Anything that came back from the tailnet meanwhile says it works too.
+                    || counters.from_tailnet.load(Relaxed) > before;
+                let tunnel = match (answered, key) {
+                    (false, Some(key)) => device.peer_health().await.ok().and_then(|health| {
+                        let (_, health) = health.into_iter().find(|(k, _)| *k == key)?;
+                        Some(exit_auto::tunnel(&health))
+                    }),
+                    _ => None,
+                };
+                let probed = Measured::Probed {
+                    node,
+                    answered,
+                    tunnel,
+                    began,
+                };
+                _ = measuring.send(probed).await;
+            });
+        }
+        if !pinging && at >= ping_at {
+            pinging = true;
+            ping_at = at + exit_auto::PING_EVERY;
+            let (measuring, nodes) = (measuring.clone(), exit_auto::to_ping(&failover, &peers));
+            tokio::spawn(async move {
+                let pinged = exit_auto::ping_all(nodes).await;
+                _ = measuring.send(Measured::Pinged(pinged)).await;
+            });
+        }
+        let next = if probing {
+            ping_at
+        } else {
+            probe_at.min(ping_at)
+        };
         let networks_changed = async {
             match &mut networks {
                 Some(watching) => watching.next(settle).await,
@@ -896,6 +1028,28 @@ async fn use_while_named(
             changed = changes.changed() => changed.context("following the peers")?,
             changed = exit_node.changed() => changed.context("following the settings")?,
             _ = every.tick() => look = ruleset.is_none(),
+            () = tokio::time::sleep_until(next) => {}
+            Some(measured) = measured.recv() => match measured {
+                Measured::Probed { node, answered, tunnel, began } => {
+                    probing = false;
+                    let at = tokio::time::Instant::now();
+                    probe_at = at + exit_auto::probe_pause(!answered, busy);
+                    if failover.probed_with(&node, answered, tunnel, began.into_std(), at.into_std()) {
+                        // The choice is made again now, and the next node probed at once.
+                        probe_at = at;
+                        tracing::warn!(node = %shown_node(&peers, &node), "the exit node in use doesn't answer: choosing again");
+                    }
+                }
+                Measured::Pinged(pinged) => {
+                    pinging = false;
+                    let at = std::time::Instant::now();
+                    for (node, round_trips) in pinged {
+                        for round_trip in round_trips {
+                            failover.pinged(&node, round_trip, at);
+                        }
+                    }
+                }
+            },
             seen = networks_changed => if seen.is_none() {
                 tracing::warn!("the kernel's reports of routes ended: looking at gateways in rounds");
                 networks = None;
@@ -928,7 +1082,7 @@ async fn use_while_named(
                         error = %format!("{e:#}"),
                         "the connection marks were gone and can't be put back"
                     );
-                    if let Some((_, _, direct, lan, ..)) = &last {
+                    if let Some(((_, _, direct, lan, ..), _)) = &last {
                         let table = exit_node.borrow().table;
                         exit_use::apply(tun, table, *direct, lan, &[]).await?;
                     }
@@ -1341,7 +1495,7 @@ async fn set_up_firewall(
         offered: config.advertise_routes.clone(),
         clamp_mss: config.clamp_mss,
         ssh_port: config.ssh.as_ref().map(|ssh| ssh.port),
-        using: config.exit_node.use_node.is_some(),
+        using: config.exit_node.uses(),
     };
     if config.firewall == config::Firewall::External {
         let off = host::forwarding_off();
@@ -1952,7 +2106,7 @@ while True:
         };
         gets_out();
         let now = Config::load(&settings).unwrap().exit_node;
-        assert!(now.use_node.is_none() && !now.offer, "{now:?}");
+        assert!(!now.uses() && !now.offer, "{now:?}");
         // As the package's removal does, with settings that can't be read: only what is
         // recognizably taillightd's goes, not a route of somebody else's in table 52.
         assert!(block_early(&config).await.unwrap(), "blocked again");

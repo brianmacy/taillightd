@@ -63,8 +63,11 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExitNode {
     pub offer: bool,
-    /// The exit node to use: a node's name or a tailnet address.
-    pub use_node: Option<String>,
+    /// The exit nodes to use, in the order they are tried: names, tailnet addresses, and `auto`
+    /// for any other that offers itself (Taillight's ADR 0007). Empty for none.
+    pub use_nodes: Vec<String>,
+    /// Whether `auto` moves from a working exit node to a clearly better one.
+    pub auto_switch: AutoSwitch,
     /// Whether the host's LANs stay off the tunnel.
     pub allow_lan: bool,
     pub when_gone: WhenGone,
@@ -83,7 +86,8 @@ impl Default for ExitNode {
     fn default() -> Self {
         Self {
             offer: true,
-            use_node: None,
+            use_nodes: Vec::new(),
+            auto_switch: AutoSwitch::WhenIdle,
             allow_lan: false,
             when_gone: WhenGone::Block,
             table: 52,
@@ -99,6 +103,59 @@ impl Default for ExitNode {
 
 /// Quad9's resolvers, the default `exit_node.resolvers`.
 const QUAD9: [&str; 4] = ["9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"];
+
+/// Whether `auto` moves from a working exit node to a clearly better one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoSwitch {
+    /// Only while the host's traffic through it is quiet, so no busy flow is cut.
+    #[default]
+    WhenIdle,
+    /// Only when the exit node in use fails.
+    Never,
+}
+
+impl From<AutoSwitch> for taillight_exitnodes::AutoSwitch {
+    fn from(value: AutoSwitch) -> Self {
+        match value {
+            AutoSwitch::WhenIdle => Self::WhenIdle,
+            AutoSwitch::Never => Self::Never,
+        }
+    }
+}
+
+impl From<WhenGone> for taillight_exitnodes::WhenNone {
+    fn from(value: WhenGone) -> Self {
+        match value {
+            WhenGone::Block => Self::Block,
+            WhenGone::Direct => Self::Direct,
+        }
+    }
+}
+
+impl ExitNode {
+    /// Whether the settings use an exit node.
+    pub fn uses(&self) -> bool {
+        !self.use_nodes.is_empty()
+    }
+
+    /// What the settings want of the exit nodes, for the choice.
+    pub fn wanted(&self) -> taillight_exitnodes::Wanted<'_> {
+        taillight_exitnodes::Wanted {
+            list: &self.use_nodes,
+            when_none: self.when_gone.into(),
+            auto_switch: self.auto_switch.into(),
+        }
+    }
+}
+
+/// `exit_node.use`: one name, or a list of them.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum UseNodes {
+    One(String),
+    List(Vec<String>),
+}
 
 /// What happens to the host's traffic while the exit node it uses is gone.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -117,7 +174,9 @@ struct ExitNodeTable {
     #[serde(default)]
     offer: Option<bool>,
     #[serde(default, rename = "use")]
-    use_node: Option<String>,
+    use_nodes: Option<UseNodes>,
+    #[serde(default)]
+    auto_switch: AutoSwitch,
     #[serde(default)]
     allow_lan: bool,
     #[serde(default)]
@@ -145,11 +204,20 @@ impl ExitNode {
                 ..Self::default()
             },
             Form::Table(table) => {
-                let use_node = table.use_node.filter(|name| !name.trim().is_empty());
+                let use_nodes = match table.use_nodes {
+                    None => Vec::new(),
+                    // An empty name is none.
+                    Some(UseNodes::One(name)) if name.trim().is_empty() => Vec::new(),
+                    Some(UseNodes::One(name)) => vec![name.trim().to_owned()],
+                    Some(UseNodes::List(names)) => {
+                        names.iter().map(|name| name.trim().to_owned()).collect()
+                    }
+                };
                 Self {
                     // Offering is the default only for a node that uses none.
-                    offer: table.offer.unwrap_or(use_node.is_none()),
-                    use_node,
+                    offer: table.offer.unwrap_or(use_nodes.is_empty()),
+                    use_nodes,
+                    auto_switch: table.auto_switch,
                     allow_lan: table.allow_lan,
                     when_gone: table.when_gone,
                     table: table.table.unwrap_or(52),
@@ -547,22 +615,19 @@ impl Config {
             bail!("ssh.port must be above 0 and differ from peer_api.port");
         }
         let exit_node = &self.exit_node;
-        if exit_node.offer && exit_node.use_node.is_some() {
+        if exit_node.offer && exit_node.uses() {
             bail!(
                 "exit_node: offering and using an exit node at once is refused, as Go refuses it"
             );
         }
-        if exit_node.use_node.as_deref() == Some("auto") {
-            bail!("exit_node.use: `auto` is not built yet; name the exit node");
+        if let Err(why) = taillight_exitnodes::validate(&exit_node.use_nodes) {
+            bail!("exit_node.use: {why}");
         }
         // 0 is none, 253 to 255 are the kernel's default, main and local tables.
         if exit_node.table == 0 || (253..=255).contains(&exit_node.table) {
             bail!("exit_node.table must not be 0, 253, 254 or 255: those are the kernel's");
         }
-        if exit_node.use_node.is_some()
-            && self.firewall == Firewall::External
-            && !exit_node.external_marks
-        {
+        if exit_node.uses() && self.firewall == Firewall::External && !exit_node.external_marks {
             bail!(
                 "exit_node.use with `firewall: external` needs the host's firewall to mark connections \
                  as docs/adr/0002-using-an-exit-node.md says, and `exit_node.external_marks: true`"
@@ -572,7 +637,7 @@ impl Config {
         // as `taillightd exit-node off` leaves one; the old `exit_node: false` says nothing of that.
         if exit_node.old_form
             && !exit_node.offer
-            && exit_node.use_node.is_none()
+            && !exit_node.uses()
             && self.advertise_routes.is_empty()
         {
             bail!("nothing to do: set `exit_node.offer`, `exit_node.use` or `advertise_routes`");
@@ -713,21 +778,38 @@ mod tests {
             Config::parse(&text).map(|c| c.exit_node)
         };
         let old = with("exit_node: true\n").unwrap();
-        assert!(old.offer && old.old_form && old.use_node.is_none());
+        assert!(old.offer && old.old_form && !old.uses());
         let routes = with("exit_node: false\n").map(|_| ());
         assert!(routes.is_err(), "nothing to do");
         let only_in_the_tailnet = with("exit_node:\n  offer: false\n").unwrap();
-        assert!(!only_in_the_tailnet.offer && only_in_the_tailnet.use_node.is_none());
+        assert!(!only_in_the_tailnet.offer && !only_in_the_tailnet.uses());
         let using = with("exit_node:\n  use: egress-2\n  allow_lan: true\n").unwrap();
         assert_eq!(
             using,
             ExitNode {
                 offer: false,
-                use_node: Some("egress-2".into()),
+                use_nodes: vec!["egress-2".into()],
                 allow_lan: true,
                 ..ExitNode::default()
             }
         );
+        // A list, tried in order, with `auto` for any other.
+        let list =
+            with("exit_node:\n  use: [egress-2, \" 100.64.0.9 \", auto]\n  auto_switch: never\n");
+        let list = list.unwrap();
+        assert_eq!(list.use_nodes, ["egress-2", "100.64.0.9", "auto"]);
+        assert_eq!(list.auto_switch, AutoSwitch::Never);
+        assert_eq!(
+            with("exit_node:\n  use: auto\n").unwrap().use_nodes,
+            ["auto"]
+        );
+        for twice in ["[egress-2, EGRESS-2]", "[auto, auto]", "[egress-2, \"\"]"] {
+            let refused = with(&format!("exit_node:\n  use: {twice}\n")).unwrap_err();
+            assert!(
+                format!("{refused:#}").contains("exit_node.use"),
+                "{refused:#}"
+            );
+        }
         let direct = with("exit_node:\n  use: 100.64.0.9\n  when_gone: direct\n  table: 60\n");
         let direct = direct.unwrap();
         assert_eq!((direct.when_gone, direct.table), (WhenGone::Direct, 60));
@@ -762,7 +844,11 @@ mod tests {
             ("name: taillight0", "name: .."),
             ("name: taillight0", "name: default"),
             ("  # use: egress-2", "  use: egress-2"),
-            ("  offer: true", "  offer: false\n  use: auto"),
+            ("  offer: true", "  offer: false\n  use: [auto, auto]"),
+            (
+                "  offer: true",
+                "  offer: false\n  use: auto\n  auto_switch: always",
+            ),
             (
                 "  offer: true",
                 "  offer: false\n  use: egress-2\n  table: 254",

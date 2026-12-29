@@ -989,13 +989,13 @@ mod tests {
         use crate::config::{ExitNode, WhenGone};
         let old = ExitNode {
             offer: false,
-            use_node: Some("egress-2".into()),
+            use_nodes: vec!["egress-2".into()],
             ..ExitNode::default()
         };
         assert_eq!(reloadable(&old, &old.clone()), Ok(false));
         for new in [
             ExitNode {
-                use_node: Some("egress-3".into()),
+                use_nodes: vec!["egress-3".into()],
                 ..old.clone()
             },
             ExitNode {
@@ -1008,7 +1008,7 @@ mod tests {
             },
             // `taillightd exit-node off`, and `use` again after it.
             ExitNode {
-                use_node: None,
+                use_nodes: Vec::new(),
                 ..old.clone()
             },
         ] {
@@ -1017,7 +1017,7 @@ mod tests {
         }
         for new in [
             ExitNode {
-                use_node: None,
+                use_nodes: Vec::new(),
                 offer: true,
                 ..old.clone()
             },

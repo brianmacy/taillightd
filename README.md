@@ -179,6 +179,20 @@ exit_node:
   when_gone: block      # or direct: out directly while that node is gone
 ```
 
+`use` may also be a list, tried in order, with `auto` for any other node that offers itself:
+`use: [egress-2, egress-3, auto]`. The choice is Taillight's (its ADR 0007, through the
+`taillight-exitnodes` crate). A round of DNS probes through the node in use (a query for the root's
+name servers to `exit_node.resolvers`, every 2 s while the machine sends, every 10 s while it is quiet)
+fails it after two rounds without an answer, or at once when the tunnel says the node is gone; the next
+one on the list that works takes over. A failed node is left alone for 30 s, doubling up to 5 min, and
+one earlier in the list is used again once it has been online for 60 s and answered a ping. Every
+online exit node is pinged once a minute, while the settings use an exit node, for `auto`'s order: the
+best round trip first, with penalties for a relay, loss and a recent failure. With `auto_switch:
+when_idle` (the default), `auto` moves to a clearly better node (30 % and 20 ms better for 3 min, after
+10 min on the one in use) only while the machine is quiet; with `never`, only when the one in use fails.
+Each ping opens a WireGuard session with that node, which tells its owner where this machine is.
+`status` lists each exit node with its score.
+
 The machine's traffic goes into the tunnel by routing table 52 (`table`), with Go's rules; the node's
 own traffic (control, DERP, its peers, its uplink checks and its own DNS) goes past it by the main table,
 by the mark `0x80000`. Connections that come in on another interface, an admin's SSH among them, are
@@ -203,7 +217,8 @@ leaves. At boot `taillightd-block.service` (pulled in by `taillightd.service`; o
 `rc-update add taillightd-block boot`) holds the rest back from before the network comes up; without
 it, the machine goes out directly until taillightd starts. If that can't be done, the log and `status`
 say the machine goes out directly though it shouldn't.
-`sudo taillightd exit-node use egress-2` and `sudo taillightd exit-node off` change `use` in the settings,
+`sudo taillightd exit-node use egress-2` (or several: `exit-node use egress-2 auto`) and
+`sudo taillightd exit-node off` change `use` in the settings,
 keeping their comments, order, owner and mode, and a running taillightd follows at once; if it can't, the
 command fails and says why. `use` turns a written `offer: true` into `false`; `off` writes `offer: false`
 where `offer` isn't written, so that the machine doesn't start offering itself, and leaves a written one;
@@ -213,7 +228,7 @@ takes that link away; `exit-node off --rules-only` does only that, leaving the s
 removing the package does (only `purge` takes the settings away). Where it can't read them, it takes away
 only what is recognizably its own: its rules for table 52, the drop link and its nftables table. With `direct`, the machine goes out
 directly while the node is gone, and when taillightd stops. `status` says which node it uses and whether
-it is there. `systemctl reload taillightd` reads `use`, `allow_lan` and `when_gone` again, also starting or
+it is there. `systemctl reload taillightd` reads `use`, `auto_switch`, `allow_lan` and `when_gone` again, also starting or
 stopping to use one; to offer itself instead, or another `table`, taillightd starts again. The node's own names are looked up with the uplink's resolvers
 (systemd-resolved's own ones, past its stub), and the last addresses found are kept for when none answers.
 With systemd-resolved, the rest of the machine's names are looked up through the exit node, with
