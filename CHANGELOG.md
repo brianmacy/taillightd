@@ -21,10 +21,11 @@ Known limits of this release:
 - After taillightd restarts, its clients' traffic stops for about 2.7 s, or about 7.5 s when a
   client's first handshake with the restarted node is lost and the client waits for its own retry
   5 s later. (#33)
-- With one client sending UDP one datagram at a time, the ping's p99 under load is 4.7 ms against
-  0.1.0's 2.0 (median of 7 rounds), at 1.5 Gbit/s against 1.7. That is the one case of the twelve
-  measured where 0.2.0 is more than 10 % worse.
 - All speeds were measured on one arm64 machine only. (#24)
+
+Corrected 2026-12-29: this entry first also listed a slower ping with one client sending UDP one
+datagram at a time. Measured again beside 0.1.0 in the same rounds, that ping varies as much
+between rounds in both releases, and 0.2.0's is no worse. (#36)
 
 - Using an exit node: `exit_node: { use: <node> }` sends the machine's traffic through another
   node, by Go's table 52 and rules, with the node's own sockets past it by the mark `0x80000`.
