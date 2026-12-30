@@ -447,6 +447,10 @@ pub struct Peer {
     /// How it is reached: an address, `relay` and the DERP region, or `peer relay` and the relay
     /// server. Nothing while it is idle.
     pub path: Option<String>,
+    /// Whether `path` is a direct one that takes small packets only, so that what goes to the peer
+    /// is kept small (tailscale-rs fork #69). An older daemon doesn't send it: full size then; an
+    /// older client ignores it.
+    pub small_packets: bool,
 }
 
 /// What the daemon knows of itself, for the status.
@@ -636,12 +640,13 @@ impl Daemon {
         };
         // All at once: a node that is slow to answer holds the status up for one wait, not for
         // one for each source.
-        let (authorized, node, lock, peers, paths, messages, dropped) = tokio::join!(
+        let (authorized, node, lock, peers, paths, health, messages, dropped) = tokio::join!(
             timeout(ANSWER, device.is_authorized()),
             timeout(ANSWER, device.self_node()),
             timeout(ANSWER, device.tailnet_lock_status()),
             timeout(ANSWER, device.peers()),
             timeout(ANSWER, device.peer_paths()),
+            timeout(ANSWER, device.peer_health()),
             timeout(ANSWER, device.control_messages()),
             timeout(ANSWER, device.dropped_packets()),
         );
@@ -689,6 +694,14 @@ impl Daemon {
                 .into_iter()
                 .flatten()
                 .collect();
+            let small: std::collections::HashSet<_> = health
+                .ok()
+                .and_then(Result::ok)
+                .into_iter()
+                .flatten()
+                .filter(|(_, health)| health.small_packets)
+                .map(|(key, _)| key)
+                .collect();
             status.peers = peers
                 .iter()
                 .map(|peer| Peer {
@@ -705,6 +718,8 @@ impl Daemon {
                         PeerPath::Relay(region) => format!("relay {region}").trim_end().to_owned(),
                         PeerPath::PeerRelay { server, .. } => format!("peer relay {server}"),
                     }),
+                    small_packets: matches!(paths.get(&peer.node_key), Some(PeerPath::Direct(_)))
+                        && small.contains(&peer.node_key),
                 })
                 .collect();
         }
@@ -1212,9 +1227,12 @@ impl Status {
             lines.extend(self.peers.iter().map(|peer| {
                 let address = peer.address.map(|ip| ip.to_string()).unwrap_or_default();
                 let path = match (&peer.path, peer.online) {
-                    (_, Some(false)) => "offline",
-                    (Some(path), _) => path,
-                    (None, _) => "idle",
+                    (_, Some(false)) => "offline".to_owned(),
+                    (Some(path), _) if peer.small_packets => {
+                        format!("direct (small packets) {path}")
+                    }
+                    (Some(path), _) => path.clone(),
+                    (None, _) => "idle".to_owned(),
                 };
                 format!(
                     "{:<name$}  {address:<15}  {:<os$}  {path}",
@@ -1474,6 +1492,7 @@ mod tests {
                 os: "macOS".into(),
                 online: Some(true),
                 path: Some("relay nyc".into()),
+                small_packets: false,
             }],
             ..Default::default()
         };
@@ -1698,6 +1717,56 @@ mod tests {
         // An older daemon's status, without the field, still reads.
         let old: Status = serde_json::from_str(r#"{"version":"0.1.0","state":"running"}"#).unwrap();
         assert_eq!(old.tailnet_lock, None);
+    }
+
+    /// A peer whose direct path takes small packets only (tailscale-rs fork #69): the text says so, a status of
+    /// 0.3.1, without the field, reads as full size, and 0.3.1's reader, whose `Peer` is copied here as it was,
+    /// leaves the new field.
+    #[test]
+    fn small_packets_is_shown_and_optional() {
+        let small = Peer {
+            name: "pppoe".into(),
+            address: Some("100.64.0.9".parse().unwrap()),
+            os: "linux".into(),
+            online: Some(true),
+            path: Some("198.51.100.7:41641".into()),
+            small_packets: true,
+        };
+        let status = Status {
+            peers: vec![small.clone()],
+            ..Default::default()
+        };
+        let text = status.text();
+        assert!(
+            text.contains(
+                "pppoe  100.64.0.9       linux  direct (small packets) 198.51.100.7:41641"
+            ),
+            "{text}"
+        );
+
+        let from_0_3_1 = r#"{"version":"0.3.1","state":"running","peers":[{"name":"pppoe","address":"100.64.0.9",
+            "os":"linux","online":true,"path":"198.51.100.7:41641"}]}"#;
+        let read: Status = serde_json::from_str(from_0_3_1).unwrap();
+        assert_eq!(read.peers[0].path.as_deref(), Some("198.51.100.7:41641"));
+        assert!(!read.peers[0].small_packets);
+
+        /// `Peer` as 0.3.1 has it.
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct Peer031 {
+            name: String,
+            address: Option<IpAddr>,
+            os: String,
+            online: Option<bool>,
+            path: Option<String>,
+        }
+        let ours = serde_json::to_string(&small).unwrap();
+        assert!(ours.contains(r#""small_packets":true"#), "{ours}");
+        let old: Peer031 = serde_json::from_str(&ours).unwrap();
+        assert_eq!(old.name, "pppoe");
+        assert_eq!(old.address, small.address);
+        assert_eq!((old.os.as_str(), old.online), ("linux", Some(true)));
+        assert_eq!(old.path.as_deref(), Some("198.51.100.7:41641"));
     }
 
     /// What control says reaches the status and the log without line breaks or escape

@@ -2,9 +2,14 @@
 
 ## Unreleased
 
-- The tailscale-rs fork is now at `cc32a3ec`, the candidate for `0.8.0+brianmacy.39`: the netstack sends
-  again only what was lost after many losses, its UDP sockets hold 256 KiB or 512 datagrams each way, and a
-  network map can be kept in a file (`kept_netmap_file`, off by default and not used by taillightd).
+- The tailscale-rs fork is now `0.8.0+brianmacy.39`: a direct path that loses full packets without a word, as
+  where ICMP is dropped or behind PPPoE, is seen within seconds and carries small packets or goes by DERP; a peer
+  without a working direct path among very many that became active at once gets one; the netstack sends again only
+  what was lost after many losses, and its UDP sockets hold 256 KiB or 512 datagrams each way; and a network map
+  can be kept in a file (`kept_netmap_file`, off by default and not used by taillightd).
+- `taillightd status` shows a peer whose direct path takes small packets only, as behind PPPoE or another VPN, as
+  `direct (small packets)` and its address; the JSON status has a new `small_packets` field for it, absent from an
+  older daemon, and an older client ignores it.
 
 ## 0.3.1 (2026-12-30)
 

@@ -29,7 +29,7 @@ it doesn't know. A field that the running daemon is too old to send has its empt
 | `held_down` | bool | Whether `taillightd down` holds back its routes. |
 | `tailnet_lock` | object or null | `null` while Tailnet Lock is off. Else `locked_out` (bool: this node isn't signed, so no client can use it), `problem` (string or null), `left_out` (array of peer names without a good signature). |
 | `control_messages` | array of objects | What control says is wrong with this node, such as why it sent it without addresses; empty while nothing is. Each with `title`, `text`, `severity` (`high`, `medium` or `low`), `impacts_connectivity` (bool), and `link` and `link_label` (where to go about it; null unless control gave an https link). Control characters are spaces, and the title is cut at 200 characters, the text at 1000, the severity at 20 and the label at 60, with "…" at the cut; a link is whole or left out. The log has each when it comes, as `control says`, and `control no longer says` when it goes. |
-| `peers` | array of objects | Each with `name`, `address` (its IPv4 tailnet address, or null), `os`, `online` (bool or null when unknown), and `path` (how it is reached now: an `address:port`, `relay` and a DERP region, or `peer relay` and the relay server's `address:port`; null while idle). |
+| `peers` | array of objects | Each with `name`, `address` (its IPv4 tailnet address, or null), `os`, `online` (bool or null when unknown), and `path` (how it is reached now: an `address:port`, `relay` and a DERP region, or `peer relay` and the relay server's `address:port`; null while idle), and `small_packets` (bool: the direct path takes small packets only, so what goes to the peer is kept small; absent from an older daemon, which means full size). The text shows such a path as `direct (small packets)` and its address. |
 
 An example:
 
@@ -58,7 +58,7 @@ An example:
   "tailnet_lock": null,
   "control_messages": [],
   "peers": [
-    { "name": "laptop", "address": "100.64.0.2", "os": "macOS", "online": true, "path": "relay nyc" }
+    { "name": "laptop", "address": "100.64.0.2", "os": "macOS", "online": true, "path": "relay nyc", "small_packets": false }
   ]
 }
 ```
