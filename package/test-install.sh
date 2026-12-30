@@ -18,12 +18,13 @@ if ip rule show | grep -q "lookup 52"; then
 fi
 sudo taillightd check /etc/taillightd/taillightd.yaml
 sudo systemctl start taillightd
-asked() { sudo journalctl -u taillightd --no-pager | grep -q "sign in to add this node"; }
+# `grep -q` would end at the first match, and the program before it fails then.
+asked() { sudo journalctl -u taillightd --no-pager | grep "sign in to add this node" >/dev/null; }
 for _ in {1..30}; do asked && break; sleep 1; done
 sudo journalctl -u taillightd --no-pager | sed -E 's|https://login[^ ]*|<link>|g' | tail -20
 asked
 sudo taillightd status
-sudo taillightd status --json | grep -q '"state": "needs_sign_in"'
+sudo taillightd status --json | grep '"state": "needs_sign_in"' >/dev/null
 # The sandbox lets it take iptables-legacy's lock, and write nothing else in /run.
 pid=$(systemctl show -p MainPID --value taillightd)
 sudo nsenter -t "$pid" -m sh -c 'flock -n /run/xtables.lock true'
@@ -67,7 +68,7 @@ systemd-analyze security taillightd --no-pager | tail -1
 # Without `ssh` in the settings, its service has nothing to do.
 sudo systemctl start taillightd-ssh
 # Nothing is forwarded or let through before somebody has signed in.
-if sudo iptables -S | grep -q taillightd; then
+if sudo iptables -S | grep taillightd >/dev/null; then
     echo "there are rules already" >&2
     exit 1
 fi
@@ -77,7 +78,7 @@ sudo kill -STOP "$stopped"
 restarted() { pid=$(systemctl show -p MainPID --value taillightd); [[ $pid != 0 && $pid != "$stopped" ]]; }
 for _ in {1..60}; do restarted && break; sleep 1; done
 restarted
-sudo journalctl -u taillightd --no-pager | grep -q "Watchdog timeout"
+sudo journalctl -u taillightd --no-pager | grep "Watchdog timeout" >/dev/null
 # The keys are only root's.
 [[ $(sudo stat -c '%a %U' /var/lib/taillightd) == "700 root" ]]
 # An exit node's rules left in place by a stop with `when_gone: block` (with an empty table here,
@@ -100,6 +101,7 @@ fi
 # Removing the package keeps the settings, a conffile, as they are: a reinstall uses the same exit
 # node again. Nobody signs in, so the boot step's rules show that it does.
 sudo apt-get install -y "$DEB"
+sudo systemctl start taillightd
 # The running node offers itself: it follows only after a restart, and the command says so.
 if sudo taillightd exit-node use egress-2 2>&1 | tee /tmp/use; then
     echo "a node that offers itself was said to use an exit node at once" >&2
@@ -118,7 +120,8 @@ sudo apt-get install -y "$DEB"
 grep -q 'use: "egress-2"' /etc/taillightd/taillightd.yaml
 sudo systemctl start taillightd-block.service
 exit_rule
-sudo taillightd status | grep -q egress-2
+sudo systemctl start taillightd
+sudo taillightd status | grep egress-2 >/dev/null
 sudo apt-get purge -y taillightd
 if exit_rule; then
     echo "purging the package left the exit node's rules" >&2
