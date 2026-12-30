@@ -117,8 +117,8 @@ table `inet taillightd_marks` and two sysctls:
    replies from the internet come in on the tunnel from addresses the main table routes elsewhere,
    and those to the node's own sockets have the mark.
 4. **Only with a list to choose from** (more than one name, or `auto`): a table `inet
-   taillightd_beyond` that counts, in prerouting, what comes out of the tunnel from outside the tailnet
-   and the peers' subnet routes. Only the exit node in use delivers that, so a probe whose answer is
+   taillightd_beyond` that counts, in prerouting, what comes out of the tunnel from outside the tailnet,
+   the peers' subnet routes and IPv6 link-local addresses. Only the exit node in use delivers that, so a probe whose answer is
    late under load still counts as answered when the count grew meanwhile. It changes no packet. With
    `firewall: external` there is none, and the tunnel's own word stands in for it.
 

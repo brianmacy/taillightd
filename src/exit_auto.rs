@@ -117,7 +117,8 @@ pub fn beyond_ruleset(tun: &str, routes: &[ipnet::IpNet]) -> String {
          \t}}\n\
          }}\n",
         v4 = elements("100.64.0.0/10", true),
-        v6 = elements("fd7a:115c:a1e0::/48", false),
+        // The link's own, too: neighbour discovery and its kin never come from beyond.
+        v6 = elements("::/128, fe80::/10, fd7a:115c:a1e0::/48", false),
     )
 }
 
@@ -543,7 +544,10 @@ mod tests {
             ruleset.contains("elements = { 100.64.0.0/10, 10.1.0.0/16 }"),
             "{ruleset}"
         );
-        assert!(ruleset.contains("elements = { fd7a:115c:a1e0::/48, 2001:db8:5::/48 }"));
+        assert!(
+            ruleset
+                .contains("elements = { ::/128, fe80::/10, fd7a:115c:a1e0::/48, 2001:db8:5::/48 }")
+        );
         assert!(
             ruleset.contains("iifname \"tl0\" ip saddr != @near4 counter name \"from_beyond\"")
         );
