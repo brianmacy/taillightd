@@ -17,7 +17,7 @@ Known limits of this release:
   flood in its socket (11.1 instead of 9.1 Gbit/s on Linux arm64 in the fork's test); and a
   warning says when the system grants too small a UDP buffer.
 - `exit_node.use` takes a list, tried in order, with `auto` for any other node that offers
-  itself, as Taillight chooses (its ADR 0007, through the `taillight-exitnodes` crate): DNS
+  itself, as Taillight chooses (its ADR 0007, through the `taillight-exitnodes` crate of Taillight 0.1.9): DNS
   probes through the node in use fail it over to the next that works, and pings once a minute
   rank the nodes: every exit node with `auto`, otherwise only those named. One name alone is
   neither probed nor pinged, and given up while control says it is offline, as before; with a

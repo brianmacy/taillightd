@@ -2715,8 +2715,8 @@ dependencies = [
 
 [[package]]
 name = "taillight-exitnodes"
-version = "0.1.8"
-source = "git+https://github.com/brianmacy/taillight?rev=dd48f1de23f4f9a3debfe8920f9577dd80bcd00a#dd48f1de23f4f9a3debfe8920f9577dd80bcd00a"
+version = "0.1.9"
+source = "git+https://github.com/brianmacy/taillight?tag=v0.1.9#1a615bb1b676e90389d2ffe1cd734278afec2244"
 dependencies = [
  "serde",
  "tracing",

@@ -28,9 +28,9 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = { version = "2", features = ["serde"] }
-# Which exit node to use from a list with `auto`, as Taillight chooses (its ADR 0007). At a
-# commit until Taillight 0.1.9 is tagged, then at that tag.
-taillight-exitnodes = { git = "https://github.com/brianmacy/taillight", rev = "dd48f1de23f4f9a3debfe8920f9577dd80bcd00a", features = ["serde"] }
+# Which exit node to use from a list with `auto`, as Taillight chooses (its ADR 0007), at
+# Taillight's release tag.
+taillight-exitnodes = { git = "https://github.com/brianmacy/taillight", tag = "v0.1.9", features = ["serde"] }
 # TLS with the roots the fork trusts, to ask Tailscale's API for an auth key.
 ts_tls_util = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.38" }
 # Only for the bench's private headscale, which serves plain HTTP. Never in a release build.
