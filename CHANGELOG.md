@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The tailscale-rs fork is now at `cc32a3ec`, the candidate for `0.8.0+brianmacy.39`: the netstack sends
+  again only what was lost after many losses, its UDP sockets hold 256 KiB or 512 datagrams each way, and a
+  network map can be kept in a file (`kept_netmap_file`, off by default and not used by taillightd).
+
 ## 0.3.1 (2026-12-30)
 
 The first release of what 0.3.0 brings, which was tagged but never released: its package test failed.
