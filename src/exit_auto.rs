@@ -35,10 +35,12 @@ pub const BUSY_RATE: u64 = 20;
 pub const QUIET_AFTER: Duration = Duration::from_secs(30);
 
 /// The peers as the choice sees them. `paths` says which are reached directly. A peer whose key
-/// expired is neither online nor offered.
+/// expired is neither online nor offered. `choice`: whether the list gives a choice
+/// ([`measures`]).
 pub fn peers(
     nodes: &[tailscale::NodeInfo],
     paths: &[(tailscale::keys::NodePublicKey, tailscale::PeerPath)],
+    choice: bool,
 ) -> Vec<Peer> {
     let direct: HashMap<_, _> = paths
         .iter()
@@ -50,6 +52,7 @@ pub fn peers(
             let address = &node.tailnet_address;
             let v4 = address.ipv4.map(|net| IpAddr::from(net.addr()));
             let v6 = address.ipv6.map(|net| IpAddr::from(net.addr()));
+            let online = !node.expired && !matches!(node.status, tailscale::NodeStatus::Offline(_));
             Peer {
                 id: node.stable_id.0.clone(),
                 name: node.hostname.clone(),
@@ -59,10 +62,14 @@ pub fn peers(
                 },
                 addresses: v4.into_iter().chain(v6).collect(),
                 // Tailnet Lock lets an unsigned peer reach only the PeerAPI: never all our traffic.
+                // Without a choice there are no probes to say that a node in use has gone, so
+                // control's word that it is offline gives it up, as before lists; with one, the
+                // probes decide, as the netmap may be stale while the node still forwards.
                 offers_exit_node: node.offers_exit_node()
                     && !node.expired
-                    && !node.unsigned_peer_api_only,
-                online: !node.expired && !matches!(node.status, tailscale::NodeStatus::Offline(_)),
+                    && !node.unsigned_peer_api_only
+                    && (choice || online),
+                online,
                 direct: direct.get(&node.node_key).copied().unwrap_or(false),
                 home_region: node.derp_region.map(|region| region.0.get()),
             }
@@ -465,13 +472,76 @@ mod tests {
 
     #[test]
     fn a_peer_that_may_reach_only_the_peerapi_is_offered_as_no_exit_node() {
-        let offered = |json| peers(&[node(json)], &[])[0].offers_exit_node;
+        let offered = |json| peers(&[node(json)], &[], true)[0].offers_exit_node;
         assert!(offered(serde_json::json!({})));
         assert!(!offered(serde_json::json!({"UnsignedPeerAPIOnly": true})));
         assert!(!offered(serde_json::json!({"Expired": true})));
         assert!(!offered(
             serde_json::json!({"AllowedIPs": ["100.64.0.1/32"]})
         ));
+    }
+
+    /// One name, without probes: given up when control says it is offline, under either
+    /// `when_gone`, and taken again once it is online. With a list, the probes decide: a node in use
+    /// that control says is offline stays.
+    #[test]
+    fn one_name_alone_is_given_up_while_offline() {
+        use taillight_exitnodes::{AutoSwitch, Wanted, WhenNone};
+        let second = serde_json::json!({
+            "ID": 2, "StableID": "n2", "Name": "egress-2.example.ts.net.",
+            "Key": "nodekey:0000000000000000000000000000000000000000000000000000000000000002",
+            "Addresses": ["100.64.0.2/32"],
+            "AllowedIPs": ["100.64.0.2/32", "0.0.0.0/0", "::/0"],
+        });
+        let offline = serde_json::json!({"Online": false});
+        let at = std::time::Instant::now();
+        for (when_none, default_routes) in [(WhenNone::Block, true), (WhenNone::Direct, false)] {
+            let list = vec!["egress-1".to_owned()];
+            let wanted = Wanted {
+                list: &list,
+                when_none,
+                auto_switch: AutoSwitch::WhenIdle,
+            };
+            let choice = measures(&list);
+            let mut failover = Failover::default();
+            let chosen = |failover: &mut Failover, json, s| {
+                let peers = peers(&[node(json)], &[], choice);
+                let got = failover.choose(&wanted, &peers, true, at + Duration::from_secs(s));
+                (got.node, got.default_routes)
+            };
+            let one = Some("n1".to_owned());
+            assert_eq!(
+                chosen(&mut failover, serde_json::json!({}), 0),
+                (one.clone(), true)
+            );
+            assert_eq!(
+                chosen(&mut failover, offline.clone(), 10),
+                (None, default_routes),
+                "{when_none:?}"
+            );
+            assert_eq!(
+                chosen(&mut failover, serde_json::json!({}), 20),
+                (one, true),
+                "{when_none:?}"
+            );
+        }
+
+        let list = vec!["egress-1".to_owned(), "egress-2".to_owned()];
+        let wanted = Wanted {
+            list: &list,
+            when_none: WhenNone::Block,
+            auto_switch: AutoSwitch::WhenIdle,
+        };
+        let mut failover = Failover::default();
+        let both = |first| peers(&[node(first), node(second.clone())], &[], measures(&list));
+        let got = failover.choose(&wanted, &both(serde_json::json!({})), true, at);
+        assert_eq!(got.node.as_deref(), Some("n1"));
+        let got = failover.choose(&wanted, &both(offline), true, at + Duration::from_secs(10));
+        assert_eq!(
+            got.node.as_deref(),
+            Some("n1"),
+            "a node that still answers stays"
+        );
     }
 
     #[test]
@@ -498,6 +568,7 @@ mod tests {
                 })),
             ],
             &[],
+            true,
         );
         let failover = Failover::default();
         let pinged = |names: &[&str]| -> Vec<String> {

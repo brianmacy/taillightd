@@ -191,7 +191,9 @@ one earlier in the list is used again once it has been online for 60 s and answe
 are pinged once a minute for their order, the best round trip first, with penalties for a relay, loss
 and a recent failure: with `auto` in the list every online exit node, and without it only those the
 list names. One name alone, as before lists, is neither probed nor pinged: it is used while it is
-online and offers itself, however slow it is or whatever DNS its owner lets through. A peer that
+online and offers itself, however slow it is or whatever DNS its owner lets through, and given up
+as soon as control says it is offline (then `when_gone` applies), until it is back. With a list,
+the probes decide instead, as the netmap can be stale while a node still forwards. A peer that
 Tailnet Lock lets reach only the PeerAPI is never taken. With `auto_switch:
 when_idle` (the default), `auto` moves to a clearly better node (30 % and 20 ms better for 3 min, after
 10 min on the one in use) only while the machine is quiet; with `never`, only when the one in use fails.

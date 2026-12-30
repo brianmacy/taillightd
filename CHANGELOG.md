@@ -20,7 +20,8 @@ Known limits of this release:
   itself, as Taillight chooses (its ADR 0007, through the `taillight-exitnodes` crate): DNS
   probes through the node in use fail it over to the next that works, and pings once a minute
   rank the nodes: every exit node with `auto`, otherwise only those named. One name alone is
-  neither probed nor pinged, as before. With `firewall: own`, a round whose answer is late
+  neither probed nor pinged, and given up while control says it is offline, as before; with a
+  list, the probes decide. With `firewall: own`, a round whose answer is late
   under load counts when traffic from beyond the node came meanwhile (table `inet
   taillightd_beyond`). A peer that Tailnet Lock lets reach only the PeerAPI is
   never taken. `auto_switch: when_idle` (the default) or `never` says

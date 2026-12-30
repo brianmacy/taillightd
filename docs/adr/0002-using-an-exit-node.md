@@ -301,7 +301,8 @@ exit_node:
     list, `auto` among it. Probes through the node in use and pings for the order run only when the
     list gives a choice: more than one name, or `auto`. Pings go to every online exit node only with
     `auto`, and otherwise only to the nodes named, as each tells its owner where this machine is. One
-    name alone keeps the behaviour above: no probes, no pings, used while online. A peer that
+    name alone keeps the behaviour above: no probes, no pings, used while online and given up
+    while control says it is offline; with a choice, the probes decide, not the netmap. A peer that
     Tailnet Lock lets reach only the PeerAPI (`UnsignedPeerAPIOnly`) is never an exit node.
 - **Changing the choice while running:** `systemctl reload` (SIGHUP), or `taillightd exit-node
   use` and `off` over the control socket, read `exit_node.use`, `allow_lan` and `when_gone` again
