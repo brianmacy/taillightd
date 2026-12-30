@@ -2747,6 +2747,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ts_control",
+ "ts_control_serde",
  "ts_tls_util",
  "url",
 ]

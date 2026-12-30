@@ -297,6 +297,12 @@ exit_node:
   measured latency. Chosen again only when it goes away, not on every change in latency, so
   that flows aren't moved. In the same release as the named choice, in a commit of its own after
   it.
+  - *Later, with lists (Taillight's ADR 0007, through `taillight-exitnodes`):* `use` is an ordered
+    list, `auto` among it. Probes through the node in use and pings for the order run only when the
+    list gives a choice: more than one name, or `auto`. Pings go to every online exit node only with
+    `auto`, and otherwise only to the nodes named, as each tells its owner where this machine is. One
+    name alone keeps the behaviour above: no probes, no pings, used while online. A peer that
+    Tailnet Lock lets reach only the PeerAPI (`UnsignedPeerAPIOnly`) is never an exit node.
 - **Changing the choice while running:** `systemctl reload` (SIGHUP), or `taillightd exit-node
   use` and `off` over the control socket, read `exit_node.use`, `allow_lan` and `when_gone` again
   and apply them without a restart: table 52's routes stay on the TUN, and only the peer that the

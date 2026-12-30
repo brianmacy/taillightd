@@ -57,6 +57,8 @@ insecure-bench-control = ["dep:ts_control", "ts_control/insecure-keyfetch", "ts_
 tempfile = "3"
 # To read the version that control is given, in a test.
 ts_control = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.37" }
+# To build peers as control describes them, in a test.
+ts_control_serde = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.37" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

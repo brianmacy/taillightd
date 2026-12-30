@@ -4,8 +4,10 @@
 
 - `exit_node.use` takes a list, tried in order, with `auto` for any other node that offers
   itself, as Taillight chooses (its ADR 0007, through the `taillight-exitnodes` crate): DNS
-  probes through the node in use fail it over to the next that works, and pings of every exit
-  node once a minute rank `auto`'s. `auto_switch: when_idle` (the default) or `never` says
+  probes through the node in use fail it over to the next that works, and pings once a minute
+  rank the nodes: every exit node with `auto`, otherwise only those named. One name alone is
+  neither probed nor pinged, as before. A peer that Tailnet Lock lets reach only the PeerAPI is
+  never taken. `auto_switch: when_idle` (the default) or `never` says
   whether `auto` moves to a clearly better node while the machine is quiet. `exit-node use`
   takes several names, and `status` shows which node is in use and why, and each one's score.
 - `status` shows what the tailscale-rs device dropped, by where (`Dropped`, and `dropped` in

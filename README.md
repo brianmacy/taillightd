@@ -185,9 +185,12 @@ exit_node:
 name servers to `exit_node.resolvers`, every 2 s while the machine sends, every 10 s while it is quiet)
 fails it after two rounds without an answer, or at once when the tunnel says the node is gone; the next
 one on the list that works takes over. A failed node is left alone for 30 s, doubling up to 5 min, and
-one earlier in the list is used again once it has been online for 60 s and answered a ping. Every
-online exit node is pinged once a minute, while the settings use an exit node, for `auto`'s order: the
-best round trip first, with penalties for a relay, loss and a recent failure. With `auto_switch:
+one earlier in the list is used again once it has been online for 60 s and answered a ping. The nodes
+are pinged once a minute for their order, the best round trip first, with penalties for a relay, loss
+and a recent failure: with `auto` in the list every online exit node, and without it only those the
+list names. One name alone, as before lists, is neither probed nor pinged: it is used while it is
+online and offers itself, however slow it is or whatever DNS its owner lets through. A peer that
+Tailnet Lock lets reach only the PeerAPI is never taken. With `auto_switch:
 when_idle` (the default), `auto` moves to a clearly better node (30 % and 20 ms better for 3 min, after
 10 min on the one in use) only while the machine is quiet; with `never`, only when the one in use fails.
 Each ping opens a WireGuard session with that node, which tells its owner where this machine is.

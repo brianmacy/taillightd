@@ -842,6 +842,7 @@ async fn use_while_named(
     let (mut probe_at, mut ping_at) = (tokio::time::Instant::now(), tokio::time::Instant::now());
     let (mut probing, mut pinging) = (false, false);
     let mut probed: Option<String> = None;
+    let mut measuring_before = false;
     loop {
         let exit = exit_node.borrow_and_update().clone();
         if !exit.uses() {
@@ -951,12 +952,20 @@ async fn use_while_named(
                 not_blocked: None,
             });
         }
-        // A round of probes through the node in use when due, and pings of every exit node.
+        // A round of probes through the node in use when due, and pings of the exit nodes: only
+        // when the list gives a choice.
+        let measures = exit_auto::measures(&exit.use_nodes);
+        if measuring_before && !measures {
+            // From a list to one name: what was measured no longer counts.
+            failover = taillight_exitnodes::Failover::default();
+            probed = None;
+        }
+        measuring_before = measures;
         let in_use = failover.current().map(str::to_owned);
         if in_use.is_none() {
             probed = None;
         }
-        if let Some(node) = in_use.filter(|_| !probing && at >= probe_at) {
+        if let Some(node) = in_use.filter(|_| measures && !probing && at >= probe_at) {
             probing = true;
             let wait = match probed.as_deref() == Some(node.as_str()) {
                 true => exit_auto::PROBE_WAIT,
@@ -991,19 +1000,23 @@ async fn use_while_named(
                 _ = measuring.send(probed).await;
             });
         }
-        if !pinging && at >= ping_at {
+        if measures && !pinging && at >= ping_at {
             pinging = true;
             ping_at = at + exit_auto::PING_EVERY;
-            let (measuring, nodes) = (measuring.clone(), exit_auto::to_ping(&failover, &peers));
+            let (measuring, nodes) = (
+                measuring.clone(),
+                exit_auto::to_ping(&failover, &peers, &exit.use_nodes),
+            );
             tokio::spawn(async move {
                 let pinged = exit_auto::ping_all(nodes).await;
                 _ = measuring.send(Measured::Pinged(pinged)).await;
             });
         }
-        let next = if probing {
-            ping_at
-        } else {
-            probe_at.min(ping_at)
+        let next = match (measures, probing) {
+            // Nothing to measure: the settings or the peers change before anything is due.
+            (false, _) => at + Duration::from_secs(3600),
+            (true, true) => ping_at,
+            (true, false) => probe_at.min(ping_at),
         };
         let networks_changed = async {
             match &mut networks {

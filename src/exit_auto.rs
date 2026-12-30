@@ -58,13 +58,23 @@ pub fn peers(
                     None => node.hostname.clone(),
                 },
                 addresses: v4.into_iter().chain(v6).collect(),
-                offers_exit_node: node.offers_exit_node() && !node.expired,
+                // Tailnet Lock lets an unsigned peer reach only the PeerAPI: never all our traffic.
+                offers_exit_node: node.offers_exit_node()
+                    && !node.expired
+                    && !node.unsigned_peer_api_only,
                 online: !node.expired && !matches!(node.status, tailscale::NodeStatus::Offline(_)),
                 direct: direct.get(&node.node_key).copied().unwrap_or(false),
                 home_region: node.derp_region.map(|region| region.0.get()),
             }
         })
         .collect()
+}
+
+/// Whether the exit nodes of `list` are probed and pinged: when there is a choice, more than one
+/// name or `auto`. One name alone stays in use while it is online, as before lists, however slow
+/// it is or whatever DNS its owner lets through.
+pub fn measures(list: &[String]) -> bool {
+    list.len() > 1 || list.iter().any(|name| name == taillight_exitnodes::AUTO)
 }
 
 /// What the tunnel says of a peer, for [`Failover::probed_with`].
@@ -86,6 +96,8 @@ pub fn tunnel(health: &tailscale::PeerHealth) -> Tunnel {
 pub struct Traffic {
     seen: (u64, Instant),
     busy_at: Instant,
+    /// What the last look found: until a second has passed, it stands.
+    sending: bool,
 }
 
 impl Traffic {
@@ -94,20 +106,26 @@ impl Traffic {
             seen: (sent, now),
             // Not quiet at the start: nothing is known yet.
             busy_at: now,
+            sending: false,
         }
     }
 
     /// Notes the packets sent so far; returns whether the host sends, more than a packet a second
-    /// since the last look: its own probes and pings, a few every 10 s, don't count.
+    /// since the last look: its own probes and pings, a few every 10 s, don't count. Judged over a
+    /// second at least: a look sooner gives what the last one found.
     pub fn note(&mut self, sent: u64, now: Instant) -> bool {
         let (before, at) = self.seen;
+        let seconds = now.duration_since(at).as_secs();
+        if seconds == 0 {
+            return self.sending;
+        }
         let packets = sent.saturating_sub(before);
-        let seconds = now.duration_since(at).as_secs().max(1);
         if packets / seconds > BUSY_RATE {
             self.busy_at = now;
         }
         self.seen = (sent, now);
-        packets > seconds
+        self.sending = packets > seconds;
+        self.sending
     }
 
     /// Whether the host has been quiet for [`QUIET_AFTER`], so flows may move to another node.
@@ -230,7 +248,9 @@ fn is_echo_reply(packet: &[u8], id: u16, seq: u16) -> bool {
     let Some(&first) = packet.first() else {
         return false;
     };
-    let icmp = &packet[usize::from(first & 0x0f) * 4..];
+    let Some(icmp) = packet.get(usize::from(first & 0x0f) * 4..) else {
+        return false;
+    };
     icmp.len() >= 8
         && icmp[0] == 0
         && icmp[4..6] == id.to_be_bytes()
@@ -249,14 +269,26 @@ fn checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-/// The exit nodes to ping: each that is online and has an IPv4 address, with its id, name and
-/// address, once, or [`taillight_exitnodes::MIN_ANSWERS`] + 1 times for one without a score yet,
-/// so that it has one soon.
-pub fn to_ping(failover: &Failover, peers: &[Peer]) -> Vec<(String, String, Ipv4Addr, usize)> {
+/// The exit nodes to ping: with `auto` in `list`, each that is online, and without it only those
+/// that `list` names, as each ping tells the node's owner where this machine is. Each with an
+/// IPv4 address, with its id, name and address, once, or [`taillight_exitnodes::MIN_ANSWERS`] + 1
+/// times for one without a score yet, so that it has one soon.
+pub fn to_ping(
+    failover: &Failover,
+    peers: &[Peer],
+    list: &[String],
+) -> Vec<(String, String, Ipv4Addr, usize)> {
     let now = std::time::Instant::now();
+    let any = list.iter().any(|name| name == taillight_exitnodes::AUTO);
+    let named: Vec<&str> = list
+        .iter()
+        .filter_map(|name| taillight_exitnodes::find(peers, name).ok())
+        .map(|peer| peer.id.as_str())
+        .collect();
     peers
         .iter()
         .filter(|peer| peer.offers_exit_node && peer.online)
+        .filter(|peer| any || named.contains(&peer.id.as_str()))
         .filter_map(|peer| {
             let to = peer.addresses.iter().find_map(|address| match address {
                 IpAddr::V4(v4) => Some(*v4),
@@ -296,6 +328,82 @@ pub async fn ping_all(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A peer as control describes it: `json` adds to or replaces an online exit node's fields.
+    fn node(json: serde_json::Value) -> tailscale::NodeInfo {
+        let mut node = serde_json::json!({
+            "ID": 1,
+            "StableID": "n1",
+            "Name": "egress-1.example.ts.net.",
+            "Key": "nodekey:0000000000000000000000000000000000000000000000000000000000000001",
+            "Addresses": ["100.64.0.1/32"],
+            "AllowedIPs": ["100.64.0.1/32", "0.0.0.0/0", "::/0"],
+            "Online": true,
+        });
+        node.as_object_mut()
+            .unwrap()
+            .extend(json.as_object().unwrap().clone());
+        let text = node.to_string();
+        let wire: ts_control_serde::Node = serde_json::from_str(&text).unwrap();
+        tailscale::NodeInfo::from(&wire)
+    }
+
+    #[test]
+    fn a_peer_that_may_reach_only_the_peerapi_is_offered_as_no_exit_node() {
+        let offered = |json| peers(&[node(json)], &[])[0].offers_exit_node;
+        assert!(offered(serde_json::json!({})));
+        assert!(!offered(serde_json::json!({"UnsignedPeerAPIOnly": true})));
+        assert!(!offered(serde_json::json!({"Expired": true})));
+        assert!(!offered(
+            serde_json::json!({"AllowedIPs": ["100.64.0.1/32"]})
+        ));
+    }
+
+    #[test]
+    fn one_name_alone_is_neither_probed_nor_pinged() {
+        let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert!(!measures(&list(&["egress-2"])));
+        assert!(!measures(&list(&["100.64.0.9"])));
+        assert!(measures(&list(&["egress-2", "egress-3"])));
+        assert!(measures(&list(&["auto"])));
+        assert!(measures(&list(&["egress-2", "auto"])));
+        assert!(!measures(&[]));
+    }
+
+    #[test]
+    fn without_auto_only_the_nodes_named_are_pinged() {
+        let peers = peers(
+            &[
+                node(serde_json::json!({})),
+                node(serde_json::json!({
+                    "ID": 2, "StableID": "n2", "Name": "egress-2.example.ts.net.",
+                    "Key": "nodekey:0000000000000000000000000000000000000000000000000000000000000002",
+                    "Addresses": ["100.64.0.2/32"],
+                    "AllowedIPs": ["100.64.0.2/32", "0.0.0.0/0", "::/0"],
+                })),
+            ],
+            &[],
+        );
+        let failover = Failover::default();
+        let pinged = |names: &[&str]| -> Vec<String> {
+            let list: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            to_ping(&failover, &peers, &list)
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect()
+        };
+        assert_eq!(pinged(&["egress-2", "egress-3"]), ["n2"]);
+        assert_eq!(pinged(&["100.64.0.1", "egress-2"]), ["n1", "n2"]);
+        assert_eq!(pinged(&["egress-2", "auto"]), ["n1", "n2"]);
+    }
+
+    #[test]
+    fn a_reply_whose_header_is_longer_than_the_packet_is_none() {
+        // The header length says 60 bytes; there are 9.
+        let packet = [0x4f, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(!is_echo_reply(&packet, 1, 1));
+        assert!(!is_echo_reply(&[0x45], 1, 1));
+    }
 
     #[test]
     fn the_root_query_and_its_answer() {
@@ -347,6 +455,11 @@ mod tests {
         assert!(!traffic.note(124, start + Duration::from_secs(20)));
         assert!(!traffic.quiet(start + Duration::from_secs(20)));
         assert!(traffic.quiet(start + Duration::from_secs(32)));
+        // Two looks a few ms apart: the second gives what the first found, not a rate over 3 ms.
+        let mut traffic = Traffic::new(0, start);
+        assert!(traffic.note(100, start + Duration::from_secs(2)));
+        let soon = start + Duration::from_secs(2) + Duration::from_millis(3);
+        assert!(traffic.note(100, soon), "judged over 3 ms");
         assert_eq!(probe_pause(true, false), PROBE_RETRY);
         assert_eq!(probe_pause(false, true), PROBE_BUSY);
         assert_eq!(probe_pause(false, false), PROBE_IDLE);
