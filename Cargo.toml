@@ -1,6 +1,6 @@
 [package]
 name = "taillightd"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "BSD-3-Clause"
 description = "A Tailscale exit node built on tailscale-rs"

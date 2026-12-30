@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased (after 0.2.0)
+## 0.3.0 (2026-12-30)
+
+Known limits of this release:
+
+- After taillightd restarts, its clients' traffic stops for a few seconds, as with 0.2.0 (about
+  2.7 s there, or 7.5 s when a client's first handshake is lost); not measured again yet. (#33)
+- Choosing among exit nodes with `auto` and failing over was measured only with headscale on one
+  machine, not with Tailscale's servers.
+- All speeds were measured on one arm64 machine only. (#24)
 
 - The tailscale-rs fork is now `0.8.0+brianmacy.38`, pinned by its commit (`8bdc23c0`): a
   handshake that comes before control names the peer is kept and answered, and data waits for a
