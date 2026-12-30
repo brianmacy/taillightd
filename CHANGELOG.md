@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `taillightd status` shows a peer whose direct path takes small packets only, as behind PPPoE or another VPN, as
+  `direct (small packets)` and its address; the JSON status has a new `small_packets` field for it, absent from an
+  older daemon, and an older client ignores it. Needs the tailscale-rs fork's 0.8.0+brianmacy.40.
+
 ## 0.3.1 (2026-12-30)
 
 The first release of what 0.3.0 brings, which was tagged but never released: its package test failed.
