@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 (2026-12-30)
+
+Known limits of this release:
+
+- After taillightd restarts, its clients' traffic stops for 1.7-2.1 s over a direct path and 2.2-3.5 s through
+  DERP only (10 restarts each of 0.2.0, which starts the same way, with headscale on one machine; not measured
+  with Tailscale's servers). (#33)
+- With two cores and four clients downloading, Go's tailscaled carries more; with eight clients downloading,
+  taillightd drops packets that Go's doesn't. Both are being looked into. (#37, #38)
+- All speeds were measured on one arm64 machine only. (#24)
 
 - The tailscale-rs fork is now `0.8.0+brianmacy.39`: a direct path that loses full packets without a word, as
   where ICMP is dropped or behind PPPoE, is seen within seconds and carries small packets or goes by DERP; a peer
