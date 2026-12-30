@@ -19,6 +19,8 @@ Known limits of this release:
 - `taillightd status` shows a peer whose direct path takes small packets only, as behind PPPoE or another VPN, as
   `direct (small packets)` and its address; the JSON status has a new `small_packets` field for it, absent from an
   older daemon, and an older client ignores it.
+- A stopped node's state no longer stays in memory until the process ends.
+- Stopping no longer logs an error that an actor panicked.
 
 ## 0.3.1 (2026-12-30)
 
