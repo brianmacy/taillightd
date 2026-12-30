@@ -778,6 +778,8 @@ enum Measured {
         answered: bool,
         tunnel: Option<taillight_exitnodes::Tunnel>,
         began: tokio::time::Instant,
+        /// If none answered, the count from beyond the exit node at the end.
+        counted: Option<u64>,
     },
     /// Each exit node's round trips.
     Pinged(Vec<(String, Vec<Option<Duration>>)>),
@@ -843,6 +845,10 @@ async fn use_while_named(
     let (mut probing, mut pinging) = (false, false);
     let mut probed: Option<String> = None;
     let mut measuring_before = false;
+    // The subnet routes that the count from beyond leaves out, while its table is in place, and
+    // the count read last, and when.
+    let mut beyond: Option<Vec<ipnet::IpNet>> = None;
+    let mut beyond_seen: Option<(u64, tokio::time::Instant)> = None;
     loop {
         let exit = exit_node.borrow_and_update().clone();
         if !exit.uses() {
@@ -961,6 +967,26 @@ async fn use_while_named(
             probed = None;
         }
         measuring_before = measures;
+        // The count from beyond, for a probe that is only late under load: with a table of our own.
+        match (own && measures, &beyond) {
+            (true, _) => {
+                let routes = exit_auto::subnet_routes(&nodes);
+                if beyond.as_ref() != Some(&routes) {
+                    if let Err(e) = exit_auto::count_from_beyond(tun, &routes).await {
+                        tracing::warn!(error = %format!("{e:#}"), "can't count what comes from beyond the exit node: probes alone tell");
+                    }
+                    beyond = Some(routes);
+                    beyond_seen = None;
+                }
+            }
+            (false, Some(_)) => {
+                if let Err(e) = exit_auto::stop_counting_from_beyond().await {
+                    tracing::warn!(error = %format!("{e:#}"), "taking the count from beyond away");
+                }
+                beyond = None;
+            }
+            (false, None) => {}
+        }
         let in_use = failover.current().map(str::to_owned);
         if in_use.is_none() {
             probed = None;
@@ -981,9 +1007,14 @@ async fn use_while_named(
                 .find(|peer| peer.stable_id.0 == node)
                 .map(|peer| peer.node_key);
             let (measuring, device) = (measuring.clone(), device.clone());
+            let count = beyond.is_some();
             tokio::spawn(async move {
                 let began = tokio::time::Instant::now();
                 let answered = exit_auto::probe_round(&resolvers, wait).await;
+                let counted = match (answered, count) {
+                    (false, true) => exit_auto::from_beyond().await.ok(),
+                    _ => None,
+                };
                 let tunnel = match (answered, key) {
                     (false, Some(key)) => device.peer_health().await.ok().and_then(|health| {
                         let (_, health) = health.into_iter().find(|(k, _)| *k == key)?;
@@ -996,6 +1027,7 @@ async fn use_while_named(
                     answered,
                     tunnel,
                     began,
+                    counted,
                 };
                 _ = measuring.send(probed).await;
             });
@@ -1039,9 +1071,18 @@ async fn use_while_named(
             _ = every.tick() => look = ruleset.is_none(),
             () = tokio::time::sleep_until(next) => {}
             Some(measured) = measured.recv() => match measured {
-                Measured::Probed { node, answered, tunnel, began } => {
+                Measured::Probed { node, answered, tunnel, began, counted } => {
                     probing = false;
                     let at = tokio::time::Instant::now();
+                    // Traffic from beyond the node meanwhile: it works, its answer is only late.
+                    let answered = answered || counted.is_some_and(|count| {
+                        let grew = exit_auto::grew_from_beyond(beyond_seen, count, began);
+                        beyond_seen = Some((count, at));
+                        if grew {
+                            tracing::debug!(node = %shown_node(&peers, &node), "no answer in time, but traffic from beyond the exit node: it works");
+                        }
+                        grew
+                    });
                     probe_at = at + exit_auto::probe_pause(!answered, busy);
                     if failover.probed_with(&node, answered, tunnel, began.into_std(), at.into_std()) {
                         // The choice is made again now, and the next node probed at once.

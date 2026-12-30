@@ -77,6 +77,120 @@ pub fn measures(list: &[String]) -> bool {
     list.len() > 1 || list.iter().any(|name| name == taillight_exitnodes::AUTO)
 }
 
+/// The nft table of taillightd's own that counts what comes from beyond the exit node: packets
+/// out of the tunnel whose source is neither in the tailnet nor in a subnet route of a peer. Only
+/// the exit node in use delivers those, so the count growing while a probe waits says that the
+/// node passes traffic, if the probe's answer is only late under load. Only with `firewall: own`.
+pub const BEYOND_TABLE: &str = "taillightd_beyond";
+
+/// The ruleset for `nft -f` that puts [`BEYOND_TABLE`] in place, replacing it: what comes out of
+/// `tun` from outside the tailnet and `routes` is counted.
+pub fn beyond_ruleset(tun: &str, routes: &[ipnet::IpNet]) -> String {
+    let elements = |tailnet: &str, v4: bool| {
+        let mut nets = vec![tailnet.to_owned()];
+        nets.extend(
+            routes
+                .iter()
+                .filter(|net| matches!(net, ipnet::IpNet::V4(_)) == v4)
+                .map(ToString::to_string),
+        );
+        nets.join(", ")
+    };
+    format!(
+        "add table inet {BEYOND_TABLE}\n\
+         delete table inet {BEYOND_TABLE}\n\
+         table inet {BEYOND_TABLE} {{\n\
+         \tcounter from_beyond {{\n\
+         \t}}\n\
+         \tset near4 {{\n\
+         \t\ttype ipv4_addr; flags interval; auto-merge\n\
+         \t\telements = {{ {v4} }}\n\
+         \t}}\n\
+         \tset near6 {{\n\
+         \t\ttype ipv6_addr; flags interval; auto-merge\n\
+         \t\telements = {{ {v6} }}\n\
+         \t}}\n\
+         \tchain arriving {{\n\
+         \t\ttype filter hook prerouting priority raw; policy accept;\n\
+         \t\tiifname \"{tun}\" ip saddr != @near4 counter name \"from_beyond\"\n\
+         \t\tiifname \"{tun}\" ip6 saddr != @near6 counter name \"from_beyond\"\n\
+         \t}}\n\
+         }}\n",
+        v4 = elements("100.64.0.0/10", true),
+        v6 = elements("fd7a:115c:a1e0::/48", false),
+    )
+}
+
+/// Puts [`BEYOND_TABLE`] in place for `tun` and the peers' subnet `routes`.
+pub async fn count_from_beyond(tun: &str, routes: &[ipnet::IpNet]) -> anyhow::Result<()> {
+    crate::firewall::nft(&beyond_ruleset(tun, routes)).await
+}
+
+/// Takes [`BEYOND_TABLE`] away, if it is there.
+pub async fn stop_counting_from_beyond() -> anyhow::Result<()> {
+    crate::firewall::nft(&format!(
+        "add table inet {BEYOND_TABLE}\ndelete table inet {BEYOND_TABLE}\n"
+    ))
+    .await
+}
+
+/// How long after the last count a new one still tells of the round between: a round that went
+/// unanswered, and the retry [`PROBE_RETRY`] later.
+pub const BEYOND_FRESH: Duration = Duration::from_secs(5);
+
+/// Whether the count from beyond grew in the round that began at `began`: `before` is the count
+/// read last, and when; a count that went down was put in place again.
+pub fn grew_from_beyond(before: Option<(u64, Instant)>, now: u64, began: Instant) -> bool {
+    before.is_some_and(|(count, at)| {
+        now > count && began.saturating_duration_since(at) <= BEYOND_FRESH
+    })
+}
+
+/// The packets counted from beyond the exit node so far.
+pub async fn from_beyond() -> anyhow::Result<u64> {
+    let out = crate::host::output(
+        tokio::process::Command::new("nft").args([
+            "-j",
+            "list",
+            "counter",
+            "inet",
+            BEYOND_TABLE,
+            "from_beyond",
+        ]),
+        None,
+    )
+    .await?;
+    anyhow::ensure!(
+        out.status.success(),
+        "nft list counter: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    counted(&out.stdout)
+}
+
+/// The packets in `nft -j list counter`'s listing.
+fn counted(json: &[u8]) -> anyhow::Result<u64> {
+    let listed: serde_json::Value = serde_json::from_slice(json)?;
+    listed["nftables"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|object| object["counter"]["packets"].as_u64())
+        .ok_or_else(|| anyhow::anyhow!("no counter in nft's listing"))
+}
+
+/// The subnet routes of `nodes`, whose traffic comes from their peers and not from beyond the exit
+/// node.
+pub fn subnet_routes(nodes: &[tailscale::NodeInfo]) -> Vec<ipnet::IpNet> {
+    let mut routes: Vec<ipnet::IpNet> = nodes
+        .iter()
+        .flat_map(|node| node.subnet_routes().copied())
+        .collect();
+    routes.sort();
+    routes.dedup();
+    routes
+}
+
 /// What the tunnel says of a peer, for [`Failover::probed_with`].
 pub fn tunnel(health: &tailscale::PeerHealth) -> Tunnel {
     Tunnel {
@@ -395,6 +509,47 @@ mod tests {
         assert_eq!(pinged(&["egress-2", "egress-3"]), ["n2"]);
         assert_eq!(pinged(&["100.64.0.1", "egress-2"]), ["n1", "n2"]);
         assert_eq!(pinged(&["egress-2", "auto"]), ["n1", "n2"]);
+    }
+
+    #[test]
+    fn a_count_from_beyond_tells_of_the_round_since_the_last() {
+        let at = Instant::now();
+        let began = at + Duration::from_secs(1);
+        assert!(grew_from_beyond(Some((10, at)), 11, began));
+        assert!(!grew_from_beyond(Some((10, at)), 10, began), "nothing came");
+        assert!(
+            !grew_from_beyond(Some((10, at)), 3, began),
+            "put in place again"
+        );
+        assert!(
+            !grew_from_beyond(None, 11, began),
+            "nothing to compare with"
+        );
+        let late = at + BEYOND_FRESH + Duration::from_secs(1);
+        assert!(
+            !grew_from_beyond(Some((10, at)), 11, late),
+            "from long before the round"
+        );
+    }
+
+    #[test]
+    fn what_comes_from_beyond_is_counted_but_not_the_tailnet_or_subnets() {
+        let routes = [
+            "10.1.0.0/16".parse().unwrap(),
+            "2001:db8:5::/48".parse().unwrap(),
+        ];
+        let ruleset = beyond_ruleset("tl0", &routes);
+        assert!(
+            ruleset.contains("elements = { 100.64.0.0/10, 10.1.0.0/16 }"),
+            "{ruleset}"
+        );
+        assert!(ruleset.contains("elements = { fd7a:115c:a1e0::/48, 2001:db8:5::/48 }"));
+        assert!(
+            ruleset.contains("iifname \"tl0\" ip saddr != @near4 counter name \"from_beyond\"")
+        );
+        let listing = br#"{"nftables": [{"metainfo": {"version": "1.1.1"}}, {"counter": {"family": "inet", "name": "from_beyond", "table": "taillightd_beyond", "handle": 1, "packets": 42, "bytes": 3400}}]}"#;
+        assert_eq!(counted(listing).unwrap(), 42);
+        assert!(counted(br#"{"nftables": []}"#).is_err());
     }
 
     #[test]

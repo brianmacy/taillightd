@@ -827,10 +827,13 @@ fn listed_chains(json: &[u8]) -> anyhow::Result<BTreeMap<String, usize>> {
     Ok(chains)
 }
 
-/// Takes the marks table away, if it is there.
+/// Takes the marks table away, if it is there, and the one that counts what comes from beyond the
+/// exit node ([`crate::exit_auto::BEYOND_TABLE`]).
 pub async fn unmark_connections() -> anyhow::Result<()> {
+    let beyond = crate::exit_auto::BEYOND_TABLE;
     crate::firewall::nft(&format!(
-        "add table inet {MARKS_TABLE}\ndelete table inet {MARKS_TABLE}\n"
+        "add table inet {MARKS_TABLE}\ndelete table inet {MARKS_TABLE}\n\
+         add table inet {beyond}\ndelete table inet {beyond}\n"
     ))
     .await
     .context("taking the connection marks away")

@@ -183,7 +183,9 @@ exit_node:
 `use: [egress-2, egress-3, auto]`. The choice is Taillight's (its ADR 0007, through the
 `taillight-exitnodes` crate). A round of DNS probes through the node in use (a query for the root's
 name servers to `exit_node.resolvers`, every 2 s while the machine sends, every 10 s while it is quiet)
-fails it after two rounds without an answer, or at once when the tunnel says the node is gone; the next
+fails it after two rounds without an answer, or at once when the tunnel says the node is gone; a round
+whose answer is only late under load still counts when traffic from beyond the node came meanwhile (with
+`firewall: own`, a counter in nftables: see [the firewall](docs/firewall.md)); the next
 one on the list that works takes over. A failed node is left alone for 30 s, doubling up to 5 min, and
 one earlier in the list is used again once it has been online for 60 s and answered a ping. The nodes
 are pinged once a minute for their order, the best round trip first, with penalties for a relay, loss

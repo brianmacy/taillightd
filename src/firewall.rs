@@ -942,6 +942,52 @@ mod tests {
         }
     }
 
+    /// With real packets: what comes out of the tunnel from beyond the tailnet is counted, but not
+    /// the tailnet's own packets nor those of a peer's subnet route. In a namespace of its own.
+    #[test]
+    #[ignore = "needs root, nftables, iproute2 and ping, and adds namespaces: only in a throwaway Linux"]
+    fn packets_from_beyond_the_exit_node_are_counted() {
+        crate::testing::in_own_namespace("firewall::tests::counted_in_this_namespace");
+    }
+
+    #[tokio::test]
+    #[ignore = "run by packets_from_beyond_the_exit_node_are_counted, in a namespace of its own"]
+    async fn counted_in_this_namespace() {
+        if !crate::testing::own_process() {
+            return;
+        }
+        let _bench = Bench::new();
+        // Behind the stand-in for the tunnel: an address on the internet, and one of a subnet.
+        must("ip -n tlclient addr add 203.0.113.80/32 dev c0");
+        must("ip -n tlclient addr add 10.1.2.3/32 dev c0");
+        must("ip route add 203.0.113.80/32 dev tltun");
+        must("ip route add 10.1.2.3/32 dev tltun");
+        let routes = ["10.1.0.0/16".parse().unwrap()];
+        crate::exit_auto::count_from_beyond("tltun", &routes)
+            .await
+            .unwrap();
+        let count = async || crate::exit_auto::from_beyond().await.unwrap();
+        assert_eq!(count().await, 0);
+
+        assert!(answered("tlclient", "100.64.0.2", "100.64.0.9"));
+        assert!(answered("tlclient", "10.1.2.3", "100.64.0.9"));
+        assert_eq!(
+            count().await,
+            0,
+            "the tailnet's or a subnet's packets counted"
+        );
+        assert!(answered("tlclient", "203.0.113.80", "100.64.0.9"));
+        assert_eq!(count().await, 1);
+
+        // Put in place again: counted from nought; and taken away with the marks.
+        crate::exit_auto::count_from_beyond("tltun", &routes)
+            .await
+            .unwrap();
+        assert_eq!(count().await, 0);
+        crate::exit_use::unmark_connections().await.unwrap();
+        assert!(crate::exit_auto::from_beyond().await.is_err());
+    }
+
     /// With real packets: the client can't reach the host's own `/32` (#4); a neighbour can't reach the
     /// node's tailnet address, the clients, or anything with a tailnet source address (#3). In a network
     /// namespace of its own, where no other firewall of the machine is in the way.
