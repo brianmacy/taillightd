@@ -300,7 +300,7 @@ cargo build --release
 ```
 
 `package/build.sh` makes the static program, the package and the archive, on Linux with `musl-tools`.
-taillightd depends on the tailscale-rs fork by the commit of its release `0.8.0+brianmacy.38` (`8bdc23c0`): `.34`, measured above, a fix so that a client whose access is taken away no longer keeps its connections through the exit node (brianmacy/tailscale-rs#28), since `.37` nodes that control sends without addresses (brianmacy/tailscale-rs#59) and paths through peer relays, and since `.38` the first contact with a new peer without the 5 s waits, netmaps compressed with zstd, and no UDP flood lost in a busy node's socket. The feature `insecure-bench-control` is only for the bench's
+taillightd depends on the tailscale-rs fork by its release tag, `0.8.0+brianmacy.38`: `.34`, measured above, a fix so that a client whose access is taken away no longer keeps its connections through the exit node (brianmacy/tailscale-rs#28), since `.37` nodes that control sends without addresses (brianmacy/tailscale-rs#59) and paths through peer relays, and since `.38` the first contact with a new peer without the 5 s waits, netmaps compressed with zstd, and no UDP flood lost in a busy node's socket. The feature `insecure-bench-control` is only for the bench's
 plain-HTTP headscale.
 
 ## Bench

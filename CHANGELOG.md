@@ -10,7 +10,7 @@ Known limits of this release:
   machine, not with Tailscale's servers.
 - All speeds were measured on one arm64 machine only. (#24)
 
-- The tailscale-rs fork is now `0.8.0+brianmacy.38`, pinned by its commit (`8bdc23c0`): a
+- The tailscale-rs fork is now `0.8.0+brianmacy.38`: a
   handshake that comes before control names the peer is kept and answered, and data waits for a
   way instead of being dropped, so the first contact no longer takes 5.5 s; netmaps come
   compressed with zstd (a tenth of the size with 1,000 peers); a busy node no longer loses a UDP
