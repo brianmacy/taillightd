@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1 (2026-12-30)
+
+The first release of what 0.3.0 brings, which was tagged but never released: its package test failed.
+The program is the same; only that test changed.
+
 ## 0.3.0 (2026-12-30)
 
 Known limits of this release:

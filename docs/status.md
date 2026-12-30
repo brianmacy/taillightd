@@ -35,7 +35,7 @@ An example:
 
 ```json
 {
-  "version": "0.3.0",
+  "version": "0.3.1",
   "state": "running",
   "sign_in_url": null,
   "problem": null,
