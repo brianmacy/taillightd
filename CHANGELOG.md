@@ -2,6 +2,12 @@
 
 ## Unreleased (after 0.2.0)
 
+- The tailscale-rs fork is now `0.8.0+brianmacy.38`, pinned by its commit (`8bdc23c0`): a
+  handshake that comes before control names the peer is kept and answered, and data waits for a
+  way instead of being dropped, so the first contact no longer takes 5.5 s; netmaps come
+  compressed with zstd (a tenth of the size with 1,000 peers); a busy node no longer loses a UDP
+  flood in its socket (11.1 instead of 9.1 Gbit/s on Linux arm64 in the fork's test); and a
+  warning says when the system grants too small a UDP buffer.
 - `exit_node.use` takes a list, tried in order, with `auto` for any other node that offers
   itself, as Taillight chooses (its ADR 0007, through the `taillight-exitnodes` crate): DNS
   probes through the node in use fail it over to the next that works, and pings once a minute
