@@ -266,7 +266,8 @@ sudo systemctl restart taillightd && sudo systemctl enable --now taillightd-ssh
   can't check them any more, as when it keeps restarting without the tailnet's rules.
 - One device may hold 8 of the 64 connections at once, over both of its addresses. A connection is closed when it
   hasn't logged in and started a session within a minute, or been allowed within 10 minutes (a check done, which
-  may need a second factor), or when its login is refused later, so nobody can keep the others out.
+  may need a second factor), or when its login is refused later, so nobody can keep the others out. Logins that
+  wait for their check hold at most 16 of the 64 places, 2 per device; one more is let go at once.
 - An allowed connection keeps its place while it is idle, as OpenSSH's does by default: it is somebody the policy
   let in, and its 8 places are its device's own, so it keeps out only that device's further connections. A
   client that has gone stops answering the keepalives sent every 30 seconds, and its connection is closed within
