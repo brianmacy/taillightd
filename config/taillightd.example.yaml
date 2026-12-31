@@ -42,8 +42,9 @@ exit_node:
   # Whether `auto` moves from a working exit node to a clearly better one: `when_idle`, only
   # while this host's traffic is quiet, or `never`, only when the one in use fails.
   # auto_switch: when_idle
-  # Whether the host's LANs stay off the tunnel. Link-local addresses (a cloud's metadata
-  # service), multicast and broadcast always do.
+  # Whether the host's LANs stay off the tunnel: only their private (10/8, 172.16/12,
+  # 192.168/16), link-local and unique-local (fc00::/7) parts, as a network can hand out any
+  # prefix. Link-local addresses (a cloud's metadata service), multicast and broadcast always do.
   # allow_lan: false
   # While the exit node is gone: `block` drops the host's traffic, `direct` sends it out
   # directly until it is back.

@@ -175,7 +175,7 @@ as `tailscale set --exit-node` does ([ADR 0002](docs/adr/0002-using-an-exit-node
 ```yaml
 exit_node:
   use: egress-2         # its name, its full name or its tailnet address
-  allow_lan: false      # true: the machine's own networks stay reachable directly
+  allow_lan: false      # true: the machine's own private networks stay reachable directly
   when_gone: block      # or direct: out directly while that node is gone
 ```
 

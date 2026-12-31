@@ -37,6 +37,48 @@ pub const NEVER_TUNNELED: [&str; 5] = [
     "ff00::/8",
 ];
 
+/// What `allow_lan` lets past the tunnel of the host's networks, at most: the private, link-local
+/// and unique-local ranges (#41). The local network decides what its prefixes are, so a public one
+/// that it hands out, or one that covers half the internet, isn't let past.
+const LAN_RANGES: [&str; 6] = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
+];
+
+/// The parts of the host's network `net` that `allow_lan` lets past the tunnel: `net` itself if it
+/// lies in one of [`LAN_RANGES`], the ranges that it covers if it is wider, and nothing of a
+/// prefix of length 0.
+pub fn lan_parts(net: &IpNet) -> Vec<IpNet> {
+    let net = net.trunc();
+    if net.prefix_len() == 0 {
+        return Vec::new();
+    }
+    LAN_RANGES
+        .map(|range| range.parse::<IpNet>().expect("a valid prefix"))
+        .into_iter()
+        .filter_map(|range| match (range.contains(&net), net.contains(&range)) {
+            (true, _) => Some(net),
+            (false, true) => Some(range),
+            (false, false) => None,
+        })
+        .collect()
+}
+
+/// The host's networks in `lan` that `allow_lan` doesn't let past the tunnel whole, for a warning:
+/// not a single address, as a cloud VM's public one, which is the host's own and answered by the
+/// local table before any of ours.
+pub fn not_let_past(lan: &[IpNet]) -> Vec<IpNet> {
+    lan.iter()
+        .filter(|net| net.prefix_len() != net.max_prefix_len())
+        .filter(|net| lan_parts(net) != [net.trunc()])
+        .copied()
+        .collect()
+}
+
 /// The metric of the default into the drop link, behind the TUN's: when the TUN goes, at a stop
 /// or a crash, its routes go with it and this one stays.
 const DROP_METRIC: u32 = 4_000_000_000;
@@ -77,7 +119,7 @@ pub enum Kind {
 /// The routes that the table is to have: the defaults into the TUN with the drop link (`drop`, if
 /// there is one) and `unreachable` behind them, and the `gateways`' own addresses by their uplinks,
 /// unless the host's traffic is to leave directly now (`when_gone: direct` while the exit node is
-/// gone); and the throws, for what never enters the tunnel and for the LANs in `lan`.
+/// gone); and the throws, for what never enters the tunnel and for the [`lan_parts`] of `lan`.
 pub fn wanted(
     tun: &str,
     drop: Option<&str>,
@@ -112,7 +154,7 @@ pub fn wanted(
         }
     }
     let never = NEVER_TUNNELED.map(|p| p.parse::<IpNet>().expect("a valid prefix"));
-    for dst in never.into_iter().chain(lan.iter().map(IpNet::trunc)) {
+    for dst in never.into_iter().chain(lan.iter().flat_map(lan_parts)) {
         routes.insert(Route {
             kind: Kind::Throw,
             dst,
@@ -884,6 +926,50 @@ mod tests {
         s.parse().unwrap()
     }
 
+    /// Only the private, link-local and unique-local parts of the host's networks are thrown past
+    /// the tunnel, and never a prefix of length 0, whatever the local network hands out (#41).
+    #[test]
+    fn only_private_networks_are_let_past() {
+        let lan = [
+            net("8.0.0.0/5"),
+            net("0.0.0.0/0"),
+            net("::/0"),
+            net("128.0.0.0/1"),
+            net("2001:db8:1::/64"),
+            net("203.0.113.7/32"),
+            net("192.168.1.0/24"),
+            net("10.20.30.40/16"),
+            net("fd7b:1::/64"),
+        ];
+        let throws: BTreeSet<IpNet> = wanted("tl52", None, false, &lan, &[])
+            .into_iter()
+            .filter(|route| route.kind == Kind::Throw)
+            .map(|route| route.dst)
+            .collect();
+        let never: BTreeSet<IpNet> = NEVER_TUNNELED.iter().map(|p| net(p)).collect();
+        let lan_throws: Vec<String> = throws.difference(&never).map(|n| n.to_string()).collect();
+        assert_eq!(
+            lan_throws,
+            [
+                "10.0.0.0/8",
+                "10.20.0.0/16",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "192.168.1.0/24",
+                "fd7b:1::/64",
+            ]
+        );
+        assert!(throws.iter().all(|dst| dst.prefix_len() != 0), "{throws:?}");
+        // The rest are warned of, but the host's own single address.
+        assert_eq!(not_let_past(&lan), &lan[..5], "the ones not let past whole");
+        // The tunnel's default stays, though a prefix of length 0 was among them.
+        let routes = wanted("tl52", None, false, &lan, &[]);
+        assert!(routes.contains(&Route {
+            kind: Kind::Tun("tl52".into()),
+            dst: net("0.0.0.0/0"),
+        }));
+    }
+
     /// What `apply` put in place and is missing now, as `ip` writes it (#40).
     #[test]
     fn what_was_taken_away_is_named() {
@@ -1178,10 +1264,18 @@ mod tests {
         assert_eq!(via("2001:db8:99::9", MARK | 0x1), "up0");
         assert_eq!(via("169.254.169.254", 0), "up0");
         assert_eq!(via("198.18.5.1", 0), "tl52", "the LAN without allow_lan");
-        apply("tl52", 52, false, &["198.18.5.0/24".parse().unwrap()], &[])
-            .await
-            .unwrap();
-        assert_eq!(via("198.18.5.1", 0), "up0", "the LAN with allow_lan");
+        // With allow_lan, a private LAN goes past the tunnel, but a public prefix that the local
+        // network handed out, or one of length 0, doesn't (#41).
+        ip("addr add 192.168.77.2/24 dev up0");
+        let lan = ["198.18.5.0/24", "192.168.77.0/24", "0.0.0.0/0"].map(|n| n.parse().unwrap());
+        apply("tl52", 52, false, &lan, &[]).await.unwrap();
+        assert_eq!(
+            via("192.168.77.1", 0),
+            "up0",
+            "the private LAN with allow_lan"
+        );
+        assert_eq!(via("198.18.5.1", 0), "tl52", "a public LAN with allow_lan");
+        assert_eq!(via("192.0.2.9", 0), "tl52", "the rest with allow_lan");
         assert!(in_place(52).await.unwrap());
 
         // The TUN gone, as at a stop: nothing leaves, into the drop link, or with that gone too,

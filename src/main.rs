@@ -1025,6 +1025,13 @@ async fn use_while_named(
                     exit_use::strict_rp_filter_text(strict, &stalling)
                 );
             }
+            let not_let_past = exit_use::not_let_past(lan);
+            if !not_let_past.is_empty() {
+                tracing::warn!(
+                    networks = ?not_let_past,
+                    "with `allow_lan`, only the private, link-local and unique-local parts of this machine's networks go past the exit node: the rest of these goes through it"
+                );
+            }
             match (there, direct) {
                 (Some(_), _) => tracing::info!(
                     node = label.as_deref().unwrap_or(wanted),
