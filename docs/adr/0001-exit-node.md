@@ -81,7 +81,15 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
   - **anti-spoofing**, as Go's `ts-input` and `ts-forward`: the tailnet's source addresses
     (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and the node's own tailnet addresses come only through
     the tunnel (or `lo`); nothing else starts a connection into the tunnel. Like Go, this drops
-    traffic from a CGNAT `100.64.0.0/10` network on the host's other interfaces;
+    traffic from a CGNAT `100.64.0.0/10` network on the host's other interfaces, with one
+    exception (#43): the default gateway of an uplink that is itself in that range, as a laptop
+    behind a carrier-grade NAT has, is let past by that uplink, so that its DHCP and ICMP (such
+    as "fragmentation needed") reach the host. Only the gateway's own address, and only on its
+    uplink: every other address of the range on that segment, the gateway's address on any other
+    interface, and anything sent to the node's tailnet addresses stay dropped. A tailnet device
+    that happens to have the gateway's address can be passed for by the gateway itself, on that
+    segment only; nothing else of the segment is opened. The gateways are read from the main
+    table whenever the host's networks change;
   - **connection tracking** for what clients forward: invalid packets, and new TCP connections
     that don't start with a SYN, are dropped, so that the fork's packet filter is not the only
     check on packets that pass it as replies by their shape;

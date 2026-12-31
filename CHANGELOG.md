@@ -10,6 +10,9 @@
 - Under `block`, while taillightd is stopped: a reload or restart of nftables, which took the gateways' refusals
   with it, now runs `taillightd-block.service` again, which puts them back. It does nothing while taillightd runs.
   (#43)
+- The spoofing drop of `100.64.0.0/10` from other interfaces no longer drops the default gateway of an uplink
+  that is itself in that range, as behind a carrier-grade NAT: its own address is let past by that uplink, for its
+  DHCP and ICMP. The rest of the range stays dropped. (#43)
 
 ### Added
 

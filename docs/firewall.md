@@ -64,7 +64,10 @@ Each of these is a rule of taillightd's own table. Leaving one out has the effec
    come from any interface but the tunnel and `lo` with a tailnet source (`100.64.0.0/10`,
    `fd7a:115c:a1e0::/48`) or sent to the node's addresses. Otherwise the host's neighbours can pass
    for tailnet devices. This is what keeps a CGNAT network on another interface from working, so a
-   host that needs one may narrow these to the node's own addresses, knowing the risk.
+   host that needs one may narrow these to the node's own addresses, knowing the risk. taillightd's
+   own table lets one thing past: an uplink's default gateway in `100.64.0.0/10`, by that uplink
+   only (`iifname "<uplink>" ip saddr <gateway> return`, after the drops of what is sent to the
+   node's addresses), so that a host behind a carrier-grade NAT gets its DHCP and ICMP.
 8. **Connection tracking** for what clients forward: drop `ct state invalid` from the tunnel. A TCP
    packet from the tunnel that conntrack takes as `new` but that isn't a SYN belongs to a connection
    this host doesn't know: one the client opened through another exit node before it switched to

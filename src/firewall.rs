@@ -58,6 +58,36 @@ pub struct Rules {
     /// (containers, VMs) goes out through the tunnel as the node's address, and connections that
     /// come in on another interface are answered past the tunnel.
     pub using: bool,
+    /// The default gateways of the host's uplinks that are in the tailnet's range, as on a
+    /// carrier-grade NAT uplink: each is let past the spoofing drop by its own uplink, for its
+    /// DHCP and ICMP (#43). Everything else from that range on another interface stays dropped.
+    pub cgnat_gateways: Vec<crate::exit_use::Gateway>,
+}
+
+/// The default gateways in `/proc/net/route`'s `routes` of links other than `tun` that are in
+/// the tailnet's IPv4 range, each once, by the uplink with the lowest metric.
+pub fn cgnat_gateways_in(routes: &str, tun: &str) -> Vec<crate::exit_use::Gateway> {
+    let tailnet: Ipv4Net = TAILNET_V4.parse().unwrap();
+    let mut uplinks: Vec<String> = routes
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|dev| *dev != tun)
+        .map(str::to_owned)
+        .collect();
+    uplinks.sort();
+    uplinks.dedup();
+    crate::exit_use::gateways(routes, &uplinks, &[])
+        .into_iter()
+        .filter(|gateway| tailnet.contains(&gateway.addr))
+        .collect()
+}
+
+/// [`cgnat_gateways_in`] of the kernel's main table now; none where it can't be read.
+pub fn cgnat_gateways(tun: &str) -> Vec<crate::exit_use::Gateway> {
+    std::fs::read_to_string("/proc/net/route")
+        .map(|routes| cgnat_gateways_in(&routes, tun))
+        .unwrap_or_default()
 }
 
 impl Rules {
@@ -74,6 +104,14 @@ impl Rules {
             elements("offered_v6", "ipv6_addr", v6(&self.offered)),
         );
         let (self_v4, self_v6) = (self.self_v4, self.self_v6);
+        // Each by its own uplink only: from another interface, its address is spoofed.
+        let cgnat_gateways: String = self
+            .cgnat_gateways
+            .iter()
+            .map(|crate::exit_use::Gateway { dev, addr }| {
+                format!("\t\tiifname \"{dev}\" ip saddr {addr} return\n")
+            })
+            .collect();
         let clamp = if self.clamp_mss {
             format!(
                 "\t\tiifname \"{tun}\" tcp flags syn tcp option maxseg size set rt mtu\n\
@@ -141,10 +179,11 @@ impl Rules {
              {ssh}\
              \tchain spoofing {{\n\
              \t\ttype filter hook prerouting priority raw; policy accept;\n\
-             \t\tiifname != {{ \"lo\", \"{tun}\" }} ip saddr {TAILNET_V4} drop\n\
-             \t\tiifname != {{ \"lo\", \"{tun}\" }} ip6 saddr {TAILNET_V6} drop\n\
              \t\tiifname != {{ \"lo\", \"{tun}\" }} ip daddr {self_v4} drop\n\
              \t\tiifname != {{ \"lo\", \"{tun}\" }} ip6 daddr {self_v6} drop\n\
+             {cgnat_gateways}\
+             \t\tiifname != {{ \"lo\", \"{tun}\" }} ip saddr {TAILNET_V4} drop\n\
+             \t\tiifname != {{ \"lo\", \"{tun}\" }} ip6 saddr {TAILNET_V6} drop\n\
              \t}}\n\
              \tchain input {{\n\
              \t\ttype filter hook input priority filter; policy accept;\n\
@@ -206,12 +245,14 @@ impl Rules {
         // The table as it is first, whatever else fails.
         let put_back = self.ensure(installed).await.map_err(Lost)?;
         let lan = lan.context("listing this machine's networks")?;
-        if lan == self.lan {
+        let cgnat_gateways = cgnat_gateways(&self.tun);
+        if lan == self.lan && cgnat_gateways == self.cgnat_gateways {
             return Ok(put_back);
         }
-        tracing::info!(?lan, "this machine's networks changed");
+        tracing::info!(?lan, ?cgnat_gateways, "this machine's networks changed");
         let new = Self {
             lan,
+            cgnat_gateways,
             ..self.clone()
         };
         match new.apply().await {
@@ -599,6 +640,7 @@ mod tests {
             clamp_mss: true,
             ssh_port: Some(5253),
             using: false,
+            cgnat_gateways: Vec::new(),
         }
     }
 
@@ -1022,6 +1064,118 @@ mod tests {
         assert!(crate::exit_auto::from_beyond().await.is_err());
     }
 
+    /// A carrier-grade NAT uplink's gateway is found by its uplink, and only it (#43).
+    #[test]
+    fn cgnat_gateways_are_found_by_their_uplinks() {
+        // 100.64.0.1 by eth0, 100.100.0.1 by wwan0 at a higher metric than eth0's own, and a home
+        // router, 192.168.1.1, by wlan0; the tunnel's own routes and a route that isn't a default.
+        let routes = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+            eth0\t00000000\t01004064\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+            wwan0\t00000000\t01006464\t0003\t0\t0\t700\t00000000\t0\t0\t0\n\
+            wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+            eth0\t00004064\t00000000\t0001\t0\t0\t100\t00C0FFFF\t0\t0\t0\n\
+            tl0\t00000000\t02004064\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
+        let found = cgnat_gateways_in(routes, "tl0");
+        let gateway = |dev: &str, addr: &str| crate::exit_use::Gateway {
+            dev: dev.into(),
+            addr: addr.parse().unwrap(),
+        };
+        assert_eq!(
+            found,
+            [
+                gateway("eth0", "100.64.0.1"),
+                gateway("wwan0", "100.100.0.1")
+            ]
+        );
+        let ruleset = Rules {
+            cgnat_gateways: found,
+            ..rules()
+        }
+        .ruleset();
+        let gone = ruleset
+            .find("iifname != { \"lo\", \"taillight0\" } ip saddr 100.64.0.0/10 drop")
+            .unwrap();
+        for let_past in [
+            "iifname \"eth0\" ip saddr 100.64.0.1 return",
+            "iifname \"wwan0\" ip saddr 100.100.0.1 return",
+        ] {
+            assert!(ruleset.find(let_past).unwrap() < gone, "{ruleset}");
+        }
+        // Spoofed packets to the node's own address are dropped before.
+        assert!(
+            ruleset
+                .find("iifname != { \"lo\", \"taillight0\" } ip daddr 100.64.0.9 drop")
+                .unwrap()
+                < ruleset.find("iifname \"eth0\"").unwrap()
+        );
+    }
+
+    /// With real packets: a carrier-grade NAT uplink's gateway is answered by its uplink, and
+    /// another address of its range there isn't (#43).
+    #[test]
+    #[ignore = "needs root, nftables, iproute2 and ping, and adds namespaces: only in a throwaway Linux"]
+    fn a_cgnat_gateway_gets_through_by_its_uplink() {
+        crate::testing::in_own_namespace("firewall::tests::cgnat_in_this_namespace");
+    }
+
+    #[tokio::test]
+    #[ignore = "run by a_cgnat_gateway_gets_through_by_its_uplink, in a namespace of its own"]
+    async fn cgnat_in_this_namespace() {
+        if !crate::testing::own_process() {
+            return;
+        }
+        // The uplink, in 100.72.0.0/16 with its gateway at .1 and another host of the carrier's at
+        // .7.
+        let bench = Bench::new();
+        must("ip netns add tlcgnat");
+        must("ip link add tlup0 type veth peer name u0 netns tlcgnat");
+        must("ip addr add 100.72.0.5/16 dev tlup0");
+        must("ip link set tlup0 up");
+        must("ip -n tlcgnat link set lo up");
+        must("ip -n tlcgnat link set u0 up");
+        must("ip -n tlcgnat addr add 100.72.0.1/16 dev u0");
+        must("ip -n tlcgnat addr add 100.72.0.7/16 dev u0");
+        must("ip route add default via 100.72.0.1 dev tlup0");
+
+        let rules = Rules {
+            tun: "tltun".into(),
+            self_v4: "100.64.0.9".parse().unwrap(),
+            self_v6: "fd7a:115c:a1e0::9".parse().unwrap(),
+            lan: crate::host::lan_subnets("tltun").await.unwrap(),
+            offered: vec![],
+            clamp_mss: true,
+            ssh_port: None,
+            using: true,
+            cgnat_gateways: cgnat_gateways("tltun"),
+        };
+        assert_eq!(
+            rules.cgnat_gateways,
+            [crate::exit_use::Gateway {
+                dev: "tlup0".into(),
+                addr: "100.72.0.1".parse().unwrap()
+            }]
+        );
+        let before = Rules {
+            cgnat_gateways: Vec::new(),
+            ..rules.clone()
+        };
+        remove().await.unwrap();
+        assert!(answered("tlcgnat", "100.72.0.1", "100.72.0.5"));
+        assert!(answered("tlcgnat", "100.72.0.7", "100.72.0.5"));
+        before.apply().await.unwrap();
+        assert!(
+            !answered("tlcgnat", "100.72.0.1", "100.72.0.5"),
+            "dropped before"
+        );
+        rules.apply().await.unwrap();
+        assert!(answered("tlcgnat", "100.72.0.1", "100.72.0.5"));
+        assert!(!answered("tlcgnat", "100.72.0.7", "100.72.0.5"));
+
+        remove().await.unwrap();
+        sh("ip netns del tlcgnat");
+        drop(bench);
+    }
+
     /// With real packets: the client can't reach the host's own `/32` (#4); a neighbour can't reach the
     /// node's tailnet address, the clients, or anything with a tailnet source address (#3). In a network
     /// namespace of its own, where no other firewall of the machine is in the way.
@@ -1060,6 +1214,7 @@ mod tests {
             clamp_mss: true,
             ssh_port: None,
             using: false,
+            cgnat_gateways: Vec::new(),
         };
         rules.apply().await.unwrap();
         // The client still reaches this node, and the neighbour the LAN's address.
@@ -1239,6 +1394,7 @@ mod tests {
             clamp_mss: true,
             ssh_port: None,
             using: false,
+            cgnat_gateways: Vec::new(),
         };
         // Connections opened without the table, which then doesn't know them.
         let stale = async |n: usize| {
@@ -1367,6 +1523,7 @@ mod tests {
             clamp_mss: true,
             ssh_port: None,
             using: false,
+            cgnat_gateways: Vec::new(),
         };
         // Connections opened without the table, which the table then meets in the middle.
         let fates = async |rules: &Rules, to: &[&'static str]| {

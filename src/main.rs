@@ -1827,6 +1827,7 @@ async fn set_up_firewall(
         clamp_mss: config.clamp_mss,
         ssh_port: config.ssh.as_ref().map(|ssh| ssh.port),
         using: config.exit_node.uses(),
+        cgnat_gateways: firewall::cgnat_gateways(&config.tun.name),
     };
     if config.firewall == config::Firewall::External {
         let off = host::forwarding_off();
@@ -1938,8 +1939,12 @@ async fn keep_rules(
             };
             // Whether an exit node is used, as a reload may change (#43).
             let using = exit_node.borrow_and_update().uses();
-            let unchanged =
-                !due && rules.using == using && lan.as_ref().is_ok_and(|lan| *lan == rules.lan);
+            // A carrier-grade NAT uplink's gateway comes with its address, so it is looked at when
+            // the networks are (#43).
+            let unchanged = !due
+                && rules.using == using
+                && lan.as_ref().is_ok_and(|lan| *lan == rules.lan)
+                && firewall::cgnat_gateways(&rules.tun) == rules.cgnat_gateways;
             let result = match &mut installed {
                 _ if unchanged => Ok(()),
                 Some(installed) => match rules.follow_use(using, installed).await {
@@ -2120,6 +2125,7 @@ fn follow_networks(
         tracing::info!(?lan, "this machine's networks changed");
         rules.lan = lan;
     }
+    rules.cgnat_gateways = firewall::cgnat_gateways(&rules.tun);
     Ok(())
 }
 
