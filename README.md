@@ -286,7 +286,8 @@ sudo systemctl restart taillightd && sudo systemctl enable --now taillightd-ssh
   and its connection is closed if the check isn't done within 10 minutes.
 - The client's environment variables (`SendEnv`, `SetEnv`) go through only where the rule's `acceptEnv` names
   them (`*` and `?` match), and never those that steer the dynamic linker, glibc or the resolver (`LD_*`,
-  `GLIBC_TUNABLES`, `GCONV_PATH`, `RES_OPTIONS` and the like), as in Go. `su` sets `HOME`, `SHELL`, `USER`,
+  `GLIBC_TUNABLES`, `GCONV_PATH`, `RES_OPTIONS` and the like), as in Go, nor those that `su`'s PAM session
+  may take for the login's own (`XDG_SEAT`, `XDG_VTNR`, `XDG_SESSION_*`, `XDG_RUNTIME_DIR`, `KRB5*`). `su` sets `HOME`, `SHELL`, `USER`,
   `LOGNAME` and `PATH` itself.
 - It refuses rules that want sessions recorded, as it can't do that.
 - It needs util-linux's `su`, which starts the sessions through PAM, `getent` and `id`. Alpine's BusyBox `su` will

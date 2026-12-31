@@ -20,6 +20,8 @@
   that started without one dropped its containers' connections into the tunnel after `exit-node use`. (#43)
 - SSH: logins that wait for their `check` hold at most 16 of the 64 places, 2 per device, so that devices whose
   logins wait can't keep allowed ones out for the check's 10 minutes. One more is let go at once. (#43)
+- SSH: `XDG_SEAT`, `XDG_VTNR`, `XDG_SESSION_*`, `XDG_RUNTIME_DIR` and `KRB5*` are refused whatever a rule's
+  `acceptEnv` says, as `su`'s PAM session may take them for the login's own. (#43)
 
 ## 0.3.2 (2026-12-30)
 

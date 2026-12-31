@@ -50,7 +50,9 @@ const LONGEST_NAME: usize = 256;
 /// The client's variables that the rule's `accept` patterns let through, as Go's `filterEnv`:
 /// a pattern is a name, or one with `*` (any characters) and `?` (one character). Whatever the
 /// patterns, a name is refused that steers the dynamic linker, glibc or the resolver in the
-/// user's processes, or that has characters other than letters, digits, `_` and `-` (they would
+/// user's processes, or that `su`'s PAM session may read as the login's own: the seat, terminal,
+/// class and runtime folder that `pam_systemd` registers, and Kerberos's settings (#43). And one
+/// that has characters other than letters, digits, `_` and `-` (they would
 /// break `su`'s list of names to keep), as is a value with a NUL.
 pub fn accepted_env<'a>(
     accept: &[String],
@@ -60,7 +62,12 @@ pub fn accepted_env<'a>(
         let upper = name.to_ascii_uppercase();
         upper.starts_with("LD_")
             || upper.starts_with("DYLD_")
+            || upper.starts_with("XDG_SESSION_")
+            || upper.starts_with("KRB5")
             || [
+                "XDG_SEAT",
+                "XDG_VTNR",
+                "XDG_RUNTIME_DIR",
                 "GOTRACEBACK",
                 "GCONV_PATH",
                 "LOCPATH",
@@ -328,6 +335,14 @@ mod tests {
             pair("LD_PRELOAD", "/tmp/x.so"),
             pair("ld_library_path", "/tmp"),
             pair("GLIBC_TUNABLES", "x"),
+            pair("XDG_SEAT", "seat0"),
+            pair("XDG_VTNR", "1"),
+            pair("XDG_SESSION_CLASS", "user"),
+            pair("xdg_session_type", "x11"),
+            pair("XDG_RUNTIME_DIR", "/tmp"),
+            pair("KRB5CCNAME", "/tmp/cc"),
+            pair("KRB5_CONFIG", "/tmp/k"),
+            pair("XDG_CONFIG_HOME", "/home/a/.config"),
             pair("BAD,NAME", "x"),
             pair("NUL", "a\0b"),
             pair(&"L".repeat(257), "x"),
@@ -340,7 +355,12 @@ mod tests {
                 .collect()
         };
         assert_eq!(accept(&["LANG", "LC_*"]), ["LANG", "LC_ALL"]);
-        assert_eq!(accept(&["*"]), ["LANG", "LC_ALL", "EDITOR"]);
+        assert_eq!(
+            accept(&["*"]),
+            ["LANG", "LC_ALL", "EDITOR", "XDG_CONFIG_HOME"]
+        );
+        // The session's own names, as `pam_systemd` may read them, not even when named.
+        assert_eq!(accept(&["XDG_*", "KRB5*"]), ["XDG_CONFIG_HOME"]);
         assert!(accept(&[]).is_empty());
     }
 
