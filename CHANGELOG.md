@@ -7,6 +7,10 @@
 - With nftables 1.1, which writes a set's number of elements after its size (`size 4096	# count 1`), the
   firewall table is no longer put back, with a warning, when it is checked while a client's resets are counted.
   (#44)
+- `taillightd down` outlasts a crash of the daemon: the hold is kept in `/run/taillightd/held-down` and read before
+  anything is offered, so a daemon that the service starts again offers nothing until `taillightd up`. An orderly
+  stop or restart, and a reboot, still end it. `status` says whether it is kept (`hold_kept`), and why not
+  (`hold_problem`, `Hold`). (#45)
 - Using an exit node: rules or routes of its table that something else takes away, such as `ip rule flush` or
   another VPN's cleanup, are put back within a second instead of never, and `status` says so (`Routing`).
   Until then, the host's traffic went out directly though `status` said the exit node was in use. (#40)

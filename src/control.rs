@@ -6,7 +6,7 @@ use std::{
     io::ErrorKind,
     net::IpAddr,
     os::unix::fs::PermissionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::Ordering::Relaxed},
     time::{Duration, Instant, SystemTime},
 };
@@ -165,6 +165,11 @@ pub struct Status {
     pub ssh: bool,
     /// Whether `taillightd down` holds back its routes.
     pub held_down: bool,
+    /// Whether that hold is kept in the runtime folder, so that it outlasts a crash of the daemon
+    /// (#45); it never outlasts a restart or a reboot.
+    pub hold_kept: bool,
+    /// Why the hold couldn't be written, removed or read there, if it couldn't.
+    pub hold_problem: Option<String>,
     /// What Tailnet Lock does; nothing while it is off.
     pub tailnet_lock: Option<TailnetLock>,
     /// What control says is wrong with this node, such as why it sent no addresses.
@@ -479,6 +484,9 @@ pub struct Peer {
     pub small_packets: bool,
 }
 
+/// The file in the runtime folder that keeps `taillightd down`'s hold over a crash (#45).
+pub const HOLD_FILE: &str = "held-down";
+
 /// What the daemon knows of itself, for the status.
 pub struct Daemon {
     started: Instant,
@@ -489,6 +497,10 @@ pub struct Daemon {
     now: Mutex<Now>,
     /// Whether `taillightd down` holds back the routes.
     held: watch::Sender<bool>,
+    /// The file that keeps that hold over a crash, if there is one (#45).
+    hold_file: Option<PathBuf>,
+    /// Why it couldn't be written, removed or read, if it couldn't.
+    hold_problem: Mutex<Option<String>>,
     /// Whether control was last told of the routes as held back, or not; nothing until it was told
     /// at all.
     told: watch::Sender<Option<bool>>,
@@ -525,6 +537,8 @@ impl Daemon {
             counters: Arc::default(),
             now: Mutex::default(),
             held: watch::Sender::new(false),
+            hold_file: None,
+            hold_problem: Mutex::new(None),
             told: watch::Sender::new(None),
             rounds: Default::default(),
             reloads,
@@ -598,9 +612,76 @@ impl Daemon {
         self.told.send_replace(Some(held_down));
     }
 
+    /// Keeps `taillightd down`'s hold in `file`, in the runtime folder, so that a daemon that
+    /// starts again after a crash holds back the routes too (#45). Read here, before anything
+    /// offers a route: a file that is there holds them back, also if it can't be read.
+    pub fn keeping_hold_in(mut self, file: PathBuf) -> Self {
+        match std::fs::read(&file) {
+            Ok(_) => {
+                tracing::warn!(
+                    file = %file.display(),
+                    "held down by `taillightd down` before the daemon ended unexpectedly: offering nothing until `taillightd up`"
+                );
+                self.held.send_replace(true);
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                let problem = format!(
+                    "{} is there but can't be read ({e}), so the routes are held back as by `taillightd down`",
+                    file.display()
+                );
+                tracing::warn!("{problem}");
+                *self
+                    .hold_problem
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(problem);
+                self.held.send_replace(true);
+            }
+        }
+        self.hold_file = Some(file);
+        self
+    }
+
+    /// At an orderly stop: the hold doesn't outlast a restart that the owner asks for (#45).
+    pub fn forget_hold(&self) {
+        if let Some(file) = &self.hold_file
+            && let Err(e) = std::fs::remove_file(file)
+            && e.kind() != ErrorKind::NotFound
+        {
+            tracing::warn!(file = %file.display(), error = %e, "taking `taillightd down`'s hold away");
+        }
+    }
+
+    /// Writes the hold to its file, or takes it away, before the routes follow it (#45).
+    fn keep_hold(&self, down: bool) {
+        let Some(file) = &self.hold_file else {
+            return;
+        };
+        let problem = match down {
+            true => std::fs::write(file, "held down by `taillightd down`\n").err().map(|e| {
+                format!(
+                    "the hold couldn't be written to {} ({e}), so it lasts only while the daemon runs",
+                    file.display()
+                )
+            }),
+            false => match std::fs::remove_file(file) {
+                Err(e) if e.kind() != ErrorKind::NotFound => Some(format!(
+                    "the hold couldn't be taken out of {} ({e}), so a daemon that starts again after a crash holds the routes back",
+                    file.display()
+                )),
+                _ => None,
+            },
+        };
+        if let Some(problem) = &problem {
+            tracing::warn!("{problem}");
+        }
+        *self.hold_problem.lock().unwrap_or_else(|e| e.into_inner()) = problem;
+    }
+
     /// Holds back the routes, or no longer, and waits until control has been told; unless nothing
     /// has told it of any routes yet, which then tells it so from the start.
     async fn hold_down(&self, down: bool) {
+        self.keep_hold(down);
         self.held.send_replace(down);
         let mut told = self.told.subscribe();
         if told.borrow().is_none() {
@@ -654,6 +735,17 @@ impl Daemon {
             exit_node: self.exit_node,
             ssh: self.ssh,
             held_down: *self.held.borrow(),
+            // Kept where its file is there, also one that can't be read.
+            hold_kept: *self.held.borrow()
+                && self
+                    .hold_file
+                    .as_ref()
+                    .is_some_and(|file| file.symlink_metadata().is_ok()),
+            hold_problem: self
+                .hold_problem
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             to_tailnet_packets: self.counters.to_tailnet.load(Relaxed),
             from_tailnet_packets: self.counters.from_tailnet.load(Relaxed),
             ..Default::default()
@@ -1209,7 +1301,17 @@ impl Status {
             }
         }
         if self.held_down {
-            line("Down", "offers nothing until `taillightd up`".into());
+            line(
+                "Down",
+                match self.hold_kept {
+                    true => "offers nothing until `taillightd up`, also if the daemon crashes; not over a restart or a reboot",
+                    false => "offers nothing until `taillightd up`, while the daemon runs",
+                }
+                .into(),
+            );
+        }
+        if let Some(problem) = &self.hold_problem {
+            line("Hold", problem.clone());
         }
         let is_subnet = |route: &&IpNet| route.prefix_len() != 0;
         let subnets: Vec<String> = self
@@ -1317,6 +1419,30 @@ fn duration(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hold that can't be written says so, and holds back the routes all the same (#45).
+    #[tokio::test]
+    async fn a_hold_that_can_t_be_kept_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::parse(include_str!("../config/taillightd.example.yaml")).unwrap();
+        let daemon = Daemon::new(&config, "egress-1".into())
+            .keeping_hold_in(dir.path().join("gone").join(HOLD_FILE));
+        daemon.hold_down(true).await;
+        let status = daemon.status().await;
+        assert!(status.held_down && !status.hold_kept, "{status:?}");
+        assert!(
+            status
+                .hold_problem
+                .as_ref()
+                .unwrap()
+                .contains("couldn't be written"),
+            "nothing said"
+        );
+        assert!(status.text().contains("while the daemon runs"));
+        // Taking away a hold that isn't there is no problem.
+        daemon.hold_down(false).await;
+        assert!(daemon.status().await.hold_problem.is_none());
+    }
 
     fn daemon() -> Arc<Daemon> {
         let config = Config::parse(include_str!("../config/taillightd.example.yaml")).unwrap();

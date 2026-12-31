@@ -44,8 +44,11 @@ tailnet. What it does:
   `taillightd ip [-4|-6]` prints its tailnet addresses, and `taillightd ping <peer>` pings a peer by name or
   address through the tailnet. `taillightd down` offers no routes, so that clients move to another exit node
   at once, as before shutting the machine down; `taillightd up` offers them again. Both answer once control
-  has been told, within 6 s, and the status they print says what it was told. A restart offers them
-  too: `down` lasts only while the daemon runs. All of these need root, as `status` does.
+  has been told, within 6 s, and the status they print says what it was told. `down` outlasts a crash of the
+  daemon, which the service starts again: it is kept in `/run/taillightd/held-down`, read before anything is
+  offered. A restart or stop that you ask for, and a reboot, end it, so the routes are offered again. If that
+  file can't be written, `down` warns that the hold lasts only while the daemon runs, and `status` says so
+  (`Hold`); a file there that can't be read holds the routes back too. All of these need root, as `status` does.
 - A second `taillightd run` refuses to start
   beside a running one, whatever its state folder: they would share the firewall rules.
 - Lets the tailnet log in with SSH, as its policy allows, if you turn that on.
