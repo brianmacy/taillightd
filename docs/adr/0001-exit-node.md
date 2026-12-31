@@ -244,9 +244,15 @@ over an interval, only a queue that stands is shortened:
   still emptied its own now and then, and the length swung between 85 and 340 every second
   (measured). The rate it handed over is then what the reader takes, and the length becomes what
   it takes in `tun.queue_ms` (5 ms), from 16 up to the device's own. It is shortened only after two
-  such windows, by more than a quarter, and not in the second after it grew. Shortening a full ring
-  drops what is beyond the new length, which then waited longer than allowed anyway.
-- Emptied, but the device dropped packets (`tx_dropped`): too short, so it doubles.
+  such windows and eight without drops (2 s), by a quarter a window at most, and never below the
+  floor that drops set. Shortening a full ring drops what is beyond the new length, which then
+  waited longer than allowed anyway.
+- Any window in which the device dropped packets (`tx_dropped`), standing or not: too short, so it
+  doubles at once, and twice the length that overflowed becomes its floor for 40 windows without
+  drops (10 s). The bursts that come need that much, counted as the kernel counts them, in joined
+  packets. Before (#38), a standing queue that dropped stayed short: with eight clients downloading
+  it sat at 45-60 packets and dropped 760-1830 a run, each a joined packet of about 45 TCP segments,
+  which the senders all sent again; with the bound off, nothing was dropped.
 - Emptied without drops, or idle: the device's own length again.
 - If the length can't be read or set, or the drops can't be read, the log says so once and the
   length is left as it is. 0 leaves the kernel's length.

@@ -176,6 +176,8 @@ pub struct Status {
     pub from_tailnet_packets: u64,
     /// What the tailscale-rs device dropped since it started; nothing until there is one.
     pub dropped: Option<Dropped>,
+    /// The TUN's queue as taillightd bounds it; nothing until it has (`tun.queue_ms`).
+    pub tun_queue: Option<TunQueue>,
     pub ssh: bool,
     /// Whether `taillightd down` holds back its routes.
     pub held_down: bool,
@@ -189,6 +191,28 @@ pub struct Status {
     /// What control says is wrong with this node, such as why it sent no addresses.
     pub control_messages: Vec<Message>,
     pub peers: Vec<Peer>,
+}
+
+/// The TUN's queue as its bound last saw it (`forward::BoundCounters`), in the kernel's packets.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TunQueue {
+    pub limit: u64,
+    pub floor: u64,
+    pub longest_run: u64,
+    pub standing: bool,
+}
+
+impl TunQueue {
+    fn from_counters(bound: &crate::forward::BoundCounters) -> Option<Self> {
+        let limit = bound.limit.load(Relaxed);
+        (limit > 0).then(|| Self {
+            limit,
+            floor: bound.floor.load(Relaxed),
+            longest_run: bound.longest_run.load(Relaxed),
+            standing: bound.standing.load(Relaxed),
+        })
+    }
 }
 
 /// What the tailscale-rs device dropped, by where (`tailscale::DroppedPackets`).
@@ -762,6 +786,7 @@ impl Daemon {
                 .clone(),
             to_tailnet_packets: self.counters.to_tailnet.load(Relaxed),
             from_tailnet_packets: self.counters.from_tailnet.load(Relaxed),
+            tun_queue: TunQueue::from_counters(&self.counters.bound),
             ..Default::default()
         };
         self.change(|now| {
@@ -1848,6 +1873,23 @@ mod tests {
         };
         assert!(none.text().contains("Dropped    nothing by the device"));
         assert!(!Status::default().text().contains("Dropped"));
+    }
+
+    #[test]
+    fn status_shows_the_tun_queue_once_it_is_bounded() {
+        let bound = crate::forward::BoundCounters::default();
+        assert_eq!(TunQueue::from_counters(&bound), None, "not bounded yet");
+        bound.limit.store(200, Relaxed);
+        bound.floor.store(200, Relaxed);
+        bound.longest_run.store(340, Relaxed);
+        let status = Status {
+            tun_queue: TunQueue::from_counters(&bound),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["tun_queue"]["limit"], 200);
+        assert_eq!(json["tun_queue"]["longest_run"], 340);
+        assert_eq!(json["tun_queue"]["standing"], false);
     }
 
     #[test]

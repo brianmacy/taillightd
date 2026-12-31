@@ -25,6 +25,7 @@ it doesn't know. A field that the running daemon is too old to send has its empt
 | `to_tailnet_packets` | number | Packets forwarded into the tailnet since it started. |
 | `from_tailnet_packets` | number | Packets forwarded from the tailnet since it started. |
 | `dropped` | object or null | What the tailscale-rs device dropped since it started, by where; `null` until there is a device. `to_underlay` (encrypted for peers, waited too long to be sent), `to_overlay` (from peers, decrypted, not taken in time), `from_underlay` (from peers, arrived faster than they could be decrypted), `without_session` (for peers without a WireGuard session yet), `disco` and `stun` (path finding, asked again), `in_socket` (dropped by the kernel in a direct UDP socket's full receive buffer before the device read them; Linux only; the kernel counts a GRO bundle of datagrams there as one, not each datagram). All numbers. |
+| `tun_queue` | object or null | The TUN device's queue to taillightd as its bound (`tun.queue_ms`) last saw it, in the kernel's packets (with offload, joined ones); `null` until it has bounded it. `limit` (its length now), `floor` (what drops set it no shorter than), `longest_run` (the most packets one queue handed over between two reads that found it empty, in the last 250 ms: more than it ever held at once, as packets came in meanwhile; the kernel doesn't say how full it is), `standing` (whether a queue stood: its reader rarely emptied it). |
 | `ssh` | bool | Whether SSH is on (`ssh` in the settings). |
 | `held_down` | bool | Whether `taillightd down` holds back its routes. |
 | `hold_kept` | bool | Whether that hold is kept in `/run/taillightd/held-down`, so that it outlasts a crash of the daemon; it never outlasts an orderly stop or restart, nor a reboot. |
@@ -55,6 +56,7 @@ An example:
   "to_tailnet_packets": 120034,
   "from_tailnet_packets": 98213,
   "dropped": { "to_underlay": 0, "to_overlay": 0, "from_underlay": 0, "without_session": 3, "disco": 0, "stun": 0, "in_socket": 12 },
+  "tun_queue": { "limit": 200, "floor": 200, "longest_run": 340, "standing": true },
   "ssh": false,
   "held_down": false,
   "hold_kept": false,

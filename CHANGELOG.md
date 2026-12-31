@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- With many clients downloading, the TUN's queue bound (`tun.queue_ms`) kept a queue that stood short even
+  while it dropped packets, and each drop cost a burst of TCP sent again. Now a window with drops grows it at
+  once, standing or not, and sets a floor for a while; it is shortened only after 2 s without drops, a quarter at
+  a time. `status --json` has a new `tun_queue` with its length, floor and how far its readers fell behind. (#38)
 - Using an exit node: connection marks that can't be installed no longer end the daemon, which started again and
   failed the same way while the machine went out directly. They are tried again after pauses that grow, and
   `status` says they are missing (`Marks`). (#43)

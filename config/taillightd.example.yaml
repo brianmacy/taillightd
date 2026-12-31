@@ -84,7 +84,8 @@ tun:
   # How long a packet may wait, in milliseconds, in the TUN device's queue to taillightd while
   # that queue stands (taillightd doesn't empty it): the kernel counts it in packets, each up to
   # 64 KiB with offload, so it is shortened to what taillightd reads in that time. Bursts and
-  # light loads keep the kernel's length (ADR 0001, the TUN's queue). 0 leaves it always.
+  # light loads keep the kernel's length, and a queue that drops grows again at once (ADR 0001,
+  # the TUN's queue). 0 leaves it always.
   # queue_ms: 5
 
 # The UDP port for WireGuard, as `tailscaled --port` (41641 by default). Keep it fixed: after a
