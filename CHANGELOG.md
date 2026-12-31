@@ -13,7 +13,8 @@
   (#43)
 - The spoofing drop of `100.64.0.0/10` from other interfaces no longer drops the default gateway of an uplink
   that is itself in that range, as behind a carrier-grade NAT: its own address is let past by that uplink, for its
-  DHCP and ICMP. The rest of the range stays dropped. (#43)
+  DHCP and ICMP. The rest of the range stays dropped, and so does a gateway with the address of a node of the
+  tailnet, which a host on that network could send as. (#43)
 
 - Using an exit node: a new connection from another interface is marked to be answered past the tunnel only if
   a socket of the host's takes it, the kernel answers its ping, or the host's NAT forwards it to a container or

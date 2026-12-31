@@ -62,11 +62,19 @@ pub struct Rules {
     /// carrier-grade NAT uplink: each is let past the spoofing drop by its own uplink, for its
     /// DHCP and ICMP (#43). Everything else from that range on another interface stays dropped.
     pub cgnat_gateways: Vec<crate::exit_use::Gateway>,
+    /// The tailnet's IPv4 addresses, of the peers and of this node: a gateway with one of them
+    /// isn't let past, as a host on that network could send as the peer (#43). Not in the table.
+    pub tailnet_v4: std::collections::BTreeSet<Ipv4Addr>,
 }
 
 /// The default gateways in `/proc/net/route`'s `routes` of links other than `tun` that are in
-/// the tailnet's IPv4 range, each once, by the uplink with the lowest metric.
-pub fn cgnat_gateways_in(routes: &str, tun: &str) -> Vec<crate::exit_use::Gateway> {
+/// the tailnet's IPv4 range, each once, by the uplink with the lowest metric, but for those with
+/// an address of the tailnet's, `taken`.
+pub fn cgnat_gateways_in(
+    routes: &str,
+    tun: &str,
+    taken: &std::collections::BTreeSet<Ipv4Addr>,
+) -> Vec<crate::exit_use::Gateway> {
     let tailnet: Ipv4Net = TAILNET_V4.parse().unwrap();
     let mut uplinks: Vec<String> = routes
         .lines()
@@ -77,16 +85,40 @@ pub fn cgnat_gateways_in(routes: &str, tun: &str) -> Vec<crate::exit_use::Gatewa
         .collect();
     uplinks.sort();
     uplinks.dedup();
-    crate::exit_use::gateways(routes, &uplinks, &[])
+    let (gateways, apart): (Vec<_>, Vec<_>) = crate::exit_use::gateways(routes, &uplinks, &[])
         .into_iter()
         .filter(|gateway| tailnet.contains(&gateway.addr))
-        .collect()
+        .partition(|gateway| !taken.contains(&gateway.addr));
+    tell_apart(apart);
+    gateways
+}
+
+/// Says once which gateways are left out for an address of the tailnet's, and again when that
+/// changes.
+fn tell_apart(apart: Vec<crate::exit_use::Gateway>) {
+    static TOLD: std::sync::Mutex<Vec<crate::exit_use::Gateway>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut told = TOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *told != apart {
+        if !apart.is_empty() {
+            tracing::warn!(
+                gateways = ?apart,
+                "an uplink's gateway has the address of a node of the tailnet: dropped as spoofed"
+            );
+        }
+        *told = apart;
+    }
 }
 
 /// [`cgnat_gateways_in`] of the kernel's main table now; none where it can't be read.
-pub fn cgnat_gateways(tun: &str) -> Vec<crate::exit_use::Gateway> {
+pub fn cgnat_gateways(
+    tun: &str,
+    taken: &std::collections::BTreeSet<Ipv4Addr>,
+) -> Vec<crate::exit_use::Gateway> {
     std::fs::read_to_string("/proc/net/route")
-        .map(|routes| cgnat_gateways_in(&routes, tun))
+        .map(|routes| cgnat_gateways_in(&routes, tun, taken))
         .unwrap_or_default()
 }
 
@@ -245,7 +277,7 @@ impl Rules {
         // The table as it is first, whatever else fails.
         let put_back = self.ensure(installed).await.map_err(Lost)?;
         let lan = lan.context("listing this machine's networks")?;
-        let cgnat_gateways = cgnat_gateways(&self.tun);
+        let cgnat_gateways = cgnat_gateways(&self.tun, &self.tailnet_v4);
         if lan == self.lan && cgnat_gateways == self.cgnat_gateways {
             return Ok(put_back);
         }
@@ -649,6 +681,7 @@ mod tests {
             ssh_port: Some(5253),
             using: false,
             cgnat_gateways: Vec::new(),
+            tailnet_v4: Default::default(),
         }
     }
 
@@ -1083,7 +1116,7 @@ mod tests {
             wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
             eth0\t00004064\t00000000\t0001\t0\t0\t100\t00C0FFFF\t0\t0\t0\n\
             tl0\t00000000\t02004064\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
-        let found = cgnat_gateways_in(routes, "tl0");
+        let found = cgnat_gateways_in(routes, "tl0", &Default::default());
         let gateway = |dev: &str, addr: &str| crate::exit_use::Gateway {
             dev: dev.into(),
             addr: addr.parse().unwrap(),
@@ -1096,7 +1129,7 @@ mod tests {
             ]
         );
         let ruleset = Rules {
-            cgnat_gateways: found,
+            cgnat_gateways: found.clone(),
             ..rules()
         }
         .ruleset();
@@ -1116,6 +1149,19 @@ mod tests {
                 .unwrap()
                 < ruleset.find("iifname \"eth0\"").unwrap()
         );
+        // A gateway with a peer's or this node's address isn't let past: a host on that network
+        // could send as that node.
+        let taken = ["100.100.0.1".parse().unwrap()].into();
+        assert_eq!(
+            cgnat_gateways_in(routes, "tl0", &taken),
+            [gateway("eth0", "100.64.0.1")]
+        );
+        let taken = [
+            "100.64.0.1".parse().unwrap(),
+            "100.100.0.1".parse().unwrap(),
+        ]
+        .into();
+        assert!(cgnat_gateways_in(routes, "tl0", &taken).is_empty());
     }
 
     /// With real packets: a carrier-grade NAT uplink's gateway is answered by its uplink, and
@@ -1154,7 +1200,8 @@ mod tests {
             clamp_mss: true,
             ssh_port: None,
             using: true,
-            cgnat_gateways: cgnat_gateways("tltun"),
+            cgnat_gateways: cgnat_gateways("tltun", &Default::default()),
+            tailnet_v4: Default::default(),
         };
         assert_eq!(
             rules.cgnat_gateways,
@@ -1165,6 +1212,7 @@ mod tests {
         );
         let before = Rules {
             cgnat_gateways: Vec::new(),
+            tailnet_v4: Default::default(),
             ..rules.clone()
         };
         remove().await.unwrap();
@@ -1178,6 +1226,27 @@ mod tests {
         rules.apply().await.unwrap();
         assert!(answered("tlcgnat", "100.72.0.1", "100.72.0.5"));
         assert!(!answered("tlcgnat", "100.72.0.7", "100.72.0.5"));
+        // The gateway's address is a peer's: it stays dropped, also once its rules are kept.
+        let tailnet_v4: std::collections::BTreeSet<Ipv4Addr> =
+            ["100.72.0.1".parse().unwrap()].into();
+        let mut taken = Rules {
+            cgnat_gateways: cgnat_gateways("tltun", &tailnet_v4),
+            tailnet_v4,
+            ..rules.clone()
+        };
+        assert!(taken.cgnat_gateways.is_empty());
+        let mut installed = taken.apply().await.unwrap();
+        assert!(
+            !answered("tlcgnat", "100.72.0.1", "100.72.0.5"),
+            "a peer's address"
+        );
+        let lan = crate::host::lan_subnets("tltun").await;
+        taken.keep(&mut installed, lan).await.unwrap();
+        assert!(taken.cgnat_gateways.is_empty());
+        assert!(
+            !answered("tlcgnat", "100.72.0.1", "100.72.0.5"),
+            "a peer's address"
+        );
 
         remove().await.unwrap();
         sh("ip netns del tlcgnat");
@@ -1223,6 +1292,7 @@ mod tests {
             ssh_port: None,
             using: false,
             cgnat_gateways: Vec::new(),
+            tailnet_v4: Default::default(),
         };
         rules.apply().await.unwrap();
         // The client still reaches this node, and the neighbour the LAN's address.
@@ -1418,6 +1488,7 @@ mod tests {
             ssh_port: None,
             using: false,
             cgnat_gateways: Vec::new(),
+            tailnet_v4: Default::default(),
         };
         // Connections opened without the table, which then doesn't know them.
         let stale = async |n: usize| {
@@ -1547,6 +1618,7 @@ mod tests {
             ssh_port: None,
             using: false,
             cgnat_gateways: Vec::new(),
+            tailnet_v4: Default::default(),
         };
         // Connections opened without the table, which the table then meets in the middle.
         let fates = async |rules: &Rules, to: &[&'static str]| {

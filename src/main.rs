@@ -1703,8 +1703,10 @@ async fn serve(
 
     // A machine that cannot forward (no TUN, no netfilter to NAT with) must not be offered:
     // clients would lose the internet through it. It stays in the tailnet and tries again.
+    // The tailnet's addresses, which the firewall keeps a gateway from having (#43).
+    let (tailnet_v4_now, tailnet_v4) = tokio::sync::watch::channel(tailnet_v4_of(device).await?);
     let (tun, kept, peer_api) = loop {
-        match set_up_forwarding(config, v4, v6).await {
+        match set_up_forwarding(config, v4, v6, tailnet_v4.borrow().clone()).await {
             Ok((tun, rules)) => match start_peer_api(config, device, daemon, v4, v6).await {
                 Ok(peer_api) => break (tun, rules, peer_api),
                 Err(e) => {
@@ -1811,9 +1813,39 @@ async fn serve(
         Some(result) = directions.join_next() => result.context("a packet direction")?,
         result = watch_uplink(config, device, daemon) => result.context("watching the uplink"),
         result = peer_api => result.context("the peer api"),
-        result = keep_rules(config, kept, &destinations, daemon, exit_node.clone()) => result.context("keeping the firewall rules"),
+        result = keep_rules(config, kept, &destinations, daemon, exit_node.clone(), tailnet_v4) => result.context("keeping the firewall rules"),
+        result = follow_tailnet(device, &tailnet_v4_now) => result.context("following the tailnet's addresses"),
         result = use_exit_node(config, device, daemon, exit_node) => result.context("using the exit node"),
         () = report => unreachable!(),
+    }
+}
+
+/// The tailnet's IPv4 addresses: the peers' and this node's.
+async fn tailnet_v4_of(
+    device: &Device,
+) -> anyhow::Result<std::collections::BTreeSet<std::net::Ipv4Addr>> {
+    let mut nodes = device.peers().await?;
+    nodes.push(device.self_node().await?);
+    Ok(nodes
+        .iter()
+        .filter_map(|node| node.tailnet_address.ipv4.map(|net| net.addr()))
+        .collect())
+}
+
+/// Keeps `now` at the tailnet's IPv4 addresses, as the netmap changes.
+async fn follow_tailnet(
+    device: &Device,
+    now: &tokio::sync::watch::Sender<std::collections::BTreeSet<std::net::Ipv4Addr>>,
+) -> anyhow::Result<()> {
+    let mut changes = device.peer_changes().await?;
+    loop {
+        changes.changed().await.context("following the netmap")?;
+        let addresses = tailnet_v4_of(device).await?;
+        now.send_if_modified(|was| {
+            let changed = *was != addresses;
+            *was = addresses;
+            changed
+        });
     }
 }
 
@@ -1822,13 +1854,14 @@ async fn set_up_forwarding(
     config: &Config,
     v4: std::net::Ipv4Addr,
     v6: std::net::Ipv6Addr,
+    tailnet_v4: std::collections::BTreeSet<std::net::Ipv4Addr>,
 ) -> anyhow::Result<(Vec<Arc<tun::Tun>>, (firewall::Rules, Option<String>))> {
     let tun = tun::Tun::open_queues(&config.tun.name, config.tun.offload, config.tun.queues())?
         .into_iter()
         .map(Arc::new)
         .collect();
     host::configure(&config.tun.name, config.tun.mtu, v4, v6).await?;
-    Ok((tun, set_up_firewall(config, v4, v6).await?))
+    Ok((tun, set_up_firewall(config, v4, v6, tailnet_v4).await?))
 }
 
 /// Installs the rules, or with `firewall: external` only checks that the host forwards. Returns the
@@ -1838,6 +1871,7 @@ async fn set_up_firewall(
     config: &Config,
     v4: std::net::Ipv4Addr,
     v6: std::net::Ipv6Addr,
+    tailnet_v4: std::collections::BTreeSet<std::net::Ipv4Addr>,
 ) -> anyhow::Result<(firewall::Rules, Option<String>)> {
     let rules = firewall::Rules {
         tun: config.tun.name.clone(),
@@ -1848,7 +1882,8 @@ async fn set_up_firewall(
         clamp_mss: config.clamp_mss,
         ssh_port: config.ssh.as_ref().map(|ssh| ssh.port),
         using: config.exit_node.uses(),
-        cgnat_gateways: firewall::cgnat_gateways(&config.tun.name),
+        cgnat_gateways: firewall::cgnat_gateways(&config.tun.name, &tailnet_v4),
+        tailnet_v4,
     };
     if config.firewall == config::Firewall::External {
         let off = host::forwarding_off();
@@ -1916,6 +1951,7 @@ async fn keep_rules(
     destinations: &tokio::sync::watch::Sender<Arc<firewall::Destinations>>,
     daemon: &Daemon,
     mut exit_node: tokio::sync::watch::Receiver<config::ExitNode>,
+    mut tailnet_v4: tokio::sync::watch::Receiver<std::collections::BTreeSet<std::net::Ipv4Addr>>,
 ) -> anyhow::Result<()> {
     use tokio::time::{Instant, sleep_until};
     let (mut rules, mut installed) = kept;
@@ -1965,7 +2001,7 @@ async fn keep_rules(
             let unchanged = !due
                 && rules.using == using
                 && lan.as_ref().is_ok_and(|lan| *lan == rules.lan)
-                && firewall::cgnat_gateways(&rules.tun) == rules.cgnat_gateways;
+                && firewall::cgnat_gateways(&rules.tun, &rules.tailnet_v4) == rules.cgnat_gateways;
             let result = match &mut installed {
                 _ if unchanged => Ok(()),
                 Some(installed) => match rules.follow_use(using, installed).await {
@@ -2048,6 +2084,11 @@ async fn keep_rules(
         tokio::select! {
             _ = slow.tick(), if legacy => due = true,
             Ok(()) = exit_node.changed() => due = true,
+            // A gateway with a node's address of the tailnet isn't let past (#43).
+            Ok(()) = tailnet_v4.changed() => {
+                rules.tailnet_v4 = tailnet_v4.borrow_and_update().clone();
+                look = true;
+            }
             _ = blind.tick(), if unmonitored || unsubscribed => due = true,
             () = retried => {}
             seen = ruleset_changed => {
@@ -2146,7 +2187,7 @@ fn follow_networks(
         tracing::info!(?lan, "this machine's networks changed");
         rules.lan = lan;
     }
-    rules.cgnat_gateways = firewall::cgnat_gateways(&rules.tun);
+    rules.cgnat_gateways = firewall::cgnat_gateways(&rules.tun, &rules.tailnet_v4);
     Ok(())
 }
 
@@ -2913,6 +2954,7 @@ while True:
             &config,
             "100.64.0.9".parse().unwrap(),
             "fd7a:115c:a1e0::9".parse().unwrap(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -2968,7 +3010,7 @@ while True:
             );
         };
         tokio::select! {
-            result = keep_rules(&config, kept, &destinations, &daemon, tokio::sync::watch::channel(config.exit_node.clone()).1) => panic!("keep_rules ended: {result:?}"),
+            result = keep_rules(&config, kept, &destinations, &daemon, tokio::sync::watch::channel(config.exit_node.clone()).1, tokio::sync::watch::channel(std::collections::BTreeSet::new()).1) => panic!("keep_rules ended: {result:?}"),
             () = checks => {}
         }
         firewall::remove().await.unwrap();
@@ -3031,6 +3073,7 @@ while True:
             &config,
             "100.64.0.9".parse().unwrap(),
             "fd7a:115c:a1e0::9".parse().unwrap(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -3078,7 +3121,7 @@ while True:
             }
         };
         tokio::select! {
-            result = keep_rules(&config, kept, &destinations, &daemon, tokio::sync::watch::channel(config.exit_node.clone()).1) => panic!("keep_rules ended: {result:?}"),
+            result = keep_rules(&config, kept, &destinations, &daemon, tokio::sync::watch::channel(config.exit_node.clone()).1, tokio::sync::watch::channel(std::collections::BTreeSet::new()).1) => panic!("keep_rules ended: {result:?}"),
             () = checks => {}
         }
         firewall::remove().await.unwrap();
@@ -3137,6 +3180,7 @@ while True:
             &config,
             "100.64.0.9".parse().unwrap(),
             "fd7a:115c:a1e0::9".parse().unwrap(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -3164,7 +3208,7 @@ while True:
             eprintln!("the table came back after {:?}", start.elapsed());
         };
         tokio::select! {
-            result = keep_rules(&config, kept, &destinations, &daemon, tokio::sync::watch::channel(config.exit_node.clone()).1) => panic!("keep_rules ended: {result:?}"),
+            result = keep_rules(&config, kept, &destinations, &daemon, tokio::sync::watch::channel(config.exit_node.clone()).1, tokio::sync::watch::channel(std::collections::BTreeSet::new()).1) => panic!("keep_rules ended: {result:?}"),
             () = checks => {}
         }
         firewall::remove().await.unwrap();
@@ -3201,6 +3245,7 @@ while True:
             &config,
             "100.64.0.9".parse().unwrap(),
             "fd7a:115c:a1e0::9".parse().unwrap(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -3241,7 +3286,7 @@ while True:
             }
         };
         tokio::select! {
-            result = keep_rules(&config, kept, &destinations, &daemon, followed) => panic!("keep_rules ended: {result:?}"),
+            result = keep_rules(&config, kept, &destinations, &daemon, followed, tokio::sync::watch::channel(std::collections::BTreeSet::new()).1) => panic!("keep_rules ended: {result:?}"),
             () = checks => {}
         }
         firewall::remove().await.unwrap();
@@ -3363,14 +3408,16 @@ while True:
         // Forwarding off: refused, and nothing changed.
         forwarding(false);
         let before = host_state();
-        let error = set_up_firewall(&external, v4, v6).await.unwrap_err();
+        let error = set_up_firewall(&external, v4, v6, Default::default())
+            .await
+            .unwrap_err();
         assert!(format!("{error:#}").contains("ip_forward"), "{error:#}");
         assert_eq!(host_state(), before);
         // Forwarding on: started, and still nothing changed.
         forwarding(true);
         let before = host_state();
         assert!(
-            set_up_firewall(&external, v4, v6)
+            set_up_firewall(&external, v4, v6, Default::default())
                 .await
                 .unwrap()
                 .1
@@ -3378,7 +3425,13 @@ while True:
         );
         assert_eq!(host_state(), before);
         // Where it is ours, it changes them.
-        assert!(set_up_firewall(&own, v4, v6).await.unwrap().1.is_some());
+        assert!(
+            set_up_firewall(&own, v4, v6, Default::default())
+                .await
+                .unwrap()
+                .1
+                .is_some()
+        );
         assert_ne!(host_state(), before);
         firewall::remove().await.unwrap();
         pass::remove().await.unwrap();
@@ -3394,7 +3447,7 @@ while True:
         let path = std::env::var("PATH").unwrap();
         // SAFETY: this test runs alone in its process, and nothing else uses the environment now.
         unsafe { std::env::set_var("PATH", format!("{}:{path}", dir.display())) };
-        let failed = set_up_firewall(&own, v4, v6).await;
+        let failed = set_up_firewall(&own, v4, v6, Default::default()).await;
         // SAFETY: as above.
         unsafe { std::env::set_var("PATH", path) };
         assert!(failed.is_err());

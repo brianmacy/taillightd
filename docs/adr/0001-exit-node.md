@@ -86,10 +86,11 @@ client ──WireGuard──▶ fork node (taillightd) ──raw IP──▶ TUN
     behind a carrier-grade NAT has, is let past by that uplink, so that its DHCP and ICMP (such
     as "fragmentation needed") reach the host. Only the gateway's own address, and only on its
     uplink: every other address of the range on that segment, the gateway's address on any other
-    interface, and anything sent to the node's tailnet addresses stay dropped. A tailnet device
-    that happens to have the gateway's address can be passed for by the gateway itself, on that
-    segment only; nothing else of the segment is opened. The gateways are read from the main
-    table whenever the host's networks change;
+    interface, and anything sent to the node's tailnet addresses stay dropped. A gateway with the
+    address of a node of the tailnet, a peer's or this node's own, is not let past, as any host on
+    that segment could then send as that node to the host's other addresses: it stays dropped as
+    spoofed, and the log says so once. The gateways are read from the main table whenever the
+    host's networks change, and looked at again whenever the netmap does;
   - **connection tracking** for what clients forward: invalid packets, and new TCP connections
     that don't start with a SYN, are dropped, so that the fork's packet filter is not the only
     check on packets that pass it as replies by their shape;
