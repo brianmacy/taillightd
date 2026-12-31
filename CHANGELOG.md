@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.4 (2026-12-31)
 
 ### Fixed
 
@@ -37,6 +37,9 @@
   ended, as a restart while none runs; a restart after a crash still keeps it. (#43)
 - A device's third SSH login while two of its logins wait for their check is now told why it is refused, rather
   than closed without a word. (#43)
+- The tailscale-rs fork is now `0.8.0+brianmacy.41`. One packet that the system refuses to send no longer moves a
+  peer off its direct path (brianmacy/tailscale-rs#78), and control hears of the node's addresses with each new
+  connection, no longer only with the next change (brianmacy/tailscale-rs#79).
 
 ### Added
 

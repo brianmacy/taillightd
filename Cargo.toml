@@ -1,6 +1,6 @@
 [package]
 name = "taillightd"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 license = "BSD-3-Clause"
 description = "A Tailscale exit node built on tailscale-rs"
@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 # The fork's release; its CHANGELOG lists what it adds to upstream.
-tailscale = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.40" }
+tailscale = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.41" }
 anyhow = "1"
 base64 = "0.22"
 bytes = "1"
@@ -32,9 +32,9 @@ url = { version = "2", features = ["serde"] }
 # Taillight's release tag.
 taillight-exitnodes = { git = "https://github.com/brianmacy/taillight", tag = "v0.1.9", features = ["serde"] }
 # TLS with the roots the fork trusts, to ask Tailscale's API for an auth key.
-ts_tls_util = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.40" }
+ts_tls_util = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.41" }
 # Only for the bench's private headscale, which serves plain HTTP. Never in a release build.
-ts_control = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.40", optional = true }
+ts_control = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.41", optional = true }
 
 # The host's addresses and links, from the kernel: the same crate as the fork's network monitor.
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -56,9 +56,9 @@ insecure-bench-control = ["dep:ts_control", "ts_control/insecure-keyfetch", "ts_
 [dev-dependencies]
 tempfile = "3"
 # To read the version that control is given, in a test.
-ts_control = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.40" }
+ts_control = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.41" }
 # To build peers as control describes them, in a test.
-ts_control_serde = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.40" }
+ts_control_serde = { git = "https://github.com/brianmacy/tailscale-rs", tag = "0.8.0+brianmacy.41" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
