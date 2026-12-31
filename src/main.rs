@@ -1875,15 +1875,25 @@ async fn follow_tailnet(
     device: &Device,
     now: &tokio::sync::watch::Sender<std::collections::BTreeSet<std::net::Ipv4Addr>>,
 ) -> anyhow::Result<()> {
-    let mut changes = device.peer_changes().await?;
+    let changes = device.peer_changes().await?;
+    keep_up_with(changes, || tailnet_v4_of(device), now).await
+}
+
+/// Puts what `read` gives into `now`: once at once, as a change may have come between an earlier
+/// reading and the subscription to `changes`, and then after each change.
+async fn keep_up_with<T: PartialEq, F: Future<Output = anyhow::Result<T>>>(
+    mut changes: tokio::sync::watch::Receiver<u64>,
+    mut read: impl FnMut() -> F,
+    now: &tokio::sync::watch::Sender<T>,
+) -> anyhow::Result<()> {
     loop {
-        changes.changed().await.context("following the netmap")?;
-        let addresses = tailnet_v4_of(device).await?;
+        let read = read().await?;
         now.send_if_modified(|was| {
-            let changed = *was != addresses;
-            *was = addresses;
+            let changed = *was != read;
+            *was = read;
             changed
         });
+        changes.changed().await.context("following the netmap")?;
     }
 }
 
@@ -2718,6 +2728,39 @@ while True:
         );
         assert_ne!(via("192.0.2.9"), "up0", "out directly though blocked");
         exit_use::remove(config.exit_node.table).await.unwrap();
+    }
+
+    /// The tailnet's addresses are read again right after subscribing to its changes, so that a
+    /// change between an earlier reading and the subscription isn't missed (#43), and after each
+    /// change.
+    #[tokio::test]
+    async fn the_tailnet_is_read_again_once_followed() {
+        let (change, changes) = tokio::sync::watch::channel(0u64);
+        // Read before the subscription: one peer; since then another came.
+        let (now, mut seen) = tokio::sync::watch::channel(vec![1]);
+        let peers = std::sync::Mutex::new(vec![1, 2]);
+        let read = || std::future::ready(anyhow::Ok(peers.lock().unwrap().clone()));
+        let following = keep_up_with(changes, read, &now);
+        tokio::pin!(following);
+        let next = async {
+            seen.changed().await.unwrap();
+            seen.borrow_and_update().clone()
+        };
+        tokio::select! {
+            _ = &mut following => panic!("ended"),
+            got = next => assert_eq!(got, [1, 2]),
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("not read at once"),
+        }
+        peers.lock().unwrap().push(3);
+        change.send_replace(1);
+        let next = async {
+            seen.changed().await.unwrap();
+            seen.borrow_and_update().clone()
+        };
+        tokio::select! {
+            _ = &mut following => panic!("ended"),
+            got = next => assert_eq!(got, [1, 2, 3]),
+        }
     }
 
     /// Connection marks that can't be installed are tried again after pauses that grow, up to a
