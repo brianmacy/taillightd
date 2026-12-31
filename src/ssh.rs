@@ -65,6 +65,9 @@ const LOGIN: Duration = Duration::from_secs(60);
 const CHECK: Duration = Duration::from_secs(10 * 60);
 /// How long a connection whose login was refused has to end by itself, with the sessions' last words.
 const LAST_WORDS: Duration = Duration::from_secs(2);
+/// Why a login that would wait for its check is refused while others of its device wait (#43).
+const TOO_MANY_WAIT: &str =
+    "too many logins from this device wait for their check: try again once one of them is done";
 /// How long sessions live on without the daemon, such as while it restarts for an update that somebody
 /// installs in one.
 const WITHOUT_DAEMON: Duration = Duration::from_secs(60);
@@ -279,6 +282,7 @@ async fn connection(
     who: IpAddr,
 ) -> anyhow::Result<()> {
     let (login, mut told) = watch::channel(None);
+    let refuse = login.clone();
     let (started, mut sessions) = watch::channel(false);
     let wait = settings.login;
     let deadline = Instant::now() + settings.check.max(wait);
@@ -313,7 +317,14 @@ async fn connection(
             counts.checking.enter(who, CHECKING_PER_PEER),
         ) {
             (Ok(all), Some(own)) => Some((all, own)),
-            _ => bail!("too many logins wait for their check"),
+            // Said to the client as any refusal is, in its session, before the connection ends.
+            _ => {
+                refuse.send_replace(Some(Login::Refused(TOO_MANY_WAIT.into())));
+                return match timeout(LAST_WORDS, running).await {
+                    Ok(result) => result,
+                    Err(_) => bail!("{TOO_MANY_WAIT}"),
+                };
+            }
         },
         false => None,
     };
@@ -743,7 +754,15 @@ async fn follow(
         let next: Verdict = client.next().await?.context("taillightd has stopped")?;
         let next = Login::from(next);
         unshown.set(&next);
-        login.send_replace(Some(next));
+        // A refusal of the connection's own, as for too many that wait, stays.
+        let mut next = Some(next);
+        login.send_if_modified(|now| match now {
+            Some(Login::Refused(_)) => false,
+            _ => {
+                *now = next.take();
+                true
+            }
+        });
     };
     tracing::info!(%peer, ?user, local_user = grant.local_user, "SSH login");
 
@@ -1515,9 +1534,29 @@ mod tests {
         for _ in 0..CHECKING_PER_PEER {
             waiting.push(logged_in(at[0], "waits").await);
         }
-        let (one_more, _channel) = logged_in(at[0], "waits").await;
+        // One more is told why in its session, then let go (#43).
+        let (one_more, mut channel) = logged_in(at[0], "waits").await;
+        channel.exec(true, "true").await.unwrap();
+        let mut said = Vec::new();
+        let read = async {
+            while let Some(message) = channel.wait().await {
+                match message {
+                    ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                        said.extend_from_slice(&data)
+                    }
+                    ChannelMsg::ExitStatus { exit_status } => assert_eq!(exit_status, 255),
+                    _ => {}
+                }
+            }
+        };
+        timeout(Duration::from_secs(5), read).await.expect("ends");
         assert!(
-            gone(&one_more, Duration::from_secs(1)).await,
+            String::from_utf8_lossy(&said).contains(TOO_MANY_WAIT),
+            "{}",
+            String::from_utf8_lossy(&said)
+        );
+        assert!(
+            gone(&one_more, Duration::from_secs(3)).await,
             "one more login that waits for its check kept a place"
         );
         assert!(waiting.iter().all(|(client, _)| !client.is_closed()));

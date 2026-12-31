@@ -527,6 +527,11 @@ pub struct Peer {
 
 /// The file in the runtime folder that keeps `taillightd down`'s hold over a crash (#45).
 pub const HOLD_FILE: &str = "held-down";
+/// A hold file older than this was left by a daemon that ended long before this one started: this
+/// is not a restart after a crash, which comes within seconds, but a start that the owner asked
+/// for while no daemon ran, which a hold doesn't outlast (#43). A daemon that holds keeps its file
+/// younger.
+const HOLD_FRESH: Duration = Duration::from_secs(60);
 
 /// What the daemon knows of itself, for the status.
 pub struct Daemon {
@@ -654,7 +659,20 @@ impl Daemon {
     /// starts again after a crash holds back the routes too (#45). Read here, before anything
     /// offers a route: a file that is there holds them back, also if it can't be read.
     pub fn keeping_hold_in(mut self, file: PathBuf) -> Self {
+        let age = || {
+            let modified = std::fs::metadata(&file).and_then(|meta| meta.modified());
+            modified.ok().and_then(|at| at.elapsed().ok())
+        };
         match std::fs::read(&file) {
+            Ok(_) if age().is_some_and(|age| age > HOLD_FRESH) => {
+                tracing::info!(
+                    file = %file.display(),
+                    "`taillightd down`'s hold was left by a daemon that ended long before this start, which is not a restart after a crash: offering again"
+                );
+                if let Err(e) = std::fs::remove_file(&file) {
+                    tracing::warn!(file = %file.display(), error = %e, "taking `taillightd down`'s hold away");
+                }
+            }
             Ok(_) => {
                 tracing::warn!(
                     file = %file.display(),
@@ -678,6 +696,29 @@ impl Daemon {
         }
         self.hold_file = Some(file);
         self
+    }
+
+    /// While the routes are held back, their hold file kept younger than [`HOLD_FRESH`], so that a
+    /// restart after a crash finds it fresh. Never ends.
+    pub async fn keep_hold_fresh(&self) {
+        let mut every = tokio::time::interval(HOLD_FRESH / 4);
+        loop {
+            every.tick().await;
+            self.freshen_hold();
+        }
+    }
+
+    fn freshen_hold(&self) {
+        if let Some(file) = &self.hold_file
+            && *self.held.borrow()
+            && let Err(e) = std::fs::File::options()
+                .write(true)
+                .open(file)
+                .and_then(|open| open.set_modified(SystemTime::now()))
+            && e.kind() != ErrorKind::NotFound
+        {
+            tracing::debug!(file = %file.display(), error = %e, "keeping `taillightd down`'s hold fresh");
+        }
     }
 
     /// At an orderly stop: the hold doesn't outlast a restart that the owner asks for (#45).
@@ -1476,6 +1517,40 @@ fn duration(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hold file left long before the daemon starts is the owner's start with no daemon
+    /// running, not a restart after a crash: it holds nothing, and goes; a fresh one holds, and
+    /// is kept fresh while it does (#43).
+    #[test]
+    fn an_old_hold_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::parse(include_str!("../config/taillightd.example.yaml")).unwrap();
+        let file = dir.path().join(HOLD_FILE);
+        let aged = |age: Duration| {
+            std::fs::write(&file, "held down by `taillightd down`\n").unwrap();
+            let at = SystemTime::now() - age;
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+        };
+        aged(HOLD_FRESH * 2);
+        let daemon = Daemon::new(&config, "egress-1".into()).keeping_hold_in(file.clone());
+        assert!(!*daemon.held_down().borrow());
+        assert!(!file.exists());
+        aged(HOLD_FRESH / 2);
+        let daemon = Daemon::new(&config, "egress-1".into()).keeping_hold_in(file.clone());
+        assert!(*daemon.held_down().borrow());
+        let age = || {
+            let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+            modified.elapsed().unwrap()
+        };
+        assert!(age() >= HOLD_FRESH / 2);
+        daemon.freshen_hold();
+        assert!(age() < HOLD_FRESH / 4, "{:?}", age());
+    }
 
     /// A hold that can't be written says so, and holds back the routes all the same (#45).
     #[tokio::test]

@@ -368,13 +368,30 @@ mod linux {
     /// default in front. Nothing in the table is taken away.
     pub async fn block(table: u32, lan: &[IpNet], gateways: &[Gateway]) -> anyhow::Result<()> {
         let drop = drop_link().await?;
-        for route in wanted("", drop, false, lan, gateways) {
-            if !matches!(route.kind, Kind::Tun(_)) {
-                let args = adding(&route, table);
-                ip(&args.iter().map(String::as_str).collect::<Vec<_>>()).await?;
-            }
+        for route in blocking(drop, lan, gateways) {
+            let args = adding(&route, table);
+            ip(&args.iter().map(String::as_str).collect::<Vec<_>>()).await?;
         }
         add_rules(table).await
+    }
+
+    /// The routes of [`block`]: those of [`wanted`] but the TUN's.
+    fn blocking(drop: Option<&str>, lan: &[IpNet], gateways: &[Gateway]) -> BTreeSet<Route> {
+        wanted("", drop, false, lan, gateways)
+            .into_iter()
+            .filter(|route| !matches!(route.kind, Kind::Tun(_)))
+            .collect()
+    }
+
+    /// What of [`block`]'s rules and routes, with these `lan` and `gateways`, `table` lacks now,
+    /// as `ip` writes it: the drop link's routes only while it is there (#43).
+    pub async fn block_lacking(
+        table: u32,
+        lan: &[IpNet],
+        gateways: &[Gateway],
+    ) -> anyhow::Result<Vec<String>> {
+        let drop = crate::tun::has_link(DROP_LINK).then_some(DROP_LINK);
+        lacking(table, &blocking(drop, lan, gateways)).await
     }
 
     /// The gateways that `table` routes by their uplinks now, as a start before or a stop under

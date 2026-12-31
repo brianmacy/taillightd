@@ -330,6 +330,8 @@ async fn run(config: Config, path: &std::path::Path) -> anyhow::Result<()> {
         result = work => result,
         result = local => result,
         () = watchdog(&config, &daemon) => unreachable!(),
+        () = keep_the_block(&config, &daemon, &exit_node) => unreachable!(),
+        () = daemon.keep_hold_fresh() => unreachable!(),
         result = reloads(path, &config, &daemon, &exit_node) => result,
         _ = terminate.recv() => Ok(()),
         _ = interrupt.recv() => Ok(()),
@@ -520,21 +522,8 @@ async fn block_early(config: &Config, exit: &config::ExitNode) -> anyhow::Result
     }
     let tun = &config.tun.name;
     exit_use::count_the_mark()?;
-    let lan = match exit.allow_lan {
-        true => host::lan_subnets(tun).await?,
-        false => Vec::new(),
-    };
-    // The strict uplinks' gateways routed by them, refused first, as later (ADR 0002, 5): the
-    // node's own traffic would stall on their ARP requests otherwise.
+    let (lan, gateways) = block_parts(config, exit).await?;
     let own = config.firewall == config::Firewall::Own;
-    // With `allow_lan`, only the uplinks whose gateways' networks it lets past need none (#46).
-    let gateways = match own {
-        true => {
-            let (strict, routes) = strict_rp_filter(tun);
-            exit_use::strict_and_gateways(&routes, &strict, &lan).1
-        }
-        false => Vec::new(),
-    };
     if own && let Err(e) = exit_use::mark_connections(tun, &gateways).await {
         if !exit.block_without_marks {
             return Err(e);
@@ -544,6 +533,127 @@ async fn block_early(config: &Config, exit: &config::ExitNode) -> anyhow::Result
     }
     exit_use::block(exit.table, &lan, &gateways).await?;
     Ok(Early::Blocked)
+}
+
+/// What [`block_early`] puts in place for the settings `exit` now: the host's networks, with
+/// `allow_lan`, and the strict uplinks' gateways routed by them, refused first, as later (ADR
+/// 0002, 5): the node's own traffic would stall on their ARP requests otherwise. With
+/// `allow_lan`, only the uplinks whose gateways' networks it lets past need none (#46).
+async fn block_parts(
+    config: &Config,
+    exit: &config::ExitNode,
+) -> anyhow::Result<(Vec<IpNet>, Vec<exit_use::Gateway>)> {
+    let tun = &config.tun.name;
+    let lan = match exit.allow_lan {
+        true => host::lan_subnets(tun).await?,
+        false => Vec::new(),
+    };
+    let gateways = match config.firewall == config::Firewall::Own {
+        true => {
+            let (strict, routes) = strict_rp_filter(tun);
+            exit_use::strict_and_gateways(&routes, &strict, &lan).1
+        }
+        false => Vec::new(),
+    };
+    Ok((lan, gateways))
+}
+
+/// What of [`block_early`]'s block for the settings `exit` is missing now (#43).
+async fn block_lacking(config: &Config, exit: &config::ExitNode) -> anyhow::Result<Vec<String>> {
+    let (lan, gateways) = block_parts(config, exit).await?;
+    let mut lacking = exit_use::block_lacking(exit.table, &lan, &gateways).await?;
+    if config.firewall == config::Firewall::Own
+        && !exit_use::marks_in_place(&config.tun.name, &gateways).await?
+    {
+        lacking.push(format!("nft table inet {}", exit_use::MARKS_TABLE));
+    }
+    Ok(lacking)
+}
+
+/// Until the exit node's own round runs, the block before the device kept in place, as the round
+/// keeps its own: a restart of systemd-networkd at boot, say, takes its rules and routes away, and
+/// a flushed ruleset its connection marks (#43). Looked at when the kernel or nf_tables tell of a
+/// change, or in rounds where they can't, and put back after pauses that grow while something
+/// keeps taking it away. Never ends.
+async fn keep_the_block(
+    config: &Config,
+    daemon: &Daemon,
+    exit_node: &tokio::sync::watch::Sender<config::ExitNode>,
+) {
+    if config.exit_node.offer {
+        return std::future::pending().await;
+    }
+    let own = config.firewall == config::Firewall::Own;
+    let mut networks = host::Networks::watch_with_routes(&config.tun.name).ok();
+    let mut ruleset = own.then(|| firewall::Changes::watch().ok()).flatten();
+    let mut every = tokio::time::interval(config.uplink.interval());
+    let settle = config.changes.settle();
+    let mut repairs = Repairs::new(tokio::time::Instant::now());
+    loop {
+        let networks_changed = async {
+            match &mut networks {
+                Some(watching) => watching.next(settle).await,
+                None => std::future::pending().await,
+            }
+        };
+        let ruleset_changed = async {
+            match &mut ruleset {
+                Some(watching) => watching.next(settle).await,
+                None => std::future::pending().await,
+            }
+        };
+        let repair_again = async {
+            match repairs.held {
+                true => tokio::time::sleep_until(repairs.next).await,
+                false => std::future::pending().await,
+            }
+        };
+        let look = tokio::select! {
+            _ = every.tick() => networks.is_none() || (own && ruleset.is_none()),
+            seen = networks_changed => {
+                if seen.is_none() {
+                    networks = None;
+                }
+                true
+            }
+            seen = ruleset_changed => {
+                if seen.is_none() {
+                    ruleset = None;
+                }
+                true
+            }
+            () = repair_again => true,
+        };
+        let exit = exit_node.borrow().clone();
+        if !look || !blocks_early(&exit) {
+            continue;
+        }
+        // Not while the settings change or the round takes over, which keeps it itself.
+        let followed = daemon.exit_node_followed.lock().await;
+        if *followed {
+            drop(followed);
+            return std::future::pending().await;
+        }
+        let now = tokio::time::Instant::now();
+        repairs.held = now < repairs.next;
+        if repairs.held {
+            continue;
+        }
+        match block_lacking(config, &exit).await {
+            Ok(lacking) if lacking.is_empty() => {}
+            Ok(lacking) => {
+                tracing::warn!(
+                    ?lacking,
+                    "the block before the exit node was taken away: putting it back"
+                );
+                place_the_block(config, &exit, daemon).await;
+                repairs.repaired(now);
+            }
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "can't look at the block before the exit node")
+            }
+        }
+    }
 }
 
 /// `taillightd exit-node block`, at boot before the network (`taillightd-block.service`): what
@@ -1058,6 +1168,9 @@ async fn use_while_named(
     // and put back, with what lacked the last time (#40).
     let mut applied = std::collections::BTreeSet::new();
     let mut put_back = control::PutBack::default();
+    // Repairs come at once at first, then after pauses that grow while something keeps taking the
+    // rules away, so that the two don't take turns as fast as they can (#43).
+    let mut repairs = Repairs::new(tokio::time::Instant::now());
     loop {
         let exit = exit_node.borrow_and_update().clone();
         if !exit.uses() {
@@ -1279,6 +1392,12 @@ async fn use_while_named(
                 None => std::future::pending().await,
             }
         };
+        let repair_again = async {
+            match repairs.held {
+                true => tokio::time::sleep_until(repairs.next).await,
+                false => std::future::pending().await,
+            }
+        };
         let marks_again = async {
             match &unmarked {
                 Some(unmarked) => tokio::time::sleep_until(unmarked.at).await,
@@ -1298,6 +1417,7 @@ async fn use_while_named(
             }
             () = tokio::time::sleep_until(next) => {}
             () = marks_again => {}
+            () = repair_again => look_at_rules = true,
             Some(measured) = measured.recv() => match measured {
                 Measured::Probed { node, answered, tunnel, began, counted } => {
                     probing = false;
@@ -1357,11 +1477,14 @@ async fn use_while_named(
         };
         // Rules or routes of the table taken away by something else: put back in the next round,
         // which applies them again, as at a change.
-        if look_at_rules
-            && last.is_some()
-            && taken_away(exit_node.borrow().table, &applied, &mut put_back).await
-        {
-            last = None;
+        if look_at_rules && last.is_some() {
+            let now = tokio::time::Instant::now();
+            repairs.held = now < repairs.next;
+            if !repairs.held && taken_away(exit_node.borrow().table, &applied, &mut put_back).await
+            {
+                last = None;
+                repairs.repaired(now);
+            }
         }
         if unmarked
             .as_ref()
@@ -1391,6 +1514,44 @@ async fn use_while_named(
                     last = None;
                 }
             }
+        }
+    }
+}
+
+/// When the exit node's rules may be put back again, after they were taken away (#43): at once the
+/// first time, then after a pause twice as long as the last, up to a minute, while they keep being
+/// taken away; at once again after a minute with nothing to put back.
+#[derive(Debug)]
+struct Repairs {
+    /// The earliest time for the next.
+    next: tokio::time::Instant,
+    pause: Duration,
+    /// Whether a look at the rules waits for `next`.
+    held: bool,
+}
+
+impl Repairs {
+    const FIRST_PAUSE: Duration = Duration::from_secs(1);
+    const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+
+    fn new(now: tokio::time::Instant) -> Self {
+        Self {
+            next: now,
+            pause: Duration::ZERO,
+            held: false,
+        }
+    }
+
+    /// The rules were put back at `now`.
+    fn repaired(&mut self, now: tokio::time::Instant) {
+        let quiet = now.saturating_duration_since(self.next) >= Self::LONGEST_PAUSE;
+        self.pause = match self.pause.is_zero() || quiet {
+            true => Self::FIRST_PAUSE,
+            false => (self.pause * 2).min(Self::LONGEST_PAUSE),
+        };
+        self.next = now + self.pause;
+        if self.pause > Self::FIRST_PAUSE {
+            tracing::warn!(again_in = ?self.pause, "the exit node's rules keep being taken away: put back after a pause");
         }
     }
 }
@@ -2507,6 +2668,39 @@ while True:
         let rules =
             String::from_utf8(Command::new("ip").args(["rule"]).output().unwrap().stdout).unwrap();
         assert!(rules.contains("lookup 52"), "{rules}");
+        // Taken away before the device is up, as by a restart of systemd-networkd or a flushed
+        // ruleset: put back (#43).
+        let daemon = Daemon::new(&config, "tlbup".into());
+        let (settings_now, _) = tokio::sync::watch::channel(config.exit_node.clone());
+        let put_back = async {
+            assert!(
+                block_lacking(&config, &config.exit_node)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            ip("rule del pref 5270");
+            ip("route del unreachable default table 52");
+            let flushed = Command::new("nft")
+                .args(["delete", "table", "inet", exit_use::MARKS_TABLE])
+                .status()
+                .unwrap();
+            assert!(flushed.success());
+            let start = Instant::now();
+            loop {
+                let lacking = block_lacking(&config, &config.exit_node).await.unwrap();
+                if lacking.is_empty() {
+                    break start.elapsed();
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "{lacking:?}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let took = tokio::select! {
+            () = keep_the_block(&config, &daemon, &settings_now) => unreachable!(),
+            took = put_back => took,
+        };
+        assert!(took < Duration::from_secs(5), "{took:?}");
 
         // An ordinary connection is refused at once.
         let started = Instant::now();
@@ -2760,6 +2954,28 @@ while True:
             _ = &mut following => panic!("ended"),
             got = next => assert_eq!(got, [1, 2, 3]),
         }
+    }
+
+    /// The exit node's rules are put back at once the first time, then after pauses that grow while
+    /// they keep being taken away, and at once again after a quiet minute (#43).
+    #[test]
+    fn repairs_wait_longer_while_they_keep_coming() {
+        let start = tokio::time::Instant::now();
+        let mut repairs = Repairs::new(start);
+        let (mut now, mut waits) = (start, Vec::new());
+        for _ in 0..9 {
+            // Taken away again at once: put back as soon as it may be.
+            now = now.max(repairs.next);
+            waits.push(now.duration_since(start).as_secs());
+            repairs.repaired(now);
+        }
+        assert_eq!(waits, [0, 1, 3, 7, 15, 31, 63, 123, 183]);
+        // A minute after the time it could have come, with nothing to put back: at once again,
+        // and the next after a second.
+        now = repairs.next + Duration::from_secs(60);
+        assert!(now >= repairs.next);
+        repairs.repaired(now);
+        assert_eq!(repairs.next - now, Duration::from_secs(1));
     }
 
     /// Connection marks that can't be installed are tried again after pauses that grow, up to a

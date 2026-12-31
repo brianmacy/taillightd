@@ -29,6 +29,14 @@
   its gateway gets a route of its own again, and `status` warns of the check, as without `allow_lan`. Since
   0.3.3 such a network goes through the tunnel, and the gateway's unanswered ARP requests stalled it. Only the
   uplinks whose networks `allow_lan` lets past need neither. (#46)
+- When something keeps taking the exit node's rules away, taillightd puts them back at once the first time, then
+  after pauses that grow up to a minute, rather than as fast as both can. (#43)
+- While taillightd waits for its sign-in, the block before the exit node is watched: taken away, as by a restart
+  of systemd-networkd at boot, or by a flushed ruleset, it is put back. (#43)
+- `taillightd down`'s hold no longer outlasts a start of the service more than a minute after the last daemon
+  ended, as a restart while none runs; a restart after a crash still keeps it. (#43)
+- A device's third SSH login while two of its logins wait for their check is now told why it is refused, rather
+  than closed without a word. (#43)
 
 ### Added
 

@@ -46,7 +46,8 @@ tailnet. What it does:
   at once, as before shutting the machine down; `taillightd up` offers them again. Both answer once control
   has been told, within 6 s, and the status they print says what it was told. `down` outlasts a crash of the
   daemon, which the service starts again: it is kept in `/run/taillightd/held-down`, read before anything is
-  offered. A restart or stop that you ask for, and a reboot, end it, so the routes are offered again. If that
+  offered. A restart or stop that you ask for, and a reboot, end it, so the routes are offered again; so does a
+start more than a minute after the last daemon ended, as a restart while none runs. If that
   file can't be written, `down` warns that the hold lasts only while the daemon runs, and `status` says so
   (`Hold`); a file there that can't be read holds the routes back too. All of these need root, as `status` does.
 - A second `taillightd run` refuses to start
@@ -229,7 +230,9 @@ leaves. At boot `taillightd-block.service` (pulled in by `taillightd.service`; o
 `rc-update add taillightd-block boot`) holds the rest back from before the network comes up; without
 it, the machine goes out directly until taillightd starts. On systemd it also runs again when nftables is
 reloaded or restarted, as that takes taillightd's rules with it (while taillightd runs, it asks it to put them
-back); a ruleset flushed by hand while it is stopped is put back only when taillightd starts. If that can't be done, the log and `status`
+back); a ruleset flushed by hand while it is stopped is put back only when taillightd starts. While taillightd
+waits for its sign-in, it watches the block itself and puts it back when it is taken away, as by a restart of
+systemd-networkd; as with the exit node's rules later, after pauses that grow while that keeps happening. If that can't be done, the log and `status`
 say the machine goes out directly though it shouldn't.
 `sudo taillightd exit-node use egress-2` (or several: `exit-node use egress-2 auto`) and
 `sudo taillightd exit-node off` change `use` in the settings,
