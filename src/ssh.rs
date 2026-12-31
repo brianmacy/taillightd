@@ -1746,7 +1746,11 @@ mod tests {
                         changes.wait_for(|allowed| !allowed).await.unwrap();
                         vec![no("revoked")]
                     }
-                    Request::Status | Request::Down | Request::Up | Request::Reload => vec![],
+                    Request::Status
+                    | Request::Down
+                    | Request::Up
+                    | Request::Reload
+                    | Request::PutBack => vec![],
                 };
                 for answer in answers {
                     let line = serde_json::to_string(&answer).unwrap() + "\n";

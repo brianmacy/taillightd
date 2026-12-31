@@ -296,9 +296,13 @@ gateway's ARP needs (above), and its refusal in the marks table. Reloading or re
 flushes the ruleset, the refusal with it, and the host's own traffic to the gateway's address
 would then leave directly. So `taillightd-block.service` stays active once it has run, and runs
 again at a reload or restart of `nftables.service` (`ReloadPropagatedFrom=`, `PartOf=`), putting
-the marks back; while taillightd runs it changes nothing itself and asks the daemon to read its
-settings again, which puts the block back while it waits for its device, as at any reload, and
-which its round, once it runs, needs not, as it watches the ruleset itself (#43). Not covered: a ruleset flushed by hand (`nft flush ruleset`) while taillightd is stopped,
+the marks back; while taillightd runs with an exit node under `block`, it changes nothing itself
+and asks the daemon to put its block back (`put_back` on the local socket), as the settings it
+follows say, without reading them again, so that an edit not yet applied stays so. That matters
+while it waits for its device; once its round runs, it watches the ruleset itself (#43). A
+taillightd older than 0.3.4 closes the connection on the request: the service says so and doesn't
+fail. `PartOf=` covers a restart of nftables; a separate stop and start of it doesn't run the
+service again. Not covered: a ruleset flushed by hand (`nft flush ruleset`) while taillightd is stopped,
 other firewall services, and OpenRC, which has no such reload; nothing of taillightd's runs then
 to see it. Starting taillightd, or `taillightd exit-node block`, puts it back.
 

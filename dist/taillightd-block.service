@@ -4,8 +4,10 @@ Documentation=file:///usr/share/doc/taillightd/README.md
 # At boot before the network comes up, after the firewall's own rules: what taillightd puts in place
 # first when it starts, so that the machine doesn't go out directly in between (docs/adr/0002, 5).
 # It does nothing unless the settings use an exit node with `when_gone: block`. taillightd.service
-# pulls it in. Run again when nftables is reloaded or started again, which flushes the marks table
-# with the gateways' refusals; while taillightd runs, it asks it to look at its own again (#43).
+# pulls it in. Run again when nftables is reloaded (ReloadPropagatedFrom=) or restarted (PartOf=; a
+# separate stop and start of nftables doesn't), which flushes the marks table with the gateways'
+# refusals; while taillightd runs with an exit node under `block`, it asks it to put its own back,
+# without reading the settings again (#43).
 DefaultDependencies=no
 Wants=network-pre.target
 Before=network-pre.target taillightd.service

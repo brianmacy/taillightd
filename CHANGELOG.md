@@ -8,9 +8,10 @@
   failed the same way while the machine went out directly. They are tried again after pauses that grow, and
   `status` says they are missing (`Marks`). (#43)
 - Under `block`, while taillightd is stopped: a reload or restart of nftables, which took the gateways' refusals
-  with it, now runs `taillightd-block.service` again, which puts them back. While taillightd runs, it asks it to
-  look at them again instead, which puts them back while it waits for a sign-in.
-  (#43)
+  with it, now runs `taillightd-block.service` again, which puts them back. While taillightd runs with an exit
+  node under `block`, it asks it to put them back instead (a new request on the local socket, `put_back`), which
+  does so as the settings it follows say, without reading them again, while it waits for a sign-in. An older
+  taillightd doesn't know the request: the service says so and doesn't fail. (#43)
 - The spoofing drop of `100.64.0.0/10` from other interfaces no longer drops the default gateway of an uplink
   that is itself in that range, as behind a carrier-grade NAT: its own address is let past by that uplink, for its
   DHCP and ICMP. The rest of the range stays dropped, and so does a gateway with the address of a node of the

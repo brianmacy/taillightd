@@ -53,6 +53,10 @@ pub enum Request {
     Up,
     /// Reads the settings again, as SIGHUP does: answered with [`Reloaded`].
     Reload,
+    /// Puts back what the settings it follows now place before the exit node is there, under
+    /// `when_gone: block`, without reading them again, as after nftables was reloaded (#43):
+    /// answered with [`Reloaded`]. A daemon older than 0.3.4 closes the connection unanswered.
+    PutBack,
     /// May this device log in as this user? The answer is [`Verdict`]s up to a final one.
     Ssh {
         peer: IpAddr,
@@ -75,7 +79,17 @@ pub enum Request {
     },
 }
 
-/// What came of a [`Request::Reload`].
+/// What [`Request::Reload`] and [`Request::PutBack`] ask of the task that reads the settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    Reload,
+    PutBack,
+}
+
+/// A [`Request::Reload`] or [`Request::PutBack`], with where its answer goes.
+pub type Asking = (Asked, tokio::sync::oneshot::Sender<Reloaded>);
+
+/// What came of a [`Request::Reload`] or a [`Request::PutBack`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reloaded {
     /// Whether taillightd does as the settings say now.
@@ -511,9 +525,8 @@ pub struct Daemon {
     rounds: std::sync::atomic::AtomicU64,
     /// [`Request::Reload`]s, each with where its answer goes, for the task that reads the settings
     /// again; it takes the receiver.
-    reloads: tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<Reloaded>>,
-    reload_requests:
-        Mutex<Option<tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<Reloaded>>>>,
+    reloads: tokio::sync::mpsc::Sender<Asking>,
+    reload_requests: Mutex<Option<tokio::sync::mpsc::Receiver<Asking>>>,
     /// Whether the exit node's own round follows the settings, as once the device is up; until
     /// then a reload does (#42). Held while either changes the host.
     pub exit_node_followed: tokio::sync::Mutex<bool>,
@@ -551,18 +564,16 @@ impl Daemon {
     }
 
     /// The [`Request::Reload`]s, for the one task that answers them; `None` after the first call.
-    pub fn reload_requests(
-        &self,
-    ) -> Option<tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<Reloaded>>> {
+    pub fn reload_requests(&self) -> Option<tokio::sync::mpsc::Receiver<Asking>> {
         self.reload_requests
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
     }
 
-    async fn reload(&self) -> Reloaded {
+    async fn reload(&self, asked: Asked) -> Reloaded {
         let (answer, answered) = tokio::sync::oneshot::channel();
-        if self.reloads.send(answer).await.is_err() {
+        if self.reloads.send((asked, answer)).await.is_err() {
             return Reloaded::new(false, "taillightd is stopping");
         }
         answered.await.unwrap_or_else(|_| {
@@ -1144,7 +1155,8 @@ async fn answer(conn: UnixStream, daemon: &Daemon) -> anyhow::Result<()> {
                 send(&mut out, &verdict).await
             }
             Request::Device { peer } => send(&mut out, &daemon.device_of(peer).await).await,
-            Request::Reload => send(&mut out, &daemon.reload().await).await,
+            Request::Reload => send(&mut out, &daemon.reload(Asked::Reload).await).await,
+            Request::PutBack => send(&mut out, &daemon.reload(Asked::PutBack).await).await,
             Request::SshWatch {
                 peer,
                 user,
@@ -1217,6 +1229,15 @@ impl Client {
             None => Ok(None),
         }
     }
+}
+
+/// Asks the daemon to put back its block, as [`Request::PutBack`]: what came of it, or `None`
+/// when it closed the connection unanswered, as one older than 0.3.4 does.
+pub async fn put_back(socket: &Path) -> anyhow::Result<Option<Reloaded>> {
+    let mut client = Client::ask(socket, &Request::PutBack).await?;
+    timeout(ANSWER * 5, client.next())
+        .await
+        .context("taillightd does not answer")?
 }
 
 /// Asks the daemon to read its settings again, as [`Request::Reload`]: what came of it.
@@ -2098,5 +2119,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(heard, "\"still\"\n\"still\"\n");
+    }
+
+    /// A daemon older than 0.3.4 doesn't know [`Request::PutBack`] and closes the connection
+    /// unanswered: that is told apart from an answer (#43).
+    #[tokio::test]
+    async fn a_put_back_that_an_older_daemon_doesn_t_know() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("old.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let old = tokio::spawn(async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(conn).read_line(&mut line).await.unwrap();
+            line
+        });
+        assert_eq!(put_back(&socket).await.unwrap(), None);
+        assert_eq!(old.await.unwrap(), "\"put_back\"\n");
     }
 }

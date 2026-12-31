@@ -153,18 +153,31 @@ fn main() -> anyhow::Result<()> {
             Some((what, _)) if what == "block" => {
                 let config = Config::load(&path)?;
                 // Run again when nftables is reloaded (`taillightd-block.service`): the daemon,
-                // if it runs, keeps its rules itself, and is asked to look at them again; before
-                // its device is up, which may be for long, nothing else of it would (#43).
+                // if it runs, keeps its rules itself, and is asked to put its block back, as the
+                // settings it follows say, without reading them again; before its device is up,
+                // which may be for long, nothing else of it would (#43).
                 if runs(std::path::Path::new(RUN_DIR)) {
-                    let reloaded = block_on(control::reload(&config.socket))
+                    if !blocks_early(&config.exit_node) {
+                        println!(
+                            "taillightd runs and keeps its rules itself; the settings use no exit node with `when_gone: block`"
+                        );
+                        return Ok(());
+                    }
+                    let put_back = block_on(control::put_back(&config.socket))
                         .context("asking the running taillightd to put its rules back")?;
+                    let Some(put_back) = put_back else {
+                        println!(
+                            "taillightd runs, but didn't answer the request to put its rules back, which one older than 0.3.4 doesn't know: it keeps them itself once its exit node is there, and `systemctl restart taillightd` puts them back before"
+                        );
+                        return Ok(());
+                    };
                     println!(
-                        "taillightd runs and keeps its rules itself; asked to look at them again: {}",
-                        reloaded.message
+                        "taillightd runs and keeps its rules itself; asked to put them back: {}",
+                        put_back.message
                     );
-                    return match reloaded.followed {
+                    return match put_back.followed {
                         true => Ok(()),
-                        false => Err(anyhow::anyhow!("{}", reloaded.message)),
+                        false => Err(anyhow::anyhow!("{}", put_back.message)),
                     };
                 }
                 let _only = only_instance(state_dir(&config), std::path::Path::new(RUN_DIR))?;
@@ -716,16 +729,19 @@ async fn reloads(
     let mut hangup = signal(SignalKind::hangup()).context("listening for SIGHUP")?;
     let mut asked = daemon.reload_requests();
     loop {
-        let answer = tokio::select! {
-            _ = hangup.recv() => None,
-            Some(answer) = async {
+        let (what, answer) = tokio::select! {
+            _ = hangup.recv() => (control::Asked::Reload, None),
+            Some((what, answer)) = async {
                 match &mut asked {
                     Some(asked) => asked.recv().await,
                     None => std::future::pending().await,
                 }
-            } => Some(answer),
+            } => (what, Some(answer)),
         };
-        let outcome = reload_now(path, config, daemon, exit_node).await;
+        let outcome = match what {
+            control::Asked::Reload => reload_now(path, config, daemon, exit_node).await,
+            control::Asked::PutBack => put_back_now(config, daemon, exit_node).await,
+        };
         if let Some(answer) = answer {
             _ = answer.send(outcome);
         }
@@ -748,6 +764,28 @@ async fn reload_now(
     before_the_device(config, &exit, daemon)
         .await
         .unwrap_or(outcome)
+}
+
+/// [`control::Request::PutBack`]: the block before the exit node is there put back, as the
+/// settings that are followed now say, without reading them again (#43). Once the exit node's own
+/// round runs, it keeps its rules itself.
+async fn put_back_now(
+    config: &Config,
+    daemon: &Daemon,
+    exit_node: &tokio::sync::watch::Sender<config::ExitNode>,
+) -> control::Reloaded {
+    let exit = exit_node.borrow().clone();
+    if !blocks_early(&exit) {
+        return control::Reloaded::new(
+            true,
+            "the settings it follows use no exit node with `when_gone: block`: nothing to put back",
+        );
+    }
+    before_the_device(config, &exit, daemon)
+        .await
+        .unwrap_or_else(|| {
+            control::Reloaded::new(true, "its exit node's round keeps its rules itself")
+        })
 }
 
 /// One reading of the settings for [`reload_now`]: what came of it, as the log and the command say.
@@ -2568,6 +2606,21 @@ while True:
             std::net::TcpStream::connect_timeout(&to, Duration::from_secs(3)).is_err(),
             "an ordinary connection got out after `use`"
         );
+        // A put-back, as after nftables was reloaded, follows the settings followed now, not an
+        // edit of them that wasn't applied (#43).
+        std::fs::write(&settings, &off).unwrap();
+        let answer = put_back_now(&started, &daemon, &exit_node).await;
+        assert!(answer.followed, "{}", answer.message);
+        assert!(
+            answer.message.contains("goes nowhere"),
+            "{}",
+            answer.message
+        );
+        assert!(exit_node.borrow().uses());
+        assert!(
+            std::net::TcpStream::connect_timeout(&to, Duration::from_secs(3)).is_err(),
+            "an ordinary connection got out after a put-back"
+        );
         // B: `exit-node off`: out directly again at once; again, and nothing changes.
         std::fs::write(&settings, &off).unwrap();
         for _ in 0..2 {
@@ -2581,6 +2634,12 @@ while True:
         std::fs::write(&settings, &text).unwrap();
         let answer = reload_now(&settings, &started, &daemon, &exit_node).await;
         assert_eq!(answer.message, "taillightd follows the settings now");
+        gets_out();
+        let answer = put_back_now(&started, &daemon, &exit_node).await;
+        assert_eq!(
+            answer.message,
+            "its exit node's round keeps its rules itself"
+        );
         gets_out();
         let _ = serving.kill();
         let _ = serving.wait();
