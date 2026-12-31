@@ -2,6 +2,8 @@
 set -e
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
     systemctl disable --now taillightd.service taillightd-ssh.service
+    # It stays active once run, so that nftables' reloads reach it: a reinstall runs it anew.
+    systemctl stop taillightd-block.service
 fi
 # A node that used an exit node with `when_gone: block` leaves the machine going nowhere but
 # through it when it stops: once taillightd is gone, nothing would let it out again.

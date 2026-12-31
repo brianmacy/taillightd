@@ -152,6 +152,12 @@ fn main() -> anyhow::Result<()> {
         "exit-node" => match exit_node {
             Some((what, _)) if what == "block" => {
                 let config = Config::load(&path)?;
+                // Run again when nftables is reloaded (`taillightd-block.service`): the daemon,
+                // if it runs, keeps its rules itself (#43).
+                if runs(std::path::Path::new(RUN_DIR)) {
+                    println!("taillightd runs and keeps its rules itself: nothing to do");
+                    return Ok(());
+                }
                 let _only = only_instance(state_dir(&config), std::path::Path::new(RUN_DIR))?;
                 block_on(exit_node_block(&config))
             }
@@ -1546,6 +1552,18 @@ fn only_instance(
     run: &std::path::Path,
 ) -> anyhow::Result<[std::fs::File; 2]> {
     Ok([lock(run)?, lock(state)?])
+}
+
+/// Whether a node holds the lock in `dir`, without taking it.
+fn runs(dir: &std::path::Path) -> bool {
+    use rustix::fs::{FlockOperation, flock};
+    let Ok(file) = std::fs::File::open(dir.join(INSTANCE_LOCK)) else {
+        return false;
+    };
+    matches!(
+        flock(&file, FlockOperation::NonBlockingLockShared),
+        Err(rustix::io::Errno::WOULDBLOCK)
+    )
 }
 
 fn lock(dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
@@ -3107,6 +3125,19 @@ while True:
         assert_eq!(routes(&config, false, false).len(), 1);
         assert!(routes(&config, true, true).is_empty());
         assert!(routes(&config, false, true).is_empty());
+    }
+
+    /// `exit-node block` run again while the daemon runs leaves its rules alone (#43).
+    #[test]
+    fn a_running_node_is_seen_without_taking_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!runs(dir.path()), "nothing ever ran");
+        let held = lock(dir.path()).unwrap();
+        assert!(runs(dir.path()));
+        drop(held);
+        assert!(!runs(dir.path()), "stopped");
+        // Seeing it didn't take it.
+        let _again = lock(dir.path()).unwrap();
     }
 
     #[test]

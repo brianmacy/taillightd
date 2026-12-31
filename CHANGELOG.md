@@ -7,6 +7,9 @@
 - Using an exit node: connection marks that can't be installed no longer end the daemon, which started again and
   failed the same way while the machine went out directly. They are tried again after pauses that grow, and
   `status` says they are missing (`Marks`). (#43)
+- Under `block`, while taillightd is stopped: a reload or restart of nftables, which took the gateways' refusals
+  with it, now runs `taillightd-block.service` again, which puts them back. It does nothing while taillightd runs.
+  (#43)
 
 ### Added
 

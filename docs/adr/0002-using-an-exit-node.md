@@ -280,6 +280,16 @@ same first: a oneshot ordered before `network-pre.target` and after the firewall
 runlevel, `before net`. It does nothing unless the settings use an exit node with `block`. Where it
 isn't installed or enabled, the machine goes out directly from the network's start to the service's.
 
+A stop under `block` leaves each strict uplink's gateway routed by its uplink in the table, as the
+gateway's ARP needs (above), and its refusal in the marks table. Reloading or restarting nftables
+flushes the ruleset, the refusal with it, and the host's own traffic to the gateway's address
+would then leave directly. So `taillightd-block.service` stays active once it has run, and runs
+again at a reload or restart of `nftables.service` (`ReloadPropagatedFrom=`, `PartOf=`), putting
+the marks back; while taillightd runs it does nothing, as the daemon watches the ruleset itself
+(#43). Not covered: a ruleset flushed by hand (`nft flush ruleset`) while taillightd is stopped,
+other firewall services, and OpenRC, which has no such reload; nothing of taillightd's runs then
+to see it. Starting taillightd, or `taillightd exit-node block`, puts it back.
+
 If the early step fails (no TUN driver for the drop link, nftables refusing the table), the daemon
 goes on, as the node is what would let it put things right, and says so: an error in the log, and
 `status` says the machine goes out directly though it shouldn't (`using.not_blocked`), until the
