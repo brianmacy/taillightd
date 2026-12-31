@@ -118,12 +118,13 @@ When an exit node is in use:
   Go: there, a VM's metadata service is cut off once an exit node is in use.
 - **LAN access** (`exit_node.allow_lan`, default false): `throw` routes for the host's local
   subnets, the list that the firewall already keeps from the kernel's reports. Without it, the
-  LAN is reached through the exit node, or not at all, as in Go. Only their parts in the private
-  (10/8, 172.16/12, 192.168/16), link-local and unique-local (fc00::/7) ranges are thrown, and
-  never a prefix of length 0, which would take the tunnel's default's place (#41): the local
-  network decides what its prefixes are, and a hostile one (a hotel's, a cafe's) could otherwise
-  hand out a public one, or one of half the internet, and have that traffic leave on it in the
-  clear (TunnelCrack's "LocalNet"). The rest of such a prefix goes through the exit node, with a
+  LAN is reached through the exit node, or not at all, as in Go. Only those that lie wholly in the
+  private (10/8, 172.16/12, 192.168/16), link-local or unique-local (fc00::/7) ranges are thrown
+  (#41): the local network decides what its prefixes are, and a hostile one (a hotel's, a cafe's)
+  could otherwise hand out a public one, or one of half the internet, and have that traffic leave
+  on it in the clear (TunnelCrack's "LocalNet"). A wider prefix gets no throw at all, not even for
+  the private range it covers, as no real LAN is that wide, and a prefix of length 0, which would
+  take the tunnel's default's place, never lies in one. Those go through the exit node, with a
   warning.
 
 ### 4. Not locking anyone out

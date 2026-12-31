@@ -1029,7 +1029,7 @@ async fn use_while_named(
             if !not_let_past.is_empty() {
                 tracing::warn!(
                     networks = ?not_let_past,
-                    "with `allow_lan`, only the private, link-local and unique-local parts of this machine's networks go past the exit node: the rest of these goes through it"
+                    "with `allow_lan`, only networks that lie wholly in the private, link-local and unique-local ranges go past the exit node: these go through it"
                 );
             }
             match (there, direct) {

@@ -11,9 +11,9 @@
 - `exit-node use` and `off`, or a reload, while taillightd waits for sign-in are followed at once: with
   `when_gone: block` nothing goes out from then on, and `off` lets the machine out again, where before the
   first went out directly and the second stayed blocked until a restart. The command says which. (#42)
-- With `allow_lan`, only the private, link-local and unique-local parts of the machine's networks go past the
-  exit node, and never a prefix of length 0: a network that hands out a public prefix no longer gets that
-  traffic in the clear. The rest goes through the exit node, with a warning. (#41)
+- With `allow_lan`, only the machine's networks that lie wholly in the private, link-local or unique-local
+  ranges go past the exit node: a network that hands out a public prefix, a wider one or one of length 0 no
+  longer gets that traffic in the clear. Those go through the exit node, with a warning. (#41)
 
 ## 0.3.2 (2026-12-30)
 

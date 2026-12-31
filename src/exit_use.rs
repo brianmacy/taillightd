@@ -49,32 +49,24 @@ const LAN_RANGES: [&str; 6] = [
     "fe80::/10",
 ];
 
-/// The parts of the host's network `net` that `allow_lan` lets past the tunnel: `net` itself if it
-/// lies in one of [`LAN_RANGES`], the ranges that it covers if it is wider, and nothing of a
-/// prefix of length 0.
-pub fn lan_parts(net: &IpNet) -> Vec<IpNet> {
-    let net = net.trunc();
-    if net.prefix_len() == 0 {
-        return Vec::new();
-    }
-    LAN_RANGES
-        .map(|range| range.parse::<IpNet>().expect("a valid prefix"))
-        .into_iter()
-        .filter_map(|range| match (range.contains(&net), net.contains(&range)) {
-            (true, _) => Some(net),
-            (false, true) => Some(range),
-            (false, false) => None,
-        })
-        .collect()
+/// Whether `allow_lan` lets the host's network `net` past the tunnel: only if it lies wholly in one
+/// of [`LAN_RANGES`]. A wider prefix gets nothing, not even the private range it covers: no real
+/// LAN is that wide. A prefix of length 0 never lies in one.
+pub fn let_past(net: &IpNet) -> bool {
+    LAN_RANGES.iter().any(|range| {
+        range
+            .parse::<IpNet>()
+            .expect("a valid prefix")
+            .contains(net)
+    })
 }
 
-/// The host's networks in `lan` that `allow_lan` doesn't let past the tunnel whole, for a warning:
-/// not a single address, as a cloud VM's public one, which is the host's own and answered by the
-/// local table before any of ours.
+/// The host's networks in `lan` that `allow_lan` doesn't let past the tunnel, for a warning: not a
+/// single address, as a cloud VM's public one, which is the host's own and answered by the local
+/// table before any of ours.
 pub fn not_let_past(lan: &[IpNet]) -> Vec<IpNet> {
     lan.iter()
-        .filter(|net| net.prefix_len() != net.max_prefix_len())
-        .filter(|net| lan_parts(net) != [net.trunc()])
+        .filter(|net| net.prefix_len() != net.max_prefix_len() && !let_past(net))
         .copied()
         .collect()
 }
@@ -119,7 +111,7 @@ pub enum Kind {
 /// The routes that the table is to have: the defaults into the TUN with the drop link (`drop`, if
 /// there is one) and `unreachable` behind them, and the `gateways`' own addresses by their uplinks,
 /// unless the host's traffic is to leave directly now (`when_gone: direct` while the exit node is
-/// gone); and the throws, for what never enters the tunnel and for the [`lan_parts`] of `lan`.
+/// gone); and the throws, for what never enters the tunnel and for the networks in `lan` that [`let_past`] lets past.
 pub fn wanted(
     tun: &str,
     drop: Option<&str>,
@@ -154,7 +146,10 @@ pub fn wanted(
         }
     }
     let never = NEVER_TUNNELED.map(|p| p.parse::<IpNet>().expect("a valid prefix"));
-    for dst in never.into_iter().chain(lan.iter().flat_map(lan_parts)) {
+    for dst in never
+        .into_iter()
+        .chain(lan.iter().filter(|net| let_past(net)).map(IpNet::trunc))
+    {
         routes.insert(Route {
             kind: Kind::Throw,
             dst,
@@ -926,8 +921,9 @@ mod tests {
         s.parse().unwrap()
     }
 
-    /// Only the private, link-local and unique-local parts of the host's networks are thrown past
-    /// the tunnel, and never a prefix of length 0, whatever the local network hands out (#41).
+    /// Only the host's networks that lie wholly in the private, link-local and unique-local ranges
+    /// are thrown past the tunnel: not a wider one, nor one of length 0, whatever the local network
+    /// hands out (#41).
     #[test]
     fn only_private_networks_are_let_past() {
         let lan = [
@@ -950,14 +946,7 @@ mod tests {
         let lan_throws: Vec<String> = throws.difference(&never).map(|n| n.to_string()).collect();
         assert_eq!(
             lan_throws,
-            [
-                "10.0.0.0/8",
-                "10.20.0.0/16",
-                "172.16.0.0/12",
-                "192.168.0.0/16",
-                "192.168.1.0/24",
-                "fd7b:1::/64",
-            ]
+            ["10.20.0.0/16", "192.168.1.0/24", "fd7b:1::/64"]
         );
         assert!(throws.iter().all(|dst| dst.prefix_len() != 0), "{throws:?}");
         // The rest are warned of, but the host's own single address.
