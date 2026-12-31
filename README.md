@@ -203,8 +203,10 @@ Each ping opens a WireGuard session with that node, which tells its owner where 
 The machine's traffic goes into the tunnel by routing table 52 (`table`), with Go's rules; the node's
 own traffic (control, DERP, its peers, its uplink checks and its own DNS) goes past it by the main table,
 by the mark `0x80000`. Connections that come in on another interface, an admin's SSH among them, are
-answered past the tunnel too, and what the machine forwards (containers, VMs) goes through the tunnel as
-the node. Link-local addresses (a cloud's metadata service), multicast and broadcast never go into it.
+answered past the tunnel too, where a program of the machine's takes them (a TCP or UDP socket), for pings,
+and for ports that the machine forwards to a container or VM; others, such as IPsec's ESP or GRE ended on the
+machine, aren't answered while it uses an exit node. What the machine forwards (containers, VMs) goes through
+the tunnel as the node. Link-local addresses (a cloud's metadata service), multicast and broadcast never go into it.
 
 With `when_gone: block`, nothing leaves the machine but through the exit node: while that node is gone,
 and also while taillightd is stopped, when what isn't routed past the tunnel goes into a TUN device of

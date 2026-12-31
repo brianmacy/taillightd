@@ -754,14 +754,31 @@ pub fn marks_ruleset(tun: &str, gateways: &[Gateway]) -> String {
             )
         })
         .collect();
+    // A new connection from another interface is marked only where something of this machine's
+    // takes it: a socket, or the kernel's answer to a ping; one that a socket didn't take could
+    // otherwise be made ahead of time, with a spoofed source, for a later connection of this
+    // machine's own to pass for its answer and leave past the tunnel (#43). Those that the host
+    // forwards to a container or VM by DNAT are marked after it, at `arriving_forwarded`.
+    let local = format!("iifname != {{ \"lo\", \"{tun}\" }} ct state new fib daddr type local");
+    let set_ct = format!("ct mark set ct mark and {keep:#x} or {MARK:#x}");
+    let restore = format!(
+        "ct mark and {MASK:#x} == {MARK:#x} meta mark set meta mark and {keep:#x} or {MARK:#x}"
+    );
     format!(
         "add table inet {MARKS_TABLE}\n\
          delete table inet {MARKS_TABLE}\n\
          table inet {MARKS_TABLE} {{\n\
          \tchain arriving {{\n\
          \t\ttype filter hook prerouting priority mangle; policy accept;\n\
-         \t\tiifname != {{ \"lo\", \"{tun}\" }} ct state new fib daddr type local ct mark set ct mark and {keep:#x} or {MARK:#x}\n\
-         \t\tct mark and {MASK:#x} == {MARK:#x} meta mark set meta mark and {keep:#x} or {MARK:#x}\n\
+         \t\t{local} meta l4proto {{ tcp, udp }} socket transparent {{ 0, 1 }} {set_ct}\n\
+         \t\t{local} icmp type echo-request {set_ct}\n\
+         \t\t{local} icmpv6 type echo-request {set_ct}\n\
+         \t\t{restore}\n\
+         \t}}\n\
+         \tchain arriving_forwarded {{\n\
+         \t\ttype filter hook prerouting priority dstnat + 10; policy accept;\n\
+         \t\tiifname != {{ \"lo\", \"{tun}\" }} ct state new ct status dnat {set_ct}\n\
+         \t\t{restore}\n\
          \t}}\n\
          \tchain leaving {{\n\
          \t\ttype route hook output priority mangle; policy accept;\n\
@@ -995,7 +1012,8 @@ mod tests {
         };
         let chains = chains_of(&marks_ruleset("tl0", &[gateway]));
         let want: BTreeMap<String, usize> = [
-            ("arriving", 2),
+            ("arriving", 4),
+            ("arriving_forwarded", 2),
             ("leaving", 2),
             ("refusing", 4),
             ("refusing_forwarded", 2),
@@ -1326,6 +1344,9 @@ mod tests {
     ///   bits of the marks, and are answered with the right source address through a strict
     ///   reverse-path check: a TCP connection made before the kill goes on, new ones are
     ///   answered, and so are datagrams to a server bound to its address, IPv4 and IPv6;
+    /// - pings from there are answered, and a port forwarded by DNAT to a container is reached;
+    ///   a spoofed packet to a closed port isn't marked, so a later connection of this machine's
+    ///   own from that port doesn't leave by the uplink as its answer (#43);
     /// - what isn't routed again goes into the drop link, a TUN device without carrier, IPv6 too,
     ///   and is dropped there; with `ignore_routes_with_linkdown` on `all`, and with the drop
     ///   link deleted, `unreachable` behind it still lets nothing out, and a wildcard server's
@@ -1675,6 +1696,108 @@ mod tests {
         assert_eq!(kept(), 1, "the marks with others' bits kept");
         let kept4 = keep("198.19.1.1", tcp4);
         let kept6 = keep("fd00:19::1", tcp6);
+
+        // Pings from another interface are answered there, IPv4 and IPv6 (#43).
+        for (family, to) in [("-4", "198.19.1.1"), ("-6", "fd00:19::1")] {
+            let pinged = Command::new("ip")
+                .args([
+                    "netns", "exec", "tlc", "ping", family, "-c", "1", "-W", "2", to,
+                ])
+                .output()
+                .unwrap();
+            assert!(pinged.status.success(), "a ping of {to} answered");
+        }
+
+        // A connection that no socket takes isn't marked (#43): here one from the client with
+        // the source of a server on the internet, to a closed port, under a loose reverse-path
+        // check, as if made ahead of a connection of this machine's own from that port. Neither
+        // the kernel's answer to it nor that later connection leave by the uplink.
+        let closed = UdpSocket::bind("198.19.1.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        ip("-n tlc addr add 192.0.2.9/32 dev c1");
+        sysctl("ipv4/conf/all/rp_filter", "2");
+        sysctl("ipv4/conf/c0/rp_filter", "2");
+        let before = counted("leaked");
+        let spoofed = format!(
+            "import socket\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n\
+             s.bind(('192.0.2.9', 53))\ns.sendto(b'x', ('198.19.1.1', {port}))"
+        );
+        let sent = Command::new("ip")
+            .args(["netns", "exec", "tlc", "python3", "-c", &spoofed])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        settle();
+        let later = UdpSocket::bind(("198.19.1.1", port)).unwrap();
+        let _ = later.send_to(b"y", "192.0.2.9:53");
+        settle();
+        assert_eq!(
+            counted("leaked"),
+            before,
+            "a connection of this machine's own passed for an answer"
+        );
+        drop(later);
+        sysctl("ipv4/conf/all/rp_filter", "1");
+        sysctl("ipv4/conf/c0/rp_filter", "1");
+        ip("-n tlc addr del 192.0.2.9/32 dev c1");
+
+        // A container behind a bridge, with a port forwarded to it by DNAT, as Docker's: the
+        // client reaches it, and its answers go back past the tunnel (#43).
+        let _ = Command::new("ip").args(["netns", "del", "tlbox"]).status();
+        ip("netns add tlbox");
+        ip("link add b0 type veth peer name b1 netns tlbox");
+        ip("link set b0 up");
+        ip("addr add 172.30.0.1/24 dev b0");
+        ip("-n tlbox link set lo up");
+        ip("-n tlbox link set b1 up");
+        ip("-n tlbox addr add 172.30.0.2/24 dev b1");
+        ip("-n tlbox route add default via 172.30.0.1");
+        let box_mac = run("ip", "netns exec tlbox cat /sys/class/net/b1/address");
+        let bridge_mac = std::fs::read_to_string("/sys/class/net/b0/address").unwrap();
+        ip(&format!(
+            "neigh replace 172.30.0.2 lladdr {} dev b0 nud permanent",
+            box_mac.trim()
+        ));
+        ip(&format!(
+            "-n tlbox neigh replace 172.30.0.1 lladdr {} dev b1 nud permanent",
+            bridge_mac.trim()
+        ));
+        let mut boxed = Holder(
+            Command::new("ip")
+                .args(["netns", "exec", "tlbox", "timeout", "60", "python3", "-c"])
+                .arg(
+                    "import socket\ns = socket.socket()\n\
+                     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
+                     s.bind(('0.0.0.0', 80)); s.listen()\nprint('listening', flush=True)\n\
+                     while True:\n    c, _ = s.accept(); f = c.makefile('rw')\n\
+                     \x20   f.write(f.readline()); f.flush(); c.close()",
+                )
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut said = String::new();
+        BufReader::new(boxed.0.stdout.take().unwrap())
+            .read_line(&mut said)
+            .unwrap();
+        assert_eq!(said, "listening\n");
+        crate::firewall::nft(
+            "table ip tlnat {\n\
+             \tchain forwarding {\n\
+             \t\ttype nat hook prerouting priority dstnat; policy accept;\n\
+             \t\tiifname \"c0\" tcp dport 8080 dnat to 172.30.0.2:80\n\
+             \t}\n\
+             }\n",
+        )
+        .await
+        .unwrap();
+        assert_eq!(client(&["tcp", "198.19.1.1", "8080"]), "answered");
+        crate::firewall::nft("delete table ip tlnat").await.unwrap();
+        drop(boxed);
+        ip("netns del tlbox");
 
         // The daemon killed: its TUN goes with it, and the drop link stands behind.
         holder.0.kill().unwrap();

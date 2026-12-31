@@ -14,6 +14,12 @@
   that is itself in that range, as behind a carrier-grade NAT: its own address is let past by that uplink, for its
   DHCP and ICMP. The rest of the range stays dropped. (#43)
 
+- Using an exit node: a new connection from another interface is marked to be answered past the tunnel only if
+  a socket of the host's takes it, the kernel answers its ping, or the host's NAT forwards it to a container or
+  VM. A packet with a spoofed source to a port where nothing listened could otherwise let a later connection of
+  the host's own from that port leave past the tunnel. Protocols without sockets ended on the host from its
+  networks, as IPsec's ESP and GRE, are no longer answered while an exit node is used. (#43)
+
 ### Added
 
 - `exit_node.block_without_marks` (off): under `when_gone: block`, block the machine's traffic also when the

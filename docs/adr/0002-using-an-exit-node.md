@@ -132,11 +132,22 @@ When an exit node is in use:
 Replies to connections that came in on the uplink, as an SSH session to a server's public
 address, have to leave the way they came, or choosing an exit node cuts its admin off.
 A table of its own, `inet taillightd_marks`, apart from the firewall's, as it outlives a stop (5),
-gets two chains:
+gets these chains:
 
 - `arriving` (filter, prerouting, priority mangle, so before DNAT): a new connection that arrives
   on any interface but the TUN and loopback, for one of the host's addresses, gets
-  `ct mark 0x80000/0xff0000`. Replies to the node's marked sockets come back
+  `ct mark 0x80000/0xff0000` if something of the host's takes it: a TCP or UDP socket (nft's
+  `socket` match, which finds listeners and bound sockets) or, for a ping, the kernel's echo
+  reply (#43). Marking every new connection, as before, let one from the LAN with a spoofed
+  source, to a port where nothing listens, be made ahead of a connection of the host's own from
+  that port: that later connection then matched the entry as its reply, took the mark, and left
+  past the tunnel. Not marked now, and so answered into table 52, which under `block` drops it:
+  what comes in for no socket and is no ping, such as a closed port's reset, IPsec's ESP or
+  GRE ended on the host, and other protocols without sockets.
+- `arriving_forwarded` (filter, prerouting, after DNAT): a new connection from those interfaces
+  that the host's NAT sent on, as Docker's port forwards to a container, gets the same mark, and
+  so does its first packet, before it is routed. Its answers come from the container, not from a
+  program of the host's, so no connection of the host's own can pass for them. Replies to the node's marked sockets come back
   on the uplink too: their connection's mark is restored (`meta mark set ct mark and 0xff0000`)
   for rp_filter, with `src_valid_mark=1`, as Go does.
 - `leaving` (`type route`, output): a connection's saved mark is put on its packets (`meta mark set ct mark
