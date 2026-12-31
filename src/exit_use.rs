@@ -2057,6 +2057,14 @@ mod tests {
         ip("-n tlgw link set up1 up");
         ip("-n tlgw addr add 198.18.5.1/24 dev up1");
         ip("-n tlgw -6 addr add 2001:db8:5::1/64 dev up1 nodad");
+        // This host's entry for the gateway is kept: when it ages (after 15 to 45 s, by chance),
+        // this host asks for the gateway, which learns this host from that request with no
+        // answer of its own needed, and the stall without the route below ends early.
+        let mac = run("ip", &["-n", "tlgw", "-br", "link", "show", "up1"]);
+        let mac = mac.split_whitespace().nth(2).unwrap().to_owned();
+        ip(&format!(
+            "neigh replace 198.18.5.1 lladdr {mac} dev up0 nud permanent"
+        ));
         ip("-n tlgw link add g0 type veth peer name p0 netns tlpeer");
         ip("-n tlgw link set g0 up");
         ip("-n tlgw addr add 203.0.113.1/24 dev g0");
