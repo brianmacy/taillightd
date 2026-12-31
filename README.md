@@ -234,7 +234,9 @@ says what to write by hand. With taillightd stopped, `off` also lets the machine
 takes that link away; `exit-node off --rules-only` does only that, leaving the settings as they are, as
 removing the package does (only `purge` takes the settings away). Where it can't read them, it takes away
 only what is recognizably its own: its rules for table 52, the drop link and its nftables table. With `direct`, the machine goes out
-directly while the node is gone, and when taillightd stops. `status` says which node it uses and whether
+directly while the node is gone, and when taillightd stops. If nftables can't install the connection marks, the machine
+goes out directly rather than lock out SSH from its own networks, unless `block_without_marks: true` says to
+block all the same; `status` then says the marks are missing, and they are tried again. `status` says which node it uses and whether
 it is there. `systemctl reload taillightd` reads `use`, `auto_switch`, `allow_lan` and `when_gone` again, also starting or
 stopping to use one, at once also while it waits for sign-in; to offer itself instead, or another `table`, taillightd starts again. The node's own names are looked up with the uplink's resolvers
 (systemd-resolved's own ones, past its stub), and the last addresses found are kept for when none answers.

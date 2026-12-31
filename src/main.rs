@@ -368,7 +368,19 @@ async fn place_the_block(
     exit: &config::ExitNode,
     daemon: &Daemon,
 ) -> control::Reloaded {
+    let mut marks_missing = None;
     let (not_blocked, answer) = match block_early(config, exit).await {
+        Ok(Early::BlockedWithoutMarks(e)) => {
+            tracing::error!(
+                error = %e,
+                "the connection marks couldn't be installed: this machine's traffic goes nowhere all the same (`block_without_marks`), and connections from its networks get no answers"
+            );
+            let text = format!(
+                "this machine's traffic goes nowhere until the exit node is there, and connections from its networks get no answers: the connection marks couldn't be installed: {e}"
+            );
+            marks_missing = Some(e);
+            (None, control::Reloaded::new(true, text))
+        }
         Ok(_) => {
             let text = "this machine's traffic goes nowhere until the exit node is there";
             tracing::info!("{text}");
@@ -389,6 +401,7 @@ async fn place_the_block(
     daemon.using(control::Using {
         node: exit.use_nodes.join(", "),
         not_blocked,
+        marks_missing,
         ..Default::default()
     });
     answer
@@ -446,11 +459,24 @@ async fn before_the_device(
     })
 }
 
+/// What [`block_early`] put in place.
+#[derive(Debug, PartialEq, Eq)]
+enum Early {
+    /// Nothing: the settings use no exit node with `when_gone: block`.
+    Nothing,
+    Blocked,
+    /// The block without the connection marks, which couldn't be installed, as
+    /// `block_without_marks` asks: connections from other interfaces get no answers (#43).
+    BlockedWithoutMarks(String),
+}
+
 /// What [`block_before_the_device`] and `taillightd exit-node block` put in place, if the
-/// settings `exit` use an exit node with `when_gone: block`; whether they do.
-async fn block_early(config: &Config, exit: &config::ExitNode) -> anyhow::Result<bool> {
+/// settings `exit` use an exit node with `when_gone: block`. If the connection marks can't be
+/// installed, an error, and nothing blocks, unless `block_without_marks` says to block all the
+/// same, without the gateways' routes, whose refusals are in the marks.
+async fn block_early(config: &Config, exit: &config::ExitNode) -> anyhow::Result<Early> {
     if !blocks_early(exit) {
-        return Ok(false);
+        return Ok(Early::Nothing);
     }
     let tun = &config.tun.name;
     exit_use::count_the_mark()?;
@@ -468,21 +494,33 @@ async fn block_early(config: &Config, exit: &config::ExitNode) -> anyhow::Result
         }
         false => Vec::new(),
     };
-    if own {
-        exit_use::mark_connections(tun, &gateways).await?;
+    if own && let Err(e) = exit_use::mark_connections(tun, &gateways).await {
+        if !exit.block_without_marks {
+            return Err(e);
+        }
+        exit_use::block(exit.table, &lan, &[]).await?;
+        return Ok(Early::BlockedWithoutMarks(format!("{e:#}")));
     }
     exit_use::block(exit.table, &lan, &gateways).await?;
-    Ok(true)
+    Ok(Early::Blocked)
 }
 
 /// `taillightd exit-node block`, at boot before the network (`taillightd-block.service`): what
 /// the daemon puts in place first, so that nothing goes out directly before it runs.
 async fn exit_node_block(config: &Config) -> anyhow::Result<()> {
     match block_early(config, &config.exit_node).await? {
-        true => {
+        Early::Blocked => {
             println!("this machine's traffic goes nowhere until taillightd's exit node is there")
         }
-        false => println!("nothing to do: the settings use no exit node with `when_gone: block`"),
+        Early::BlockedWithoutMarks(e) => {
+            println!("this machine's traffic goes nowhere until taillightd's exit node is there");
+            eprintln!(
+                "warning: the connection marks couldn't be installed, so connections from this machine's networks get no answers: {e}"
+            );
+        }
+        Early::Nothing => {
+            println!("nothing to do: the settings use no exit node with `when_gone: block`")
+        }
     }
     Ok(())
 }
@@ -901,10 +939,18 @@ async fn use_while_named(
     // The gateways that the table routes already, from the start or a stop under `block`, keep
     // their refusals until the first round has its own.
     let mut guarded: Vec<exit_use::Gateway> = Vec::new();
+    // The connection marks while they can't be installed: tried again after pauses that grow,
+    // and said in `status`, instead of ending the daemon, which would start again and fail the
+    // same way (#43).
+    let mut unmarked: Option<Unmarked> = None;
     if own {
         exit_use::loosen(tun)?;
         guarded = exit_use::routed_gateways(config.exit_node.table).await?;
-        exit_use::mark_connections(tun, &guarded).await?;
+        if let Err(e) = exit_use::mark_connections(tun, &guarded).await {
+            // The first round takes the gateways' routes away, as they have no refusals.
+            guarded.clear();
+            unmarked = Some(Unmarked::after(None, &e));
+        }
     }
     let mut changes = device.peer_changes().await?;
     // The kernel tells of another gateway or uplink, or of rules and routes of the exit node's
@@ -1061,6 +1107,7 @@ async fn use_while_named(
                 stalling: stalling.clone(),
                 not_blocked: None,
                 put_back: put_back.clone(),
+                marks_missing: unmarked.as_ref().map(|u| u.why.clone()),
             });
         }
         // A round of probes through the node in use when due, and pings of the exit nodes: only
@@ -1168,6 +1215,12 @@ async fn use_while_named(
                 None => std::future::pending().await,
             }
         };
+        let marks_again = async {
+            match &unmarked {
+                Some(unmarked) => tokio::time::sleep_until(unmarked.at).await,
+                None => std::future::pending().await,
+            }
+        };
         // Whether the marks table is to be looked for: after nf_tables told of a change, or in a
         // round while it can't tell; and the rules and the table, likewise after the kernel told.
         let mut look = false;
@@ -1180,6 +1233,7 @@ async fn use_while_named(
                 look_at_rules = networks.is_none();
             }
             () = tokio::time::sleep_until(next) => {}
+            () = marks_again => {}
             Some(measured) = measured.recv() => match measured {
                 Measured::Probed { node, answered, tunnel, began, counted } => {
                     probing = false;
@@ -1245,14 +1299,25 @@ async fn use_while_named(
         {
             last = None;
         }
+        if unmarked
+            .as_ref()
+            .is_some_and(|u| tokio::time::Instant::now() >= u.at)
+        {
+            match exit_use::mark_connections(tun, &guarded).await {
+                Ok(()) => {
+                    tracing::info!("the connection marks are in place again");
+                    unmarked = None;
+                    // Applied again, with the gateways' routes and their refusals.
+                    last = None;
+                }
+                Err(e) => unmarked = Some(Unmarked::after(unmarked.take(), &e)),
+            }
+        }
         if gone {
             match exit_use::mark_connections(tun, &guarded).await {
                 Ok(()) => tracing::warn!("the connection marks were gone: put back"),
                 Err(e) => {
-                    tracing::error!(
-                        error = %format!("{e:#}"),
-                        "the connection marks were gone and can't be put back"
-                    );
+                    unmarked = Some(Unmarked::after(unmarked.take(), &e));
                     if let Some(((_, _, direct, lan, ..), _)) = &last {
                         let table = exit_node.borrow().table;
                         applied = exit_use::apply(tun, table, *direct, lan, &[]).await?;
@@ -1262,6 +1327,40 @@ async fn use_while_named(
                     last = None;
                 }
             }
+        }
+    }
+}
+
+/// The connection marks while they can't be installed (#43): why, and when they are tried again.
+#[derive(Debug)]
+struct Unmarked {
+    why: String,
+    at: tokio::time::Instant,
+    pause: Duration,
+}
+
+impl Unmarked {
+    const FIRST_PAUSE: Duration = Duration::from_secs(1);
+    const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+
+    /// After another failure, `e`, with `before` the one before it, if any: a pause twice as long
+    /// as the last, up to a minute. Said in the log the first time and when the reason changes.
+    fn after(before: Option<Self>, e: &anyhow::Error) -> Self {
+        let why = format!("{e:#}");
+        let pause = before.as_ref().map_or(Self::FIRST_PAUSE, |before| {
+            (before.pause * 2).min(Self::LONGEST_PAUSE)
+        });
+        if before.as_ref().is_none_or(|before| before.why != why) {
+            tracing::error!(
+                error = %why,
+                again_in = ?pause,
+                "the connection marks can't be installed: connections from this machine's networks get no answers until they are"
+            );
+        }
+        Self {
+            why,
+            at: tokio::time::Instant::now() + pause,
+            pause,
         }
     }
 }
@@ -2269,7 +2368,7 @@ while True:
         assert_eq!(config.exit_node.when_gone, config::WhenGone::Block);
         exit_use::mark_own();
         assert!(
-            block_early(&config, &config.exit_node).await.unwrap(),
+            block_early(&config, &config.exit_node).await.unwrap() == Early::Blocked,
             "blocked"
         );
         let rules =
@@ -2338,7 +2437,7 @@ while True:
         // As the package's removal does, with settings that can't be read: only what is
         // recognizably taillightd's goes, not a route of somebody else's in table 52.
         assert!(
-            block_early(&config, &config.exit_node).await.unwrap(),
+            block_early(&config, &config.exit_node).await.unwrap() == Early::Blocked,
             "blocked again"
         );
         ip("route add blackhole 192.0.2.77/32 table 52");
@@ -2400,6 +2499,98 @@ while True:
         let _ = serving.kill();
         let _ = serving.wait();
         ip("netns del tlbup");
+    }
+
+    /// Under `block`, connection marks that can't be installed leave the host's traffic out
+    /// directly, unless `block_without_marks` says to block it all the same (#43).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root and iproute2, and adds a namespace"]
+    fn without_marks_the_block_is_the_owner_s_choice() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // An nft that installs nothing.
+        let nft = dir.path().join("nft");
+        std::fs::write(&nft, "#!/bin/sh\necho 'nft: failing' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&nft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap()
+        );
+        crate::testing::in_own_namespace_with(
+            "tests::without_marks_in_this_namespace",
+            &[("PATH", &path)],
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "run by without_marks_the_block_is_the_owner_s_choice, in a namespace of its own"]
+    async fn without_marks_in_this_namespace() {
+        use std::process::Command;
+        if !crate::testing::own_process() {
+            return;
+        }
+        let ip = |args: &str| {
+            let ok = Command::new("ip").args(args.split(' ')).status().unwrap();
+            assert!(ok.success(), "ip {args}");
+        };
+        let via = |to: &str| {
+            let out = Command::new("ip")
+                .args(["route", "get", to])
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            match text.split_whitespace().skip_while(|w| *w != "dev").nth(1) {
+                Some(dev) if !text.starts_with("unreachable") => dev.to_owned(),
+                _ => "unreachable".to_owned(),
+            }
+        };
+        ip("link set lo up");
+        ip("link add up0 type veth peer name up1");
+        ip("link set up1 up");
+        ip("link set up0 up");
+        ip("addr add 198.18.5.2/24 dev up0");
+        ip("route add default via 198.18.5.1 dev up0");
+        let example = include_str!("../config/taillightd.example.yaml");
+        let text = example.replace("  offer: true", "  use: egress-2");
+        let config = Config::parse(&text).unwrap();
+        exit_use::mark_own();
+        let e = block_early(&config, &config.exit_node).await.unwrap_err();
+        assert!(format!("{e:#}").contains("failing"), "{e:#}");
+        assert_eq!(via("192.0.2.9"), "up0", "out directly without the marks");
+        let text = text.replace(
+            "  use: egress-2",
+            "  use: egress-2\n  block_without_marks: true",
+        );
+        let config = Config::parse(&text).unwrap();
+        assert!(config.exit_node.block_without_marks);
+        let early = block_early(&config, &config.exit_node).await.unwrap();
+        assert!(
+            matches!(&early, Early::BlockedWithoutMarks(e) if e.contains("failing")),
+            "{early:?}"
+        );
+        assert_ne!(via("192.0.2.9"), "up0", "out directly though blocked");
+        exit_use::remove(config.exit_node.table).await.unwrap();
+    }
+
+    /// Connection marks that can't be installed are tried again after pauses that grow, up to a
+    /// minute (#43).
+    #[test]
+    fn missing_marks_are_tried_again_ever_later() {
+        let e = anyhow::anyhow!("nft: no");
+        let mut unmarked = None;
+        let pauses: Vec<u64> = (0..8)
+            .map(|_| {
+                let next = Unmarked::after(unmarked.take(), &e);
+                let pause = next.pause.as_secs();
+                unmarked = Some(next);
+                pause
+            })
+            .collect();
+        assert_eq!(pauses, [1, 2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(unmarked.unwrap().why, "nft: no");
     }
 
     /// With no node in use, or a measure under way, the round waits for what is due: it isn't

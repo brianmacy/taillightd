@@ -71,6 +71,10 @@ pub struct ExitNode {
     /// Whether the host's LANs stay off the tunnel.
     pub allow_lan: bool,
     pub when_gone: WhenGone,
+    /// Under `when_gone: block`, whether the host's traffic is blocked also when the connection
+    /// marks can't be installed, at the cost of no answers to connections from other interfaces,
+    /// an admin's SSH among them (#43). Off: it goes out directly then.
+    pub block_without_marks: bool,
     /// The routing table for the default routes, Go's 52.
     pub table: u32,
     /// With `firewall: external`: the host's firewall marks connections as ADR 0002 says.
@@ -90,6 +94,7 @@ impl Default for ExitNode {
             auto_switch: AutoSwitch::WhenIdle,
             allow_lan: false,
             when_gone: WhenGone::Block,
+            block_without_marks: false,
             table: 52,
             external_marks: false,
             resolvers: QUAD9
@@ -182,6 +187,8 @@ struct ExitNodeTable {
     #[serde(default)]
     when_gone: WhenGone,
     #[serde(default)]
+    block_without_marks: bool,
+    #[serde(default)]
     table: Option<u32>,
     #[serde(default)]
     external_marks: bool,
@@ -220,6 +227,7 @@ impl ExitNode {
                     auto_switch: table.auto_switch,
                     allow_lan: table.allow_lan,
                     when_gone: table.when_gone,
+                    block_without_marks: table.block_without_marks,
                     table: table.table.unwrap_or(52),
                     external_marks: table.external_marks,
                     resolvers: table.resolvers.unwrap_or_else(|| Self::default().resolvers),

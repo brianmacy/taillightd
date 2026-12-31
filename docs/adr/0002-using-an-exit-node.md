@@ -286,6 +286,15 @@ goes on, as the node is what would let it put things right, and says so: an erro
 exit node's own round puts the rules in place. Stopping instead would leave the machine going out
 directly all the same, and without the node; the boot unit fails visibly too.
 
+Without the connection marks, the block would drop the replies to connections from the machine's
+own networks, an admin's SSH among them, so nftables refusing the marks table leaves the machine
+going out directly, as above. An owner who would rather lose that SSH than let anything out sets
+`block_without_marks: true`: then the rules and the table go in all the same, without the gateways'
+routes, whose refusals are in the marks, and `status` says the marks are missing
+(`using.marks_missing`). In the round, marks that can't be installed no longer end the daemon,
+which would start again and fail the same way: they are tried again after pauses that grow, from
+a second to a minute, and said in the log and in `status` meanwhile (#43).
+
 The README says this under the exit node, with how to undo it.
 
 ### 6. Choice and settings

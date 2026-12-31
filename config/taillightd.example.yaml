@@ -49,6 +49,11 @@ exit_node:
   # While the exit node is gone: `block` drops the host's traffic, `direct` sends it out
   # directly until it is back.
   # when_gone: block
+  # Under `block`, if the connection marks (nftables) can't be installed: `false` lets the
+  # host's traffic out directly then, `true` blocks it all the same. With `true`, connections
+  # from the host's own networks get no answers while the marks are missing, so an admin's SSH
+  # from there is locked out until nftables works.
+  # block_without_marks: false
   # The routing table for the default routes, as Go's.
   # table: 52
   # With systemd-resolved, the machine's names are looked up with these, through the exit node,

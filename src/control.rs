@@ -327,6 +327,9 @@ pub struct Using {
     pub not_blocked: Option<String>,
     /// The rules or routes of the exit node's table that something else took away, put back.
     pub put_back: PutBack,
+    /// Why the connection marks can't be installed, while they can't: connections from this
+    /// machine's networks get no answers meanwhile (#43).
+    pub marks_missing: Option<String>,
 }
 
 /// How often the exit node's rules or routes were found taken away and put back, and what was
@@ -1197,6 +1200,14 @@ impl Status {
             }
             if let Some(put_back) = using.put_back.text() {
                 line("Routing", put_back);
+            }
+            if let Some(why) = &using.marks_missing {
+                line(
+                    "Marks",
+                    format!(
+                        "missing, so connections from this machine's networks get no answers: {why}"
+                    ),
+                );
             }
             if !using.strict_rp_filter.is_empty() {
                 line(

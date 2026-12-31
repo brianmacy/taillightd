@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased (after 0.3.3)
+
+### Fixed
+
+- Using an exit node: connection marks that can't be installed no longer end the daemon, which started again and
+  failed the same way while the machine went out directly. They are tried again after pauses that grow, and
+  `status` says they are missing (`Marks`). (#43)
+
+### Added
+
+- `exit_node.block_without_marks` (off): under `when_gone: block`, block the machine's traffic also when the
+  connection marks can't be installed, at the cost of no answers to connections from its networks. (#43)
+
 ## Unreleased
 
 ### Fixed
