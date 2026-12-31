@@ -72,7 +72,9 @@ jobs:
           sudo apt-get install -y musl-tools
           rustup target add "$(uname -m)-unknown-linux-musl"
           package/build.sh
+      # Its part under the block of the whole machine ends itself within 5 minutes; this is for the rest.
       - name: Install it and start it
+        timeout-minutes: 10
         run: package/test-install.sh target/package/*.deb
       # The tar archive on Alpine, with OpenRC, BusyBox and musl. On the host's network: the host's firewall
       # drops what Docker would forward. No port is published.

@@ -131,39 +131,76 @@ grep -q 'use: "egress-2"' /etc/taillightd/taillightd.yaml
 sudo apt-get install -y "$DEB"
 grep -q 'use: "egress-2"' /etc/taillightd/taillightd.yaml
 # With a strict reverse-path check on the uplink, its gateway is routed by it, and refused in the
-# marks table (ADR 0002, 5).
+# marks table (ADR 0002, 5). The machine's own traffic goes nowhere from the boot block to the
+# purge, the CI runner's connection included: so all of it runs in one root shell with a time
+# limit, which says when each step starts and, on a failure or at the limit, stops taillightd and
+# lifts the block, so that the machine is never left cut off.
 uplink=$(ip route show default | awk '{print $5; exit}')
 was_rp=$(sysctl -n "net.ipv4.conf.$uplink.rp_filter")
 was_all=$(sysctl -n net.ipv4.conf.all.rp_filter)
-sudo sysctl -q "net.ipv4.conf.$uplink.rp_filter=1" net.ipv4.conf.all.rp_filter=1
-sudo systemctl start taillightd-block.service
+lift="systemctl stop taillightd taillightd-block; taillightd exit-node off --rules-only; \
+sysctl -q net.ipv4.conf.$uplink.rp_filter=$was_rp net.ipv4.conf.all.rp_filter=$was_all"
+blocked=$(cat <<'BLOCKED'
+step() { echo "$(date +%T.%3N) $*"; }
+trap 'code=$?; set +e; [ "$code" = 0 ] || { step "failed ($code): lifting the block"; eval "$lift"; }' EXIT
+trap 'exit 124' TERM
+exit_rule() { ip rule show pref 5270 | grep -q 'lookup 52'; }
+refused() { nft list table inet taillightd_marks 2>/dev/null | grep -q "oifname \"$uplink\".*reject"; }
+# The boot block's own reload, which a reload of nftables brings, ends after that one's: up to 5 s.
+refused_soon() {
+    for _ in $(seq 50); do
+        refused && return 0
+        sleep 0.1
+    done
+    return 1
+}
+step "strict reverse-path check on $uplink, boot block"
+sysctl -q "net.ipv4.conf.$uplink.rp_filter=1" net.ipv4.conf.all.rp_filter=1
+systemctl start taillightd-block.service
 exit_rule
-refused() { sudo nft list table inet taillightd_marks 2>/dev/null | grep -q "oifname \"$uplink\".*reject"; }
 refused
 # A reload or restart of nftables, which flushes the ruleset, runs the boot block again while
 # taillightd is stopped, and the refusal is back (#43).
-systemctl cat nftables.service >/dev/null 2>&1 || sudo apt-get install -y nftables
-sudo systemctl start nftables
+step "nftables"
+systemctl start nftables
 for how in reload restart; do
-    sudo systemctl "$how" nftables
-    if ! refused; then
+    step "nftables $how"
+    systemctl "$how" nftables
+    if ! refused_soon; then
         echo "the refusal of the uplink's gateway was gone after an nftables $how" >&2
         exit 1
     fi
 done
-sudo systemctl start taillightd
-# While taillightd runs, the boot block leaves its rules to it and asks it to look at them again:
+step "taillightd start"
+systemctl start taillightd
+# While taillightd runs, the boot block leaves its rules to it and asks it to put them back:
 # here it waits for a sign-in, and puts them back itself.
 since=$(date '+%Y-%m-%d %H:%M:%S')
-sudo systemctl reload nftables
-sudo journalctl -u taillightd-block --since "$since" --no-pager | grep "keeps its rules itself" >/dev/null
-if ! refused; then
+step "nftables reload while taillightd waits"
+systemctl reload nftables
+for _ in $(seq 50); do
+    journalctl -u taillightd-block --since "$since" --no-pager | grep -q "keeps its rules itself" && break
+    sleep 0.1
+done
+journalctl -u taillightd-block --since "$since" --no-pager | grep "keeps its rules itself" >/dev/null
+if ! refused_soon; then
     echo "the refusal of the uplink's gateway was gone after an nftables reload while taillightd waits" >&2
     exit 1
 fi
-sudo sysctl -q "net.ipv4.conf.$uplink.rp_filter=$was_rp" "net.ipv4.conf.all.rp_filter=$was_all"
-sudo taillightd status | grep egress-2 >/dev/null
-sudo apt-get purge -y taillightd
+step "status"
+taillightd status | grep egress-2 >/dev/null
+sysctl -q "net.ipv4.conf.$uplink.rp_filter=$was_rp" "net.ipv4.conf.all.rp_filter=$was_all"
+step "purge"
+apt-get purge -y taillightd
+step "done"
+BLOCKED
+)
+if ! sudo timeout -k 10 300 env uplink="$uplink" was_rp="$was_rp" was_all="$was_all" lift="$lift" \
+    bash -euo pipefail -c "$blocked"; then
+    echo "the part under the block failed or took too long" >&2
+    sudo bash -c "$lift" || true
+    exit 1
+fi
 if exit_rule; then
     echo "purging the package left the exit node's rules" >&2
     exit 1
