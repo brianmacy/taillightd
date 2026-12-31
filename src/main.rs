@@ -295,7 +295,7 @@ async fn run(config: Config, path: &std::path::Path) -> anyhow::Result<()> {
         result = work => result,
         result = local => result,
         () = watchdog(&config, &daemon) => unreachable!(),
-        result = reloads(path, &daemon, &exit_node) => result,
+        result = reloads(path, &config, &daemon, &exit_node) => result,
         _ = terminate.recv() => Ok(()),
         _ = interrupt.recv() => Ok(()),
     };
@@ -350,15 +350,29 @@ fn own_sockets_past_the_tunnel(config: &Config) -> anyhow::Result<()> {
 /// daemon goes on, as the node is needed to put it right, and says so in the log and in `status`
 /// until the exit node's own round puts the rules in place.
 async fn block_before_the_device(config: &Config, daemon: &Daemon) {
-    if !config.exit_node.uses() {
-        return;
+    if blocks_early(&config.exit_node) {
+        place_the_block(config, &config.exit_node, daemon).await;
     }
-    let node = config.exit_node.use_nodes.join(", ");
-    let not_blocked = match block_early(config).await {
-        Ok(false) => return,
-        Ok(true) => {
-            tracing::info!("this machine's traffic goes nowhere until the exit node is there");
-            None
+}
+
+/// Whether the settings `exit` block the host's traffic before the device: an exit node to use,
+/// with `when_gone: block`.
+fn blocks_early(exit: &config::ExitNode) -> bool {
+    exit.uses() && exit.when_gone == config::WhenGone::Block
+}
+
+/// [`block_early`] for the settings `exit`, said in the log and in `status`; what is in place, for
+/// a command.
+async fn place_the_block(
+    config: &Config,
+    exit: &config::ExitNode,
+    daemon: &Daemon,
+) -> control::Reloaded {
+    let (not_blocked, answer) = match block_early(config, exit).await {
+        Ok(_) => {
+            let text = "this machine's traffic goes nowhere until the exit node is there";
+            tracing::info!("{text}");
+            (None, control::Reloaded::new(true, text))
         }
         Err(e) => {
             let e = format!("{e:#}");
@@ -366,21 +380,76 @@ async fn block_before_the_device(config: &Config, daemon: &Daemon) {
                 error = %e,
                 "the exit node's rules couldn't be put in place: this machine goes out directly until they are"
             );
-            Some(e)
+            let text = format!(
+                "the exit node's rules couldn't be put in place, so this machine goes out directly: {e}"
+            );
+            (Some(e), control::Reloaded::new(false, text))
         }
     };
     daemon.using(control::Using {
-        node,
+        node: exit.use_nodes.join(", "),
         not_blocked,
         ..Default::default()
     });
+    answer
+}
+
+/// Until the exit node's own round runs, which is only once the device is up after sign-in, the
+/// settings `exit`, read again, followed at once (#42): under `when_gone: block` the host's
+/// traffic goes nowhere, and otherwise what such a block put in place is taken away. What is in
+/// place then, for the command; `None` once the round runs, which follows them itself.
+async fn before_the_device(
+    config: &Config,
+    exit: &config::ExitNode,
+    daemon: &Daemon,
+) -> Option<control::Reloaded> {
+    let followed = daemon.exit_node_followed.lock().await;
+    if *followed || exit.offer {
+        return None;
+    }
+    if blocks_early(exit) {
+        return Some(place_the_block(config, exit, daemon).await);
+    }
+    daemon.not_using();
+    let own = config.firewall == config::Firewall::Own;
+    let was = async {
+        let was = exit_use::in_place(exit.table).await?;
+        if was {
+            exit_use::remove(exit.table).await?;
+            if own {
+                exit_use::unmark_connections().await?;
+            }
+        }
+        anyhow::Ok(was)
+    };
+    let text = match exit.uses() {
+        true => "this machine goes out directly until the exit node is there",
+        false => "this machine goes out directly",
+    };
+    Some(match was.await {
+        Ok(was) => {
+            if was {
+                tracing::info!("the exit node's block taken away: {text}");
+            }
+            control::Reloaded::new(true, text)
+        }
+        Err(e) => {
+            let e = format!("{e:#}");
+            tracing::error!(error = %e, "the exit node's block can't be taken away");
+            control::Reloaded::new(
+                false,
+                format!(
+                    "the exit node's block can't be taken away, so this machine's traffic still goes nowhere: {e}"
+                ),
+            )
+        }
+    })
 }
 
 /// What [`block_before_the_device`] and `taillightd exit-node block` put in place, if the
-/// settings use an exit node with `when_gone: block`; whether they do.
-async fn block_early(config: &Config) -> anyhow::Result<bool> {
-    let exit = &config.exit_node;
-    if !exit.uses() || exit.when_gone != config::WhenGone::Block {
+/// settings `exit` use an exit node with `when_gone: block`; whether they do.
+async fn block_early(config: &Config, exit: &config::ExitNode) -> anyhow::Result<bool> {
+    if !blocks_early(exit) {
         return Ok(false);
     }
     let tun = &config.tun.name;
@@ -409,7 +478,7 @@ async fn block_early(config: &Config) -> anyhow::Result<bool> {
 /// `taillightd exit-node block`, at boot before the network (`taillightd-block.service`): what
 /// the daemon puts in place first, so that nothing goes out directly before it runs.
 async fn exit_node_block(config: &Config) -> anyhow::Result<()> {
-    match block_early(config).await? {
+    match block_early(config, &config.exit_node).await? {
         true => {
             println!("this machine's traffic goes nowhere until taillightd's exit node is there")
         }
@@ -575,6 +644,7 @@ fn warn_of_lan_resolvers(config: &Config, lan: &[IpNet]) {
 /// no longer, or another table, taillightd starts again. Settings that don't load change nothing.
 async fn reloads(
     path: &std::path::Path,
+    config: &Config,
     daemon: &Daemon,
     exit_node: &tokio::sync::watch::Sender<config::ExitNode>,
 ) -> anyhow::Result<()> {
@@ -590,14 +660,32 @@ async fn reloads(
                 }
             } => Some(answer),
         };
-        let outcome = reload(path, exit_node);
+        let outcome = reload_now(path, config, daemon, exit_node).await;
         if let Some(answer) = answer {
             _ = answer.send(outcome);
         }
     }
 }
 
-/// One reading of the settings for [`reloads`]: what came of it, as the log and the command say.
+/// One reading of the settings for [`reloads`], followed at once also before the device is up:
+/// what came of it, as the log and the command say.
+async fn reload_now(
+    path: &std::path::Path,
+    config: &Config,
+    daemon: &Daemon,
+    exit_node: &tokio::sync::watch::Sender<config::ExitNode>,
+) -> control::Reloaded {
+    let outcome = reload(path, exit_node);
+    if !outcome.followed {
+        return outcome;
+    }
+    let exit = exit_node.borrow().clone();
+    before_the_device(config, &exit, daemon)
+        .await
+        .unwrap_or(outcome)
+}
+
+/// One reading of the settings for [`reload_now`]: what came of it, as the log and the command say.
 fn reload(
     path: &std::path::Path,
     exit_node: &tokio::sync::watch::Sender<config::ExitNode>,
@@ -748,6 +836,8 @@ async fn use_exit_node(
     if config.exit_node.offer {
         return std::future::pending().await;
     }
+    // From now on this round follows the settings, not a reload (`before_the_device`).
+    *daemon.exit_node_followed.lock().await = true;
     loop {
         while !exit_node.borrow_and_update().uses() {
             exit_node
@@ -995,11 +1085,12 @@ async fn use_while_named(
             }
             (false, None) => {}
         }
-        let in_use = failover.current().map(str::to_owned);
-        if in_use.is_none() {
+        let node_in_use = failover.current().map(str::to_owned);
+        let in_use = node_in_use.is_some();
+        if !in_use {
             probed = None;
         }
-        if let Some(node) = in_use.filter(|_| measures && !probing && at >= probe_at) {
+        if let Some(node) = node_in_use.filter(|_| measures && !probing && at >= probe_at) {
             probing = true;
             let wait = match probed.as_deref() == Some(node.as_str()) {
                 true => exit_auto::PROBE_WAIT,
@@ -1052,12 +1143,12 @@ async fn use_while_named(
                 _ = measuring.send(Measured::Pinged(pinged)).await;
             });
         }
-        let next = match (measures, probing) {
-            // Nothing to measure: the settings or the peers change before anything is due.
-            (false, _) => at + Duration::from_secs(3600),
-            (true, true) => ping_at,
-            (true, false) => probe_at.min(ping_at),
-        };
+        let next = next_measure(
+            at,
+            measures,
+            (in_use && !probing).then_some(probe_at),
+            (!pinging).then_some(ping_at),
+        );
         let networks_changed = async {
             match &mut networks {
                 Some(watching) => watching.next(settle).await,
@@ -1165,6 +1256,23 @@ async fn use_while_named(
                 }
             }
         }
+    }
+}
+
+/// When the round is due for a measure, at `at`: the probe of the node in use at `probe`, if one
+/// can start, or the pings at `ping`, if they can; those under way wake it when they end, and the
+/// settings or the peers when they change. A probe with no node in use, or pings under way, are
+/// left out: their time is past, and the round would turn at once and again (#42).
+fn next_measure(
+    at: tokio::time::Instant,
+    measures: bool,
+    probe: Option<tokio::time::Instant>,
+    ping: Option<tokio::time::Instant>,
+) -> tokio::time::Instant {
+    let later = at + Duration::from_secs(3600);
+    match measures {
+        true => [probe, ping].into_iter().flatten().min().unwrap_or(later),
+        false => later,
     }
 }
 
@@ -2142,7 +2250,10 @@ while True:
         let config = Config::parse(&text).unwrap();
         assert_eq!(config.exit_node.when_gone, config::WhenGone::Block);
         exit_use::mark_own();
-        assert!(block_early(&config).await.unwrap(), "blocked");
+        assert!(
+            block_early(&config, &config.exit_node).await.unwrap(),
+            "blocked"
+        );
         let rules =
             String::from_utf8(Command::new("ip").args(["rule"]).output().unwrap().stdout).unwrap();
         assert!(rules.contains("lookup 52"), "{rules}");
@@ -2208,7 +2319,10 @@ while True:
         assert!(!now.uses() && !now.offer, "{now:?}");
         // As the package's removal does, with settings that can't be read: only what is
         // recognizably taillightd's goes, not a route of somebody else's in table 52.
-        assert!(block_early(&config).await.unwrap(), "blocked again");
+        assert!(
+            block_early(&config, &config.exit_node).await.unwrap(),
+            "blocked again"
+        );
         ip("route add blackhole 192.0.2.77/32 table 52");
         assert!(std::net::TcpStream::connect_timeout(&to, Duration::from_secs(3)).is_err());
         std::fs::write(&settings, "exit_node: [\n").unwrap();
@@ -2230,9 +2344,64 @@ while True:
             std::fs::read_to_string(&settings).unwrap(),
             "exit_node: [\n"
         );
+
+        // Reloads while the daemon waits for sign-in, before the exit node's round runs (#42).
+        let off = text.replace("  use: egress-2", "  offer: false");
+        std::fs::write(&settings, &off).unwrap();
+        let started = Config::load(&settings).unwrap();
+        assert!(!started.exit_node.uses() && !started.exit_node.offer);
+        let daemon = Daemon::new(&started, "tltest".into());
+        let (exit_node, _followed) = tokio::sync::watch::channel(started.exit_node.clone());
+        // A: `exit-node use` with `block`: nothing goes out from then on, and the answer says so.
+        std::fs::write(&settings, &text).unwrap();
+        let answer = reload_now(&settings, &started, &daemon, &exit_node).await;
+        assert!(answer.followed, "{}", answer.message);
+        assert!(
+            answer.message.contains("goes nowhere"),
+            "{}",
+            answer.message
+        );
+        assert!(
+            std::net::TcpStream::connect_timeout(&to, Duration::from_secs(3)).is_err(),
+            "an ordinary connection got out after `use`"
+        );
+        // B: `exit-node off`: out directly again at once; again, and nothing changes.
+        std::fs::write(&settings, &off).unwrap();
+        for _ in 0..2 {
+            let answer = reload_now(&settings, &started, &daemon, &exit_node).await;
+            assert!(answer.followed, "{}", answer.message);
+            assert_eq!(answer.message, "this machine goes out directly");
+            gets_out();
+        }
+        // Once the round runs, it follows the settings itself: a reload only passes them on.
+        *daemon.exit_node_followed.lock().await = true;
+        std::fs::write(&settings, &text).unwrap();
+        let answer = reload_now(&settings, &started, &daemon, &exit_node).await;
+        assert_eq!(answer.message, "taillightd follows the settings now");
+        gets_out();
         let _ = serving.kill();
         let _ = serving.wait();
         ip("netns del tlbup");
+    }
+
+    /// With no node in use, or a measure under way, the round waits for what is due: it isn't
+    /// due at once and again (#42).
+    #[test]
+    fn the_round_waits_while_no_exit_node_is_in_use() {
+        let at = tokio::time::Instant::now();
+        let (past, soon) = (at - Duration::from_secs(5), at + Duration::from_secs(2));
+        // No node in use: no probe, whenever it was last; the pings when due.
+        assert_eq!(next_measure(at, true, None, Some(soon)), soon);
+        // No node in use and the pings under way: woken by their end.
+        assert!(next_measure(at, true, None, None) >= at + Duration::from_secs(60));
+        // The node in use, probed when due.
+        let probe = at + Duration::from_secs(1);
+        assert_eq!(next_measure(at, true, Some(probe), Some(soon)), probe);
+        // Nothing to measure.
+        assert!(next_measure(at, false, Some(past), Some(past)) >= at + Duration::from_secs(60));
+        // Pings that take longer than their pause: woken by their end, not by their past time.
+        let probe = at + Duration::from_secs(9);
+        assert_eq!(next_measure(at, true, Some(probe), None), probe);
     }
 
     /// Rules and routes of the exit node's table taken away by something else are told of by the

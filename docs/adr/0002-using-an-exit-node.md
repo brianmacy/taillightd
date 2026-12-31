@@ -316,7 +316,10 @@ exit_node:
   and apply them without a restart: table 52's routes stay on the TUN, and only the peer that the
   fork routes to changes, so there is no gap but the new path's setup. Starting to use one puts
   the rules and table in place as a start does; stopping takes them away and sends the machine
-  out directly. A node that doesn't offer itself has its sockets marked from the start for that,
+  out directly. Before the device is up, while it waits for sign-in or control, a reload follows
+  the settings at once all the same: under `when_gone: block` it puts the early block in place,
+  and otherwise it takes away what such a block put there, and the command says which (#42). A
+  node that doesn't offer itself has its sockets marked from the start for that,
   as Go's always are. Offering instead, or another table, still needs a restart; a reload says so
   in the log, and the command fails with it. The commands change only `exit_node.use` (and
   `offer`) in the YAML, line by line, keeping comments and order, and write it beside the old

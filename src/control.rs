@@ -499,6 +499,9 @@ pub struct Daemon {
     reloads: tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<Reloaded>>,
     reload_requests:
         Mutex<Option<tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<Reloaded>>>>,
+    /// Whether the exit node's own round follows the settings, as once the device is up; until
+    /// then a reload does (#42). Held while either changes the host.
+    pub exit_node_followed: tokio::sync::Mutex<bool>,
 }
 
 #[derive(Default)]
@@ -526,6 +529,7 @@ impl Daemon {
             rounds: Default::default(),
             reloads,
             reload_requests: Mutex::new(Some(reload_requests)),
+            exit_node_followed: tokio::sync::Mutex::new(false),
         }
     }
 

@@ -7,6 +7,10 @@
 - Using an exit node: rules or routes of its table that something else takes away, such as `ip rule flush` or
   another VPN's cleanup, are put back within a second instead of never, and `status` says so (`Routing`).
   Until then, the host's traffic went out directly though `status` said the exit node was in use. (#40)
+- Using a list of exit nodes or `auto` with none of them there no longer keeps one core busy. (#42)
+- `exit-node use` and `off`, or a reload, while taillightd waits for sign-in are followed at once: with
+  `when_gone: block` nothing goes out from then on, and `off` lets the machine out again, where before the
+  first went out directly and the second stayed blocked until a restart. The command says which. (#42)
 
 ## 0.3.2 (2026-12-30)
 
