@@ -325,6 +325,32 @@ pub struct Using {
     /// Why this machine's traffic isn't kept from going out directly before the TUN device is
     /// there, under `when_gone: block`: the rules couldn't be put in place at the start.
     pub not_blocked: Option<String>,
+    /// The rules or routes of the exit node's table that something else took away, put back.
+    pub put_back: PutBack,
+}
+
+/// How often the exit node's rules or routes were found taken away and put back, and what was
+/// missing the last time, as `ip` writes it (#40).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PutBack {
+    pub times: u64,
+    pub last: Vec<String>,
+}
+
+impl PutBack {
+    /// For `status`, if anything was put back.
+    pub fn text(&self) -> Option<String> {
+        let what = match self.times {
+            0 => return None,
+            1 => "once".to_owned(),
+            n => format!("{n} times"),
+        };
+        Some(format!(
+            "rules or routes taken away by something else, put back {what}; last missing: {}",
+            self.last.join(", ")
+        ))
+    }
 }
 
 impl Using {
@@ -1165,6 +1191,9 @@ impl Status {
             if let Some(candidates) = using.candidates_text() {
                 line("Exits", candidates);
             }
+            if let Some(put_back) = using.put_back.text() {
+                line("Routing", put_back);
+            }
             if !using.strict_rp_filter.is_empty() {
                 line(
                     "Neighbours",
@@ -1541,6 +1570,22 @@ mod tests {
         assert!(using(&status).ends_with(
             "goes out directly though it shouldn't: making the drop link: no TUN driver"
         ));
+        // Rules taken away by something else and put back (#40).
+        let routing = |status: &Status| {
+            let text = status.text();
+            let line = text.lines().find(|line| line.starts_with("Routing"));
+            line.map(str::to_owned)
+        };
+        assert_eq!(routing(&status), None);
+        status.using.as_mut().unwrap().put_back = PutBack {
+            times: 2,
+            last: vec!["-4 rule pref 5270 lookup 52".into()],
+        };
+        assert!(
+            routing(&status)
+                .unwrap()
+                .ends_with("put back 2 times; last missing: -4 rule pref 5270 lookup 52")
+        );
         status.using = None;
         assert_eq!(using(&status), "");
     }

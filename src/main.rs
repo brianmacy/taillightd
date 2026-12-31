@@ -468,7 +468,10 @@ async fn put_gateways(
     lan: &[IpNet],
     guarded: &[exit_use::Gateway],
     want: &[exit_use::Gateway],
-) -> anyhow::Result<Vec<exit_use::Gateway>> {
+) -> anyhow::Result<(
+    Vec<exit_use::Gateway>,
+    std::collections::BTreeSet<exit_use::Route>,
+)> {
     let mut both: Vec<exit_use::Gateway> = guarded.iter().chain(want).cloned().collect();
     both.sort();
     both.dedup();
@@ -485,13 +488,13 @@ async fn put_gateways(
             }
         },
     };
-    exit_use::apply(tun, exit.table, direct, lan, &routed).await?;
+    let applied = exit_use::apply(tun, exit.table, direct, lan, &routed).await?;
     if both != routed
         && let Err(e) = exit_use::mark_connections(tun, &routed).await
     {
         tracing::warn!(error = %format!("{e:#}"), "the refusals of gateways no longer used stay");
     }
-    Ok(routed)
+    Ok((routed, applied))
 }
 
 /// Warns if the machine's resolvers are on its own networks, which without `allow_lan` go into the
@@ -814,9 +817,9 @@ async fn use_while_named(
         exit_use::mark_connections(tun, &guarded).await?;
     }
     let mut changes = device.peer_changes().await?;
-    // The kernel tells of another gateway or uplink, and nf_tables of a flushed ruleset, which
-    // takes the gateways' refusals with it; where either can't be watched, they are looked at
-    // again as often as the uplink.
+    // The kernel tells of another gateway or uplink, or of rules and routes of the exit node's
+    // table taken away, and nf_tables of a flushed ruleset, which takes the gateways' refusals
+    // with it; where either can't be watched, they are looked at again as often as the uplink.
     let mut networks = host::Networks::watch_with_routes(tun)
         .inspect_err(|e| tracing::warn!(error = %format!("{e:#}"), "not told of other gateways"))
         .ok();
@@ -849,6 +852,10 @@ async fn use_while_named(
     // the count read last, and when.
     let mut beyond: Option<Vec<ipnet::IpNet>> = None;
     let mut beyond_seen: Option<(u64, tokio::time::Instant)> = None;
+    // The routes that the table was given last, and how often it or the rules were found lacking
+    // and put back, with what lacked the last time (#40).
+    let mut applied = std::collections::BTreeSet::new();
+    let mut put_back = control::PutBack::default();
     loop {
         let exit = exit_node.borrow_and_update().clone();
         if !exit.uses() {
@@ -907,7 +914,7 @@ async fn use_while_named(
                 accept_subnet_routes: true,
             };
             device.set_route_prefs(prefs).await?;
-            guarded = put_gateways(tun, &exit, *direct, lan, &guarded, gateways).await?;
+            (guarded, applied) = put_gateways(tun, &exit, *direct, lan, &guarded, gateways).await?;
             // Where no gateway's ARP is let through, the tunnel itself may stall.
             let stalling: Vec<String> = match direct {
                 true => Vec::new(),
@@ -956,6 +963,7 @@ async fn use_while_named(
                 strict_rp_filter: strict.clone(),
                 stalling: stalling.clone(),
                 not_blocked: None,
+                put_back: put_back.clone(),
             });
         }
         // A round of probes through the node in use when due, and pings of the exit nodes: only
@@ -1063,12 +1071,16 @@ async fn use_while_named(
             }
         };
         // Whether the marks table is to be looked for: after nf_tables told of a change, or in a
-        // round while it can't tell.
+        // round while it can't tell; and the rules and the table, likewise after the kernel told.
         let mut look = false;
+        let mut look_at_rules = false;
         tokio::select! {
             changed = changes.changed() => changed.context("following the peers")?,
             changed = exit_node.changed() => changed.context("following the settings")?,
-            _ = every.tick() => look = ruleset.is_none(),
+            _ = every.tick() => {
+                look = ruleset.is_none();
+                look_at_rules = networks.is_none();
+            }
             () = tokio::time::sleep_until(next) => {}
             Some(measured) = measured.recv() => match measured {
                 Measured::Probed { node, answered, tunnel, began, counted } => {
@@ -1100,9 +1112,12 @@ async fn use_while_named(
                     }
                 }
             },
-            seen = networks_changed => if seen.is_none() {
-                tracing::warn!("the kernel's reports of routes ended: looking at gateways in rounds");
-                networks = None;
+            seen = networks_changed => match seen {
+                None => {
+                    tracing::warn!("the kernel's reports of routes ended: looking at gateways and rules in rounds");
+                    networks = None;
+                }
+                Some(_) => look_at_rules = true,
             },
             seen = ruleset_changed => match seen {
                 None => {
@@ -1124,6 +1139,14 @@ async fn use_while_named(
                 }
             },
         };
+        // Rules or routes of the table taken away by something else: put back in the next round,
+        // which applies them again, as at a change.
+        if look_at_rules
+            && last.is_some()
+            && taken_away(exit_node.borrow().table, &applied, &mut put_back).await
+        {
+            last = None;
+        }
         if gone {
             match exit_use::mark_connections(tun, &guarded).await {
                 Ok(()) => tracing::warn!("the connection marks were gone: put back"),
@@ -1134,13 +1157,39 @@ async fn use_while_named(
                     );
                     if let Some(((_, _, direct, lan, ..), _)) = &last {
                         let table = exit_node.borrow().table;
-                        exit_use::apply(tun, table, *direct, lan, &[]).await?;
+                        applied = exit_use::apply(tun, table, *direct, lan, &[]).await?;
                     }
                     guarded.clear();
                     // Looked at again: the warning now says that the tunnel may stall.
                     last = None;
                 }
             }
+        }
+    }
+}
+
+/// Whether something else took away rules of the exit node's `table` or routes of `applied` (#40),
+/// as `ip rule flush` or another VPN's cleanup do: then they are to be applied again, and what
+/// lacked is said in the log and counted in `put_back`, for `status`.
+async fn taken_away(
+    table: u32,
+    applied: &std::collections::BTreeSet<exit_use::Route>,
+    put_back: &mut control::PutBack,
+) -> bool {
+    match exit_use::lacking(table, applied).await {
+        Ok(lacking) if lacking.is_empty() => false,
+        Ok(lacking) => {
+            tracing::warn!(
+                ?lacking,
+                "the exit node's rules or routes were taken away: putting them back"
+            );
+            put_back.times += 1;
+            put_back.last = lacking;
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "can't look at the exit node's rules");
+            false
         }
     }
 }
@@ -2184,6 +2233,114 @@ while True:
         let _ = serving.kill();
         let _ = serving.wait();
         ip("netns del tlbup");
+    }
+
+    /// Rules and routes of the exit node's table taken away by something else are told of by the
+    /// kernel and found lacking, so that the round puts them back within a second (#40).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root and iproute2, and adds a namespace"]
+    fn rules_taken_away_come_back() {
+        crate::testing::in_own_namespace("tests::rules_taken_away_in_this_namespace");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "run by rules_taken_away_come_back, in a namespace of its own"]
+    async fn rules_taken_away_in_this_namespace() {
+        use std::process::Command;
+        if !crate::testing::own_process() {
+            return;
+        }
+        let ip = |args: &str| {
+            let ok = Command::new("ip").args(args.split(' ')).status().unwrap();
+            assert!(ok.success(), "ip {args}");
+        };
+        // Where an unmarked packet to `to` goes: the device, or "unreachable".
+        let via = |to: &str| {
+            let family = if to.contains(':') { "-6" } else { "-4" };
+            let out = Command::new("ip")
+                .args([family, "route", "get", to])
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            match text.split_whitespace().skip_while(|w| *w != "dev").nth(1) {
+                Some(dev) if !text.starts_with("unreachable") => dev.to_owned(),
+                _ => "unreachable".to_owned(),
+            }
+        };
+        ip("link set lo up");
+        ip("link add up0 type veth peer name up1");
+        ip("link set up1 up");
+        ip("link set up0 up");
+        ip("addr add 198.18.5.2/24 dev up0");
+        ip("route add default via 198.18.5.1 dev up0");
+        ip("-6 addr add 2001:db8:5::2/64 dev up0 nodad");
+        ip("-6 route add default via 2001:db8:5::1 dev up0");
+        // A veth stands in for the TUN.
+        ip("link add tl52 type veth peer name tl52p");
+        ip("link set tl52p up");
+        ip("link set tl52 up");
+        let settle = Duration::from_millis(100);
+        let mut networks = host::Networks::watch_with_routes("tl52").unwrap();
+        let mut applied = exit_use::apply("tl52", 52, false, &[], &[]).await.unwrap();
+        let mut put_back = control::PutBack::default();
+        // The reports of applying it: nothing lacks.
+        networks.next(settle).await.unwrap();
+        assert!(!taken_away(52, &applied, &mut put_back).await);
+        assert_eq!(via("192.0.2.9"), "tl52");
+
+        // What the round does after a report: look, and apply again if anything lacks.
+        async fn round(
+            what: &str,
+            networks: &mut host::Networks,
+            applied: &mut std::collections::BTreeSet<exit_use::Route>,
+            put_back: &mut control::PutBack,
+        ) {
+            let settle = Duration::from_millis(100);
+            let started = std::time::Instant::now();
+            let report = tokio::time::timeout(Duration::from_secs(1), networks.next(settle)).await;
+            assert!(report.is_ok_and(|r| r.is_some()), "told of {what}");
+            assert!(taken_away(52, applied, put_back).await, "{what} lacks");
+            *applied = exit_use::apply("tl52", 52, false, &[], &[]).await.unwrap();
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(1), "{what} back after {took:?}");
+            // Its own reports, then nothing lacks.
+            networks.next(settle).await.unwrap();
+            assert!(!taken_away(52, applied, put_back).await, "{what} is back");
+        }
+        // A rule alone: the host's traffic goes by the main table, past the tunnel.
+        ip("-4 rule del pref 5270");
+        assert_eq!(via("192.0.2.9"), "up0", "out directly while it lacks");
+        round("the IPv4 rule", &mut networks, &mut applied, &mut put_back).await;
+        assert_eq!(via("192.0.2.9"), "tl52");
+        assert_eq!(put_back.times, 1);
+        assert_eq!(put_back.last, ["-4 rule pref 5270 lookup 52"]);
+        // The IPv6 table emptied.
+        ip("-6 route flush table 52");
+        assert_eq!(via("2001:db8:99::9"), "up0", "out directly while it lacks");
+        round("the IPv6 table", &mut networks, &mut applied, &mut put_back).await;
+        assert_eq!(via("2001:db8:99::9"), "tl52");
+        assert_eq!(put_back.times, 2);
+        assert!(
+            put_back
+                .last
+                .iter()
+                .any(|r| r.starts_with("-6 ::/0 dev tl52")),
+            "{:?}",
+            put_back.last
+        );
+        // Every rule, as `ip rule flush` does but for the kernel's own.
+        for family in ["-4", "-6"] {
+            for pref in [5210, 5230, 5250, 5270] {
+                ip(&format!("{family} rule del pref {pref}"));
+            }
+        }
+        round("all the rules", &mut networks, &mut applied, &mut put_back).await;
+        assert_eq!(put_back.last.len(), 8, "{:?}", put_back.last);
+        assert_eq!(via("192.0.2.9"), "tl52");
+        assert_eq!(via("2001:db8:99::9"), "tl52");
+        exit_use::remove(52).await.unwrap();
     }
 
     /// Idle, keeping the rules starts no program; a new address is in them at once.

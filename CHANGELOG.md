@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Using an exit node: rules or routes of its table that something else takes away, such as `ip rule flush` or
+  another VPN's cleanup, are put back within a second instead of never, and `status` says so (`Routing`).
+  Until then, the host's traffic went out directly though `status` said the exit node was in use. (#40)
+
 ## 0.3.2 (2026-12-30)
 
 Known limits of this release:

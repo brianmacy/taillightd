@@ -248,6 +248,32 @@ fn parse_rules(json: &str) -> anyhow::Result<BTreeSet<(u32, String)>> {
         .collect())
 }
 
+/// What of the rules of `table` and of `routes`, which [`apply`] put in place, isn't there now,
+/// with `rules4`, `rules6` and `have` as `ip` lists them: each as `ip` writes it, for the log and
+/// `status`.
+fn lacking_of(
+    table: u32,
+    rules4: &BTreeSet<(u32, String)>,
+    rules6: &BTreeSet<(u32, String)>,
+    have: &BTreeSet<Route>,
+    routes: &BTreeSet<Route>,
+) -> Vec<String> {
+    let mut gone = Vec::new();
+    for (family, have_rules) in [("-4", rules4), ("-6", rules6)] {
+        for (pref, rule) in rules(table) {
+            if !have_rules.contains(&(pref, rule.clone())) {
+                gone.push(format!("{family} rule pref {pref} {rule}"));
+            }
+        }
+    }
+    for route in routes.difference(have) {
+        let mut args = adding(route, table);
+        args.drain(1..3);
+        gone.push(args.join(" "));
+    }
+    gone
+}
+
 pub use linux::*;
 
 /// What changes the host: Linux's `ip` and sysctls.
@@ -255,21 +281,24 @@ mod linux {
     use anyhow::Context;
     use ipnet::IpNet;
 
+    use std::collections::BTreeSet;
+
     use super::{
-        DROP_LINK, Gateway, Kind, Route, adding, parse_routes, parse_rules, rules, wanted,
+        DROP_LINK, Gateway, Kind, Route, adding, lacking_of, parse_routes, parse_rules, rules,
+        wanted,
     };
     use crate::host::{ip, ip_output};
 
     /// Puts the rules and the table in place for the TUN `tun`, without a gap; `direct`, `lan`
     /// and `gateways` as [`wanted`] has them. Routes in the table that aren't wanted any more are
-    /// taken away last.
+    /// taken away last. The routes put in place, for [`lacking`].
     pub async fn apply(
         tun: &str,
         table: u32,
         direct: bool,
         lan: &[IpNet],
         gateways: &[Gateway],
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<BTreeSet<Route>> {
         let drop = match direct {
             true => None,
             false => drop_link().await?,
@@ -285,7 +314,15 @@ mod linux {
                 delete(&route, table).await?;
             }
         }
-        Ok(())
+        Ok(want)
+    }
+
+    /// What of the rules of `table` and of `routes`, as [`apply`] put them in place, something
+    /// else has taken away since (#40): an `ip rule flush`, another VPN's cleanup.
+    pub async fn lacking(table: u32, routes: &BTreeSet<Route>) -> anyhow::Result<Vec<String>> {
+        let (rules4, rules6) = (rules_of("-4").await?, rules_of("-6").await?);
+        let have = routes_of(table).await?;
+        Ok(lacking_of(table, &rules4, &rules6, &have, routes))
     }
 
     /// Before there is a TUN device (ADR 0002, 5): the table's defaults behind the TUN's, the drop
@@ -845,6 +882,33 @@ mod tests {
 
     fn net(s: &str) -> IpNet {
         s.parse().unwrap()
+    }
+
+    /// What `apply` put in place and is missing now, as `ip` writes it (#40).
+    #[test]
+    fn what_was_taken_away_is_named() {
+        let routes = wanted("tl52", Some(DROP_LINK), false, &[], &[]);
+        let all: BTreeSet<(u32, String)> = rules(52).into_iter().collect();
+        assert!(lacking_of(52, &all, &all, &routes, &routes).is_empty());
+        let mut rules4 = all.clone();
+        rules4.retain(|(pref, _)| *pref != 5270);
+        let mut have = routes.clone();
+        have.retain(|route| route.dst != net("::/0"));
+        assert_eq!(
+            lacking_of(52, &rules4, &BTreeSet::new(), &have, &routes),
+            [
+                "-4 rule pref 5270 lookup 52",
+                "-6 rule pref 5210 fwmark 0x80000/0xff0000 lookup main",
+                "-6 rule pref 5230 fwmark 0x80000/0xff0000 lookup default",
+                "-6 rule pref 5250 fwmark 0x80000/0xff0000 unreachable",
+                "-6 rule pref 5270 lookup 52",
+                "-6 ::/0 dev tl52 metric 0 table 52",
+                "-6 ::/0 dev taillight-drop metric 4000000000 table 52",
+                "-6 unreachable ::/0 metric 4200000000 table 52",
+            ]
+        );
+        // Routes of the table that `apply` didn't put there aren't asked for.
+        assert!(lacking_of(52, &all, &all, &routes, &BTreeSet::new()).is_empty());
     }
 
     /// The marks table's chains and their rules, as written and as nft lists them.

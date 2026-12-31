@@ -164,7 +164,14 @@ needs the TUN driver anyway and some kernels (Kata's among them) have no `dummy`
 that the tests run. The output
 chain then marks the reply and the kernel routes it again by the main table, as while the TUN is
 there. What nothing routes again goes into the drop link and nowhere else, also once nftables is
-flushed: the block doesn't depend on nftables. A rule in the marks table refuses what goes into
+flushed: the block doesn't depend on nftables. It depends on the rules and table 52 instead, which
+the daemon watches while it runs: the kernel's reports of rules and routes (IPv4 and IPv6) wake its
+round, which compares them with what it put in place and puts back what something else took away
+(`ip rule flush`, another VPN's cleanup), within a second, as `status` then says (`Routing`). Before
+the device is up, and while taillightd is stopped, nothing watches them. systemd-networkd 252
+(Debian 12), started with its defaults and a link of its own to manage, with and without a
+`[RoutingPolicyRule]` of its own, left the rules and table 52 as they were, so no drop-in for it
+is shipped; newer versions weren't tried. A rule in the marks table refuses what goes into
 the drop link without the mark (a TCP reset, an ICMP error to the host itself), so that the host's
 own programs fail at once instead of waiting; that is a courtesy, not the block. By the mark, not
 the link alone: the output chain's new route doesn't change the output interface that the later

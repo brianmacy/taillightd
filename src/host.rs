@@ -425,10 +425,16 @@ mod netlink {
             Self::watch_with(tun, None)
         }
 
-        /// As [`watch`](Self::watch), and IPv4 routes too: another default gateway, for one.
+        /// As [`watch`](Self::watch), and routes and rules too: another default gateway, for
+        /// one, or the exit node's rules or table taken away.
         pub fn watch_with_routes(tun: &str) -> anyhow::Result<Self> {
             let mut groups = GROUPS.to_vec();
-            groups.push(MulticastGroup::Ipv4Route);
+            groups.extend([
+                MulticastGroup::Ipv4Route,
+                MulticastGroup::Ipv6Route,
+                MulticastGroup::Ipv4Rule,
+                MulticastGroup::Ipv6Rule,
+            ]);
             Self::subscribe(tun, &groups, None)
         }
 
