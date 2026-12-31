@@ -79,6 +79,18 @@ restarted() { pid=$(systemctl show -p MainPID --value taillightd); [[ $pid != 0 
 for _ in {1..60}; do restarted && break; sleep 1; done
 restarted
 sudo journalctl -u taillightd --no-pager | grep "Watchdog timeout" >/dev/null
+# `taillightd down` outlasts a crash, after which systemd starts it again, but not a restart (#45).
+held() { sudo taillightd status --json 2>/dev/null | grep "\"held_down\": $1" >/dev/null; }
+for _ in {1..30}; do held false && break; sleep 1; done
+sudo taillightd down >/dev/null
+stopped=$(systemctl show -p MainPID --value taillightd)
+sudo kill -KILL "$stopped"
+for _ in {1..30}; do restarted && held true && break; sleep 1; done
+restarted
+held true
+sudo systemctl restart taillightd
+for _ in {1..30}; do held false && break; sleep 1; done
+held false
 # The keys are only root's.
 [[ $(sudo stat -c '%a %U' /var/lib/taillightd) == "700 root" ]]
 # An exit node's rules left in place by a stop with `when_gone: block` (with an empty table here,

@@ -223,6 +223,9 @@ fn main() -> anyhow::Result<()> {
             };
             let status = block_on(control::ask_status(&config.socket, &request))?;
             print!("{}", status.text());
+            if let Some(problem) = &status.hold_problem {
+                eprintln!("warning: {problem}");
+            }
             Ok(())
         }
         "run" => {
@@ -291,7 +294,11 @@ async fn run(config: Config, path: &std::path::Path) -> anyhow::Result<()> {
             "`exit_node: true` and `false` mean `exit_node: {{ offer: ... }}` now; the old form goes at 1.0"
         );
     }
-    let daemon = Arc::new(Daemon::new(&config, name.clone()));
+    // The hold of `taillightd down` before a crash, read before anything is offered (#45).
+    let daemon = Arc::new(
+        Daemon::new(&config, name.clone())
+            .keeping_hold_in(std::path::Path::new(RUN_DIR).join(control::HOLD_FILE)),
+    );
     let local = control::serve(control::listen(&config.socket)?, daemon.clone());
     // Ready once `status` can answer: signing in may wait for long, on control or on a person.
     notify::send("READY=1");
@@ -314,6 +321,11 @@ async fn run(config: Config, path: &std::path::Path) -> anyhow::Result<()> {
         _ = terminate.recv() => Ok(()),
         _ = interrupt.recv() => Ok(()),
     };
+    // Stopped as asked, not crashed: a hold doesn't outlast that (#45). After an error the
+    // service starts it again as after a crash, and the hold stays.
+    if result.is_ok() {
+        daemon.forget_hold();
+    }
 
     tracing::info!("ending");
     notify::send("STOPPING=1");
@@ -2624,6 +2636,126 @@ while True:
             .collect();
         assert_eq!(pauses, [1, 2, 4, 8, 16, 32, 60, 60]);
         assert_eq!(unmarked.unwrap().why, "nft: no");
+    }
+
+    /// `taillightd down`'s hold outlasts a crash, `kill -9`, but not an orderly stop nor `up`;
+    /// a hold file that is there but can't be read holds the routes back too, and says so (#45).
+    /// Each daemon is a process of its own, serving the local socket, which offers what it reads
+    /// before anything else runs.
+    #[tokio::test]
+    async fn a_hold_outlasts_a_crash_but_not_a_stop() {
+        use std::io::BufRead;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("taillightd.sock");
+        let start = || {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "tests::hold_in_this_process",
+                    "--exact",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(crate::testing::OWN_PROCESS, "1")
+                .env("TL_HOLD_DIR", dir.path())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            while !line.starts_with("offering") {
+                line.clear();
+                assert_ne!(out.read_line(&mut line).unwrap(), 0, "the daemon ended");
+            }
+            // Read on, so that it never waits to write.
+            std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
+            (child, line.trim().to_owned())
+        };
+        let ask = |request: control::Request| {
+            let socket = socket.clone();
+            async move { control::ask_status(&socket, &request).await.unwrap() }
+        };
+        let crash = |mut child: std::process::Child| {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        };
+
+        let (daemon, offered) = start();
+        assert_eq!(offered, "offering 2");
+        let status = ask(control::Request::Down).await;
+        assert!(status.held_down && status.hold_kept, "{status:?}");
+        assert!(status.text().contains("also if the daemon crashes"));
+        // `down`, then `kill -9`: the next one offers nothing from the start.
+        crash(daemon);
+        let (daemon, offered) = start();
+        assert_eq!(offered, "offering 0");
+        let status = ask(control::Request::Status).await;
+        assert!(status.held_down && status.hold_kept, "{status:?}");
+        // Then an orderly stop, as a restart that the owner asks for: offered again.
+        // SAFETY: a signal to a child of this process, which is still there.
+        assert_eq!(
+            unsafe { libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        let mut daemon = daemon;
+        assert!(daemon.wait().unwrap().success());
+        let (daemon, offered) = start();
+        assert_eq!(offered, "offering 2");
+        assert!(!ask(control::Request::Status).await.held_down);
+        // `down`, `up`, then `kill -9`: offered.
+        ask(control::Request::Down).await;
+        let status = ask(control::Request::Up).await;
+        assert!(
+            !status.held_down && status.hold_problem.is_none(),
+            "{status:?}"
+        );
+        crash(daemon);
+        let (daemon, offered) = start();
+        assert_eq!(offered, "offering 2");
+        crash(daemon);
+        // A hold file that can't be read, as a folder there: held back, and said.
+        std::fs::create_dir(dir.path().join(control::HOLD_FILE)).unwrap();
+        let (daemon, offered) = start();
+        assert_eq!(offered, "offering 0");
+        let status = ask(control::Request::Status).await;
+        assert!(status.held_down && status.hold_kept, "{status:?}");
+        let problem = status.hold_problem.clone().unwrap();
+        assert!(problem.contains("can't be read"), "{problem}");
+        assert!(status.text().contains(&problem));
+        // `up` can't take it away either, and says so.
+        let status = ask(control::Request::Up).await;
+        assert!(!status.held_down, "{status:?}");
+        assert!(
+            status
+                .hold_problem
+                .unwrap()
+                .contains("couldn't be taken out"),
+            "a hold left that a crash would bring back"
+        );
+        crash(daemon);
+    }
+
+    #[tokio::test]
+    #[ignore = "run by a_hold_outlasts_a_crash_but_not_a_stop, in a process of its own"]
+    async fn hold_in_this_process() {
+        if !crate::testing::own_process() {
+            return;
+        }
+        let dir = std::path::PathBuf::from(std::env::var("TL_HOLD_DIR").unwrap());
+        let mut config = Config::parse(include_str!("../config/taillightd.example.yaml")).unwrap();
+        config.socket = dir.join("taillightd.sock");
+        // As `run` does, before anything is offered.
+        let daemon = Arc::new(
+            Daemon::new(&config, "egress-1".into()).keeping_hold_in(dir.join(control::HOLD_FILE)),
+        );
+        let first = routes(&config, true, *daemon.held_down().borrow());
+        let local = control::serve(control::listen(&config.socket).unwrap(), daemon.clone());
+        let mut terminate = signal(SignalKind::terminate()).unwrap();
+        println!("offering {}", first.len());
+        tokio::select! {
+            result = local => result.unwrap(),
+            _ = terminate.recv() => daemon.forget_hold(),
+        }
     }
 
     /// With no node in use, or a measure under way, the round waits for what is due: it isn't

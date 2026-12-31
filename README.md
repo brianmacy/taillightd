@@ -44,8 +44,11 @@ tailnet. What it does:
   `taillightd ip [-4|-6]` prints its tailnet addresses, and `taillightd ping <peer>` pings a peer by name or
   address through the tailnet. `taillightd down` offers no routes, so that clients move to another exit node
   at once, as before shutting the machine down; `taillightd up` offers them again. Both answer once control
-  has been told, within 6 s, and the status they print says what it was told. A restart offers them
-  too: `down` lasts only while the daemon runs. All of these need root, as `status` does.
+  has been told, within 6 s, and the status they print says what it was told. `down` outlasts a crash of the
+  daemon, which the service starts again: it is kept in `/run/taillightd/held-down`, read before anything is
+  offered. A restart or stop that you ask for, and a reboot, end it, so the routes are offered again. If that
+  file can't be written, `down` warns that the hold lasts only while the daemon runs, and `status` says so
+  (`Hold`); a file there that can't be read holds the routes back too. All of these need root, as `status` does.
 - A second `taillightd run` refuses to start
   beside a running one, whatever its state folder: they would share the firewall rules.
 - Lets the tailnet log in with SSH, as its policy allows, if you turn that on.
@@ -308,7 +311,7 @@ cargo build --release
 ```
 
 `package/build.sh` makes the static program, the package and the archive, on Linux with `musl-tools`.
-taillightd depends on the tailscale-rs fork by its release tag, `0.8.0+brianmacy.39`: `.34`, measured above, a fix so that a client whose access is taken away no longer keeps its connections through the exit node (brianmacy/tailscale-rs#28), since `.37` nodes that control sends without addresses (brianmacy/tailscale-rs#59) and paths through peer relays, and since `.38` the first contact with a new peer without the 5 s waits, netmaps compressed with zstd, and no UDP flood lost in a busy node's socket. `.39` brings direct paths that lose full packets without a word seen within seconds and kept for small packets (shown by `status`), fewer segments sent again after many losses in the netstack, larger UDP socket queues, and a network map that can be kept in a file (off by default; taillightd doesn't use it yet). The feature `insecure-bench-control` is only for the bench's
+taillightd depends on the tailscale-rs fork by its release tag, `0.8.0+brianmacy.40`: `.34`, measured above, a fix so that a client whose access is taken away no longer keeps its connections through the exit node (brianmacy/tailscale-rs#28), since `.37` nodes that control sends without addresses (brianmacy/tailscale-rs#59) and paths through peer relays, and since `.38` the first contact with a new peer without the 5 s waits, netmaps compressed with zstd, and no UDP flood lost in a busy node's socket. `.39` brings direct paths that lose full packets without a word seen within seconds and kept for small packets (shown by `status`), fewer segments sent again after many losses in the netstack, larger UDP socket queues, and a network map that can be kept in a file (off by default; taillightd doesn't use it yet). `.40` no longer lets a device of the tailnet have this machine send large packets to addresses of its choice (brianmacy/tailscale-rs#73), and leaves a direct path at once on which the system refuses to send (brianmacy/tailscale-rs#68). The feature `insecure-bench-control` is only for the bench's
 plain-HTTP headscale.
 
 ## Bench
