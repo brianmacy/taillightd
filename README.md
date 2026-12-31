@@ -221,7 +221,7 @@ strict (`rp_filter` 1), the machine doesn't answer its neighbours' ARP requests 
 node. For the default gateway, whose requests would stall the tunnel, the exit node's table routes the
 gateway's own address by the uplink, and what the machine's programs send there without the mark is
 refused at once, so a resolver on the router fails fast rather than hanging (`allow_lan: true` lets it
-through). Other machines on that network may still not reach this one, and a peer or relay on the router
+through, where the uplink's network is private, link-local or unique-local; a public one keeps the route). Other machines on that network may still not reach this one, and a peer or relay on the router
 itself, reached at another of its addresses, may stall: `status` and the log say so and name the sysctl
 that avoids it, `net.ipv4.conf.<interface>.rp_filter=2`, which taillightd doesn't change.
 This holds from the start: before the node has signed in or reached control, only its own traffic

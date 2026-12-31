@@ -20,12 +20,15 @@
   that is itself in that range, as behind a carrier-grade NAT: its own address is let past by that uplink, for its
   DHCP and ICMP. The rest of the range stays dropped, and so does a gateway with the address of a node of the
   tailnet, which a host on that network could send as. (#43)
-
 - Using an exit node: a new connection from another interface is marked to be answered past the tunnel only if
   a socket of the host's takes it, the kernel answers its ping, or the host's NAT forwards it to a container or
   VM. A packet with a spoofed source to a port where nothing listened could otherwise let a later connection of
   the host's own from that port leave past the tunnel. Protocols without sockets ended on the host from its
   networks, as IPsec's ESP and GRE, are no longer answered while an exit node is used. (#43)
+- Using an exit node with `allow_lan` on an uplink with a strict reverse-path check whose network is public:
+  its gateway gets a route of its own again, and `status` warns of the check, as without `allow_lan`. Since
+  0.3.3 such a network goes through the tunnel, and the gateway's unanswered ARP requests stalled it. Only the
+  uplinks whose networks `allow_lan` lets past need neither. (#46)
 
 ### Added
 

@@ -236,9 +236,13 @@ traffic to the LAN past the tunnel. So, for the gateway alone:
   taken away; for another gateway or uplink, the new refusal, its route, then the old ones away. If
   the refusal can't be set, no gateway is routed, and the warning says that the tunnel may stall.
   The kernel's route reports tell of another gateway, nf_tables' notifications of a flushed ruleset.
-- With `allow_lan`, the uplinks' networks are thrown past table 52, the gateway and the neighbours
-  among them: nothing is needed, and nothing is warned of. As Go's ExitNodeAllowLANAccess, which
-  leaves the host's networks out of the exit node's routes, where without it they go into the tunnel.
+- With `allow_lan`, the uplinks' networks that it lets past (private, link-local, unique-local) are
+  thrown past table 52, the gateway and the neighbours among them: for those uplinks nothing is
+  needed, and nothing is warned of. As Go's ExitNodeAllowLANAccess, which leaves the host's networks
+  out of the exit node's routes, where without it they go into the tunnel. An uplink whose gateway's
+  network is public goes into the tunnel all the same, and is treated as without `allow_lan`, at the
+  start and in the round (#46; tested with real packets in `a_strict_uplink_s_gateway_is_answered`,
+  where without the route the tunnel stalled for 10 s).
 - Several default routes: each strict uplink's gateway, each address once, by the uplink of the
   lowest metric. A default without a gateway (point-to-point) on a link without ARP needs nothing,
   and is not warned of; on a link with ARP, every address is a neighbour, and the warning says the

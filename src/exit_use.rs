@@ -600,10 +600,10 @@ pub struct Gateway {
     pub addr: std::net::Ipv4Addr,
 }
 
-/// The default gateways of the `strict` uplinks, from `/proc/net/route` as read, that `lan` (the
-/// throws of `allow_lan`) doesn't already let past the tunnel, each address once, by the uplink
-/// with the lowest metric. Their own addresses go by their uplinks in the exit node's table, for
-/// their ARP requests (ADR 0002, 5).
+/// The default gateways of the `strict` uplinks, from `/proc/net/route` as read, that `allow_lan`
+/// doesn't already let past the tunnel with their network in `lan` (only what [`let_past`]
+/// accepts is, #46), each address once, by the uplink with the lowest metric. Their own addresses
+/// go by their uplinks in the exit node's table, for their ARP requests (ADR 0002, 5).
 pub fn gateways(routes: &str, strict: &[String], lan: &[IpNet]) -> Vec<Gateway> {
     const RTF_GATEWAY: u32 = 0x2;
     let mut found: std::collections::BTreeMap<std::net::Ipv4Addr, (u32, String)> =
@@ -626,7 +626,7 @@ pub fn gateways(routes: &str, strict: &[String], lan: &[IpNet]) -> Vec<Gateway> 
         let addr = std::net::Ipv4Addr::from(gateway.to_le_bytes());
         if lan
             .iter()
-            .any(|net| net.contains(&std::net::IpAddr::V4(addr)))
+            .any(|net| let_past(net) && net.contains(&std::net::IpAddr::V4(addr)))
         {
             continue;
         }
@@ -640,6 +640,26 @@ pub fn gateways(routes: &str, strict: &[String], lan: &[IpNet]) -> Vec<Gateway> 
         .into_iter()
         .map(|(addr, (_, dev))| Gateway { dev, addr })
         .collect()
+}
+
+/// Of the `strict` uplinks, those that still need their gateway routed by them, with those
+/// gateways: all but the ones whose default gateways `allow_lan` throws past the tunnel with
+/// their network in `lan`, where the gateway's ARP requests are answered as they are (#46).
+pub fn strict_and_gateways(
+    routes: &str,
+    strict: &[String],
+    lan: &[IpNet],
+) -> (Vec<String>, Vec<Gateway>) {
+    let strict: Vec<String> = strict
+        .iter()
+        .filter(|dev| {
+            let all = gateways(routes, std::slice::from_ref(dev), &[]);
+            all.is_empty() || !gateways(routes, std::slice::from_ref(dev), lan).is_empty()
+        })
+        .cloned()
+        .collect();
+    let gateways = gateways(routes, &strict, lan);
+    (strict, gateways)
 }
 
 /// What `status` and the log say of [`strict_rp_filter`]'s interfaces, `devs`; `stalling` those
@@ -2246,6 +2266,21 @@ mod tests {
             answered > 600 && longest < Duration::from_millis(500),
             "flushed: {answered} answers, {longest:?} without one"
         );
+        // With `allow_lan`, the uplink's network, 198.18.5.0/24, is public and not let past: its
+        // gateway is still routed by the uplink, and the tunnel holds over the same flush (#46).
+        let lan = crate::host::lan_subnets("tl52").await.unwrap();
+        assert!(lan.contains(&"198.18.5.0/24".parse().unwrap()), "{lan:?}");
+        let (still, routed) = strict_and_gateways(&routes, &strict, &lan);
+        assert_eq!(still, strict);
+        assert_eq!(routed, std::slice::from_ref(&gateway));
+        mark_connections("tl52", &routed).await.unwrap();
+        apply("tl52", 52, false, &lan, &routed).await.unwrap();
+        let (answered, longest) = tunnel(12.0, Some(2.0));
+        assert!(
+            answered > 600 && longest < Duration::from_millis(500),
+            "with allow_lan: {answered} answers, {longest:?} without one"
+        );
+        on().await;
         // Without the gateway's route, the same flush stalls the tunnel: what is tested above is
         // its ARP.
         off().await;
@@ -2521,6 +2556,27 @@ mod tests {
             [gateway("wlan0", "10.10.10.1")]
         );
         assert!(gateways("Iface\n", &strict, &[]).is_empty());
+        // A public network on a strict uplink isn't let past by `allow_lan`: its gateway still
+        // needs a route of its own, and its uplink stays strict (#46). eth2 isn't strict.
+        let public = [
+            net("192.168.1.0/24"),
+            net("10.10.10.0/24"),
+            net("4.3.2.0/24"),
+        ];
+        assert_eq!(
+            gateways(routes, &strict, &[net("4.3.2.0/24")]),
+            gateways(routes, &strict, &[])
+        );
+        let (still, routed) = strict_and_gateways(routes, &strict, &public);
+        assert_eq!(still, ["ppp0"], "the private ones' gateways are thrown");
+        assert!(routed.is_empty());
+        let (still, routed) = strict_and_gateways(routes, &strict, &[net("198.18.0.0/24")]);
+        assert_eq!(still, strict);
+        assert_eq!(routed, gateways(routes, &strict, &[]));
+        let both: Vec<String> = ["eth2", "eth1"].map(Into::into).into();
+        let (still, routed) = strict_and_gateways(routes, &both, &public);
+        assert_eq!(still, ["eth2"]);
+        assert_eq!(routed, [gateway("eth2", "4.3.2.1")]);
         // Routed by its uplink, and read back as `ip -j` lists it.
         let want = wanted("tl0", None, false, &[], &[gateway("eth1", "192.168.1.1")]);
         let route = Route {

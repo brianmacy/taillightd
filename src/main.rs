@@ -527,10 +527,11 @@ async fn block_early(config: &Config, exit: &config::ExitNode) -> anyhow::Result
     // The strict uplinks' gateways routed by them, refused first, as later (ADR 0002, 5): the
     // node's own traffic would stall on their ARP requests otherwise.
     let own = config.firewall == config::Firewall::Own;
-    let gateways = match own && !exit.allow_lan {
+    // With `allow_lan`, only the uplinks whose gateways' networks it lets past need none (#46).
+    let gateways = match own {
         true => {
             let (strict, routes) = strict_rp_filter(tun);
-            exit_use::gateways(&routes, &strict, &lan)
+            exit_use::strict_and_gateways(&routes, &strict, &lan).1
         }
         false => Vec::new(),
     };
@@ -1090,14 +1091,12 @@ async fn use_while_named(
         } else {
             Vec::new()
         };
-        // With `allow_lan`, the uplinks' networks are thrown past the tunnel, their gateways and
-        // neighbours among them, so their ARP requests are answered.
-        let (strict, routes) = match exit.allow_lan {
-            true => (Vec::new(), String::new()),
-            false => strict_rp_filter(tun),
-        };
+        // With `allow_lan`, the uplinks' networks that it lets past are thrown past the tunnel,
+        // their gateways among them, whose ARP requests are answered so; the others' are not (#46).
+        let (strict, routes) = strict_rp_filter(tun);
+        let (strict, gateways) = exit_use::strict_and_gateways(&routes, &strict, &lan);
         let gateways = match own && !direct {
-            true => exit_use::gateways(&routes, &strict, &lan),
+            true => gateways,
             false => Vec::new(),
         };
         let now = (
