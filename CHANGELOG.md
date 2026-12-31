@@ -14,6 +14,8 @@
 - With `allow_lan`, only the machine's networks that lie wholly in the private, link-local or unique-local
   ranges go past the exit node: a network that hands out a public prefix, a wider one or one of length 0 no
   longer gets that traffic in the clear. Those go through the exit node, with a warning. (#41)
+- A change of the machine's networks that can't be applied while a client's resets are being counted no longer
+  ends the daemon as if its nftables table were lost. (#43)
 
 ## 0.3.2 (2026-12-30)
 

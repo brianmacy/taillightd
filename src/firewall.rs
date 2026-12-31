@@ -223,7 +223,7 @@ impl Rules {
             // `nft -f` is one transaction, so the table should be as it was. Only then may the
             // node go on: with the old networks blocked, if not the new ones.
             Err(e) => match listing().await {
-                Ok(Some(now)) if now == *installed => Err(e),
+                Ok(Some(now)) if comparable(&now) == comparable(installed) => Err(e),
                 _ => Err(Lost(e).into()),
             },
         }
@@ -859,11 +859,29 @@ mod tests {
         nft(&format!("delete table inet {TABLE}\n")).await.unwrap();
         let mut broken = Rules {
             tun: "no\"such".into(),
-            ..rules
+            ..rules.clone()
         };
         let lan = vec!["192.0.2.0/24".parse().unwrap()];
-        let error = broken.keep(&mut installed, Ok(lan)).await.unwrap_err();
+        let error = broken
+            .keep(&mut installed, Ok(lan.clone()))
+            .await
+            .unwrap_err();
         assert!(error.downcast_ref::<Lost>().is_some(), "{error:#}");
+        // The networks change and can't be applied while a client's count of resets is in the
+        // table: it is as it was, so the node goes on (#43).
+        let mut installed = rules.apply().await.unwrap();
+        nft(&format!(
+            "add element inet {TABLE} resets_v4 {{ 192.0.2.5 }}\n"
+        ))
+        .await
+        .unwrap();
+        assert!(listing().await.unwrap().unwrap().contains("192.0.2.5"));
+        let mut broken = Rules {
+            tun: "no\"such".into(),
+            ..rules
+        };
+        let error = broken.keep(&mut installed, Ok(lan)).await.unwrap_err();
+        assert!(error.downcast_ref::<Lost>().is_none(), "{error:#}");
         remove().await.unwrap();
     }
 
