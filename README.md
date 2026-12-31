@@ -225,8 +225,8 @@ This holds from the start: before the node has signed in or reached control, onl
 leaves. At boot `taillightd-block.service` (pulled in by `taillightd.service`; on OpenRC
 `rc-update add taillightd-block boot`) holds the rest back from before the network comes up; without
 it, the machine goes out directly until taillightd starts. On systemd it also runs again when nftables is
-reloaded or restarted while taillightd is stopped, as that takes taillightd's rules with it; a ruleset flushed
-by hand is put back only when taillightd starts. If that can't be done, the log and `status`
+reloaded or restarted, as that takes taillightd's rules with it (while taillightd runs, it asks it to put them
+back); a ruleset flushed by hand while it is stopped is put back only when taillightd starts. If that can't be done, the log and `status`
 say the machine goes out directly though it shouldn't.
 `sudo taillightd exit-node use egress-2` (or several: `exit-node use egress-2 auto`) and
 `sudo taillightd exit-node off` change `use` in the settings,

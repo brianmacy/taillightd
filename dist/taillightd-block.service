@@ -5,7 +5,7 @@ Documentation=file:///usr/share/doc/taillightd/README.md
 # first when it starts, so that the machine doesn't go out directly in between (docs/adr/0002, 5).
 # It does nothing unless the settings use an exit node with `when_gone: block`. taillightd.service
 # pulls it in. Run again when nftables is reloaded or started again, which flushes the marks table
-# with the gateways' refusals; it does nothing while taillightd runs, which keeps its own (#43).
+# with the gateways' refusals; while taillightd runs, it asks it to look at its own again (#43).
 DefaultDependencies=no
 Wants=network-pre.target
 Before=network-pre.target taillightd.service

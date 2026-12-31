@@ -153,10 +153,19 @@ fn main() -> anyhow::Result<()> {
             Some((what, _)) if what == "block" => {
                 let config = Config::load(&path)?;
                 // Run again when nftables is reloaded (`taillightd-block.service`): the daemon,
-                // if it runs, keeps its rules itself (#43).
+                // if it runs, keeps its rules itself, and is asked to look at them again; before
+                // its device is up, which may be for long, nothing else of it would (#43).
                 if runs(std::path::Path::new(RUN_DIR)) {
-                    println!("taillightd runs and keeps its rules itself: nothing to do");
-                    return Ok(());
+                    let reloaded = block_on(control::reload(&config.socket))
+                        .context("asking the running taillightd to put its rules back")?;
+                    println!(
+                        "taillightd runs and keeps its rules itself; asked to look at them again: {}",
+                        reloaded.message
+                    );
+                    return match reloaded.followed {
+                        true => Ok(()),
+                        false => Err(anyhow::anyhow!("{}", reloaded.message)),
+                    };
                 }
                 let _only = only_instance(state_dir(&config), std::path::Path::new(RUN_DIR))?;
                 block_on(exit_node_block(&config))

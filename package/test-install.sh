@@ -118,9 +118,38 @@ fi
 grep -q 'use: "egress-2"' /etc/taillightd/taillightd.yaml
 sudo apt-get install -y "$DEB"
 grep -q 'use: "egress-2"' /etc/taillightd/taillightd.yaml
+# With a strict reverse-path check on the uplink, its gateway is routed by it, and refused in the
+# marks table (ADR 0002, 5).
+uplink=$(ip route show default | awk '{print $5; exit}')
+was_rp=$(sysctl -n "net.ipv4.conf.$uplink.rp_filter")
+was_all=$(sysctl -n net.ipv4.conf.all.rp_filter)
+sudo sysctl -q "net.ipv4.conf.$uplink.rp_filter=1" net.ipv4.conf.all.rp_filter=1
 sudo systemctl start taillightd-block.service
 exit_rule
+refused() { sudo nft list table inet taillightd_marks 2>/dev/null | grep -q "oifname \"$uplink\".*reject"; }
+refused
+# A reload or restart of nftables, which flushes the ruleset, runs the boot block again while
+# taillightd is stopped, and the refusal is back (#43).
+systemctl cat nftables.service >/dev/null 2>&1 || sudo apt-get install -y nftables
+sudo systemctl start nftables
+for how in reload restart; do
+    sudo systemctl "$how" nftables
+    if ! refused; then
+        echo "the refusal of the uplink's gateway was gone after an nftables $how" >&2
+        exit 1
+    fi
+done
 sudo systemctl start taillightd
+# While taillightd runs, the boot block leaves its rules to it and asks it to look at them again:
+# here it waits for a sign-in, and puts them back itself.
+since=$(date '+%Y-%m-%d %H:%M:%S')
+sudo systemctl reload nftables
+sudo journalctl -u taillightd-block --since "$since" --no-pager | grep "keeps its rules itself" >/dev/null
+if ! refused; then
+    echo "the refusal of the uplink's gateway was gone after an nftables reload while taillightd waits" >&2
+    exit 1
+fi
+sudo sysctl -q "net.ipv4.conf.$uplink.rp_filter=$was_rp" "net.ipv4.conf.all.rp_filter=$was_all"
 sudo taillightd status | grep egress-2 >/dev/null
 sudo apt-get purge -y taillightd
 if exit_rule; then

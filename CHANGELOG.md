@@ -8,7 +8,8 @@
   failed the same way while the machine went out directly. They are tried again after pauses that grow, and
   `status` says they are missing (`Marks`). (#43)
 - Under `block`, while taillightd is stopped: a reload or restart of nftables, which took the gateways' refusals
-  with it, now runs `taillightd-block.service` again, which puts them back. It does nothing while taillightd runs.
+  with it, now runs `taillightd-block.service` again, which puts them back. While taillightd runs, it asks it to
+  look at them again instead, which puts them back while it waits for a sign-in.
   (#43)
 - The spoofing drop of `100.64.0.0/10` from other interfaces no longer drops the default gateway of an uplink
   that is itself in that range, as behind a carrier-grade NAT: its own address is let past by that uplink, for its
