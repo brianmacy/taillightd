@@ -1673,7 +1673,7 @@ async fn serve(
         Some(result) = directions.join_next() => result.context("a packet direction")?,
         result = watch_uplink(config, device, daemon) => result.context("watching the uplink"),
         result = peer_api => result.context("the peer api"),
-        result = keep_rules(config, kept, &destinations, daemon) => result.context("keeping the firewall rules"),
+        result = keep_rules(config, kept, &destinations, daemon, exit_node.clone()) => result.context("keeping the firewall rules"),
         result = use_exit_node(config, device, daemon, exit_node) => result.context("using the exit node"),
         () = report => unreachable!(),
     }
@@ -1776,6 +1776,7 @@ async fn keep_rules(
     kept: (firewall::Rules, Option<String>),
     destinations: &tokio::sync::watch::Sender<Arc<firewall::Destinations>>,
     daemon: &Daemon,
+    mut exit_node: tokio::sync::watch::Receiver<config::ExitNode>,
 ) -> anyhow::Result<()> {
     use tokio::time::{Instant, sleep_until};
     let (mut rules, mut installed) = kept;
@@ -1818,11 +1819,20 @@ async fn keep_rules(
                 Some(watching) => watching.subnets().await,
                 None => host::lan_subnets(&config.tun.name).await,
             };
-            let unchanged = !due && lan.as_ref().is_ok_and(|lan| *lan == rules.lan);
+            // Whether an exit node is used, as a reload may change (#43).
+            let using = exit_node.borrow_and_update().uses();
+            let unchanged =
+                !due && rules.using == using && lan.as_ref().is_ok_and(|lan| *lan == rules.lan);
             let result = match &mut installed {
                 _ if unchanged => Ok(()),
-                Some(installed) => keep_round(&mut rules, installed, &passes, lan).await,
-                None => follow_networks(&mut rules, lan),
+                Some(installed) => match rules.follow_use(using, installed).await {
+                    Ok(()) => keep_round(&mut rules, installed, &passes, lan).await,
+                    Err(e) => Err(e),
+                },
+                None => {
+                    rules.using = using;
+                    follow_networks(&mut rules, lan)
+                }
             };
             destinations.send_if_modified(|now| {
                 let new = firewall::Destinations::of(&rules);
@@ -1894,6 +1904,7 @@ async fn keep_rules(
         };
         tokio::select! {
             _ = slow.tick(), if legacy => due = true,
+            Ok(()) = exit_node.changed() => due = true,
             _ = blind.tick(), if unmonitored || unsubscribed => due = true,
             () = retried => {}
             seen = ruleset_changed => {
@@ -2601,7 +2612,7 @@ while True:
             );
         };
         tokio::select! {
-            result = keep_rules(&config, kept, &destinations, &daemon) => panic!("keep_rules ended: {result:?}"),
+            result = keep_rules(&config, kept, &destinations, &daemon, tokio::sync::watch::channel(config.exit_node.clone()).1) => panic!("keep_rules ended: {result:?}"),
             () = checks => {}
         }
         firewall::remove().await.unwrap();
@@ -2711,7 +2722,7 @@ while True:
             }
         };
         tokio::select! {
-            result = keep_rules(&config, kept, &destinations, &daemon) => panic!("keep_rules ended: {result:?}"),
+            result = keep_rules(&config, kept, &destinations, &daemon, tokio::sync::watch::channel(config.exit_node.clone()).1) => panic!("keep_rules ended: {result:?}"),
             () = checks => {}
         }
         firewall::remove().await.unwrap();
@@ -2797,7 +2808,84 @@ while True:
             eprintln!("the table came back after {:?}", start.elapsed());
         };
         tokio::select! {
-            result = keep_rules(&config, kept, &destinations, &daemon) => panic!("keep_rules ended: {result:?}"),
+            result = keep_rules(&config, kept, &destinations, &daemon, tokio::sync::watch::channel(config.exit_node.clone()).1) => panic!("keep_rules ended: {result:?}"),
+            () = checks => {}
+        }
+        firewall::remove().await.unwrap();
+        pass::remove().await.unwrap();
+    }
+
+    /// The firewall's rules for using an exit node follow a reload that starts or stops using one,
+    /// and so does the forwarding path's own drop (#43).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root and nftables, and adds a namespace"]
+    fn the_firewall_follows_a_reload_of_the_exit_node() {
+        crate::testing::in_own_namespace("tests::firewall_follows_in_this_namespace");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "run by the_firewall_follows_a_reload_of_the_exit_node, in a namespace of its own"]
+    async fn firewall_follows_in_this_namespace() {
+        if !crate::testing::own_process() {
+            return;
+        }
+        let table = || {
+            let out = std::process::Command::new("nft")
+                .args(["list", "table", "inet", "taillightd"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let example = include_str!("../config/taillightd.example.yaml");
+        let config = Config::parse(&example.replace("  offer: true", "  offer: false")).unwrap();
+        assert!(!config.exit_node.uses());
+        let kept = set_up_firewall(
+            &config,
+            "100.64.0.9".parse().unwrap(),
+            "fd7a:115c:a1e0::9".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let (destinations, mut told) =
+            tokio::sync::watch::channel(Arc::new(firewall::Destinations::of(&kept.0)));
+        let daemon = Daemon::new(&config, "egress-1".into());
+        let (exit_node, followed) = tokio::sync::watch::channel(config.exit_node.clone());
+        let using = "@offered_v4 drop";
+        let checks = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(!table().contains(using), "{}", table());
+            // To one only allowed what it offers.
+            let to_the_internet: &[u8] = &[
+                0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 100, 64, 0, 7, 192, 0, 2, 9,
+            ];
+            assert!(told.borrow_and_update().allows(to_the_internet));
+            for (uses, there) in [(true, true), (false, false)] {
+                let mut next = config.exit_node.clone();
+                if uses {
+                    next.use_nodes = vec!["egress-2".into()];
+                }
+                assert_eq!(next.uses(), uses);
+                exit_node.send_replace(next);
+                let start = std::time::Instant::now();
+                while table().contains(using) != there {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(3),
+                        "using {uses}: {}",
+                        table()
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                tokio::time::timeout(Duration::from_secs(3), told.changed())
+                    .await
+                    .expect("the forwarding path told")
+                    .unwrap();
+                assert_eq!(told.borrow_and_update().allows(to_the_internet), !uses);
+            }
+        };
+        tokio::select! {
+            result = keep_rules(&config, kept, &destinations, &daemon, followed) => panic!("keep_rules ended: {result:?}"),
             () = checks => {}
         }
         firewall::remove().await.unwrap();

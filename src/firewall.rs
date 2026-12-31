@@ -229,6 +229,22 @@ impl Rules {
         }
     }
 
+    /// The table for using an exit node or not, `using`, installed if that changed, as a reload
+    /// may change it (#43). `installed` is updated.
+    pub async fn follow_use(&mut self, using: bool, installed: &mut String) -> anyhow::Result<()> {
+        if self.using == using {
+            return Ok(());
+        }
+        let new = Self {
+            using,
+            ..self.clone()
+        };
+        *installed = new.apply().await?;
+        tracing::info!(using, "the firewall rules follow the exit node's settings");
+        *self = new;
+        Ok(())
+    }
+
     /// Puts the table back if something else took it away or changed it, as a reload of the
     /// nftables service does with `flush ruleset`. `installed` is what `apply` returned; it is
     /// updated. Returns whether the table had to be put back.
