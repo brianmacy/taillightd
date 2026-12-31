@@ -18,6 +18,8 @@
   ends the daemon as if its nftables table were lost. (#43)
 - The firewall's rules for using an exit node follow a reload that starts or stops using one. Before, a node
   that started without one dropped its containers' connections into the tunnel after `exit-node use`. (#43)
+- SSH: logins that wait for their `check` hold at most 16 of the 64 places, 2 per device, so that devices whose
+  logins wait can't keep allowed ones out for the check's 10 minutes. One more is let go at once. (#43)
 
 ## 0.3.2 (2026-12-30)
 

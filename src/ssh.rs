@@ -46,6 +46,11 @@ const HOST_KEY: &str = "ssh_host_ed25519_key";
 const CONNECTIONS: usize = 64;
 /// Connections at once from one device, so that one can't keep the others out.
 const PER_PEER: usize = 8;
+/// Of `CONNECTIONS`, those whose login waits for its check, which may take `CHECK`: so that
+/// devices whose logins wait can't keep the allowed ones out (#43).
+const CHECKING: usize = 16;
+/// Of those, from one device.
+const CHECKING_PER_PEER: usize = 2;
 /// Sessions at once in one connection, OpenSSH's `MaxSessions`.
 const SESSIONS: usize = 10;
 /// Forwarded connections at once in one connection, both ways.
@@ -195,7 +200,6 @@ async fn listen(address: SocketAddr) -> TcpListener {
 
 /// Connections counted by the address they come from and by the device that has it, over both
 /// listeners, so that no device takes all the places.
-#[derive(Default)]
 struct Counts {
     /// Taken before the daemon is asked which device it is, so that while it is slow to answer no
     /// address holds more than a few places for nothing.
@@ -203,6 +207,21 @@ struct Counts {
     /// Over both of a device's addresses. Apart from `addresses`, as the daemon names a device by
     /// its IPv4 address, which would count its connections from there twice.
     devices: Arc<Peers>,
+    /// The logins that wait for their check, by device, or by address where the daemon can't
+    /// place it, and in all.
+    checking: Arc<Peers>,
+    checks: Arc<Semaphore>,
+}
+
+impl Default for Counts {
+    fn default() -> Self {
+        Self {
+            addresses: Arc::default(),
+            devices: Arc::default(),
+            checking: Arc::default(),
+            checks: Arc::new(Semaphore::new(CHECKING)),
+        }
+    }
 }
 
 async fn accept(
@@ -231,7 +250,8 @@ async fn accept(
         tokio::spawn(async move {
             // A device's addresses are counted together too; one the daemon can't place, by its
             // address alone.
-            let device_place = match control::device(&settings.socket, peer.ip()).await {
+            let device = control::device(&settings.socket, peer.ip()).await;
+            let device_place = match device {
                 Some(device) => match counts.devices.enter(device, PER_PEER) {
                     Some(place) => Some(place),
                     None => {
@@ -241,7 +261,8 @@ async fn accept(
                 },
                 None => None,
             };
-            if let Err(e) = connection(conn, peer, settings, server).await {
+            let who = device.unwrap_or(peer.ip());
+            if let Err(e) = connection(conn, peer, settings, server, &counts, who).await {
                 tracing::debug!(%peer, error = format!("{e:#}"), "an SSH connection ended");
             }
             drop((place, address_place, device_place));
@@ -254,6 +275,8 @@ async fn connection(
     peer: SocketAddr,
     settings: Arc<Settings>,
     server: Arc<russh::server::Config>,
+    counts: &Counts,
+    who: IpAddr,
 ) -> anyhow::Result<()> {
     let (login, mut told) = watch::channel(None);
     let (started, mut sessions) = watch::channel(false);
@@ -282,6 +305,18 @@ async fn connection(
             result.context("the client did not log in and start a session in time")?.ok();
         }
     }
+    // A login that waits for its check holds one of fewer places meanwhile, or ends now.
+    let waiting = matches!(&*told.borrow(), Some(Login::Waiting(_)));
+    let checking = match waiting {
+        true => match (
+            counts.checks.clone().try_acquire_owned(),
+            counts.checking.enter(who, CHECKING_PER_PEER),
+        ) {
+            (Ok(all), Some(own)) => Some((all, own)),
+            _ => bail!("too many logins wait for their check"),
+        },
+        false => None,
+    };
     // It keeps its place while its login is allowed: a check is done by `deadline`, and a login
     // refused, at first or later, ends the connection, not only its sessions.
     let refused = async {
@@ -291,6 +326,7 @@ async fn connection(
             Err(_) => return "the login was not allowed in time",
             Ok(decided) => decided.is_err(),
         };
+        drop(checking);
         let refused = |login: &Option<Login>| matches!(login, Some(Login::Refused(_)));
         if ended || told.wait_for(refused).await.is_err() {
             // The connection has ended.
@@ -1465,6 +1501,30 @@ mod tests {
         assert!(
             gone(&allowed, LAST_WORDS + Duration::from_secs(2)).await,
             "a revoked login keeps its place"
+        );
+    }
+
+    /// Only a few logins that wait for their check hold places, from one device and in all; an
+    /// allowed one still gets in (#43).
+    #[tokio::test]
+    async fn logins_that_wait_for_their_check_hold_few_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let login = Duration::from_secs(2);
+        let (at, _allow) = serving_on(dir.path(), login, &["127.0.0.1:0"]).await;
+        let mut waiting = Vec::new();
+        for _ in 0..CHECKING_PER_PEER {
+            waiting.push(logged_in(at[0], "waits").await);
+        }
+        let (one_more, _channel) = logged_in(at[0], "waits").await;
+        assert!(
+            gone(&one_more, Duration::from_secs(1)).await,
+            "one more login that waits for its check kept a place"
+        );
+        assert!(waiting.iter().all(|(client, _)| !client.is_closed()));
+        let (allowed, _channel) = logged_in(at[0], "root").await;
+        assert!(
+            !gone(&allowed, Duration::from_secs(1)).await,
+            "an allowed login was let go"
         );
     }
 
