@@ -280,6 +280,14 @@ fn comparable(listing: &str) -> String {
             skipping = true;
         }
         if !skipping {
+            // nftables 1.1 writes the number of elements after the size, as `size 4096\t# count 1`
+            // (#44): the size is kept, the count left out.
+            let line = match in_counting_set && words.starts_with("size ") {
+                true => line
+                    .split_once('#')
+                    .map_or(line, |(size, _)| size.trim_end()),
+                false => line,
+            };
             kept.push_str(line);
             kept.push('\n');
         }
@@ -1188,6 +1196,21 @@ mod tests {
         assert_ne!(comparable(&other), comparable(installed));
         let redefined = counting.replacen("size 4096", "size 64", 1);
         assert_ne!(comparable(&redefined), comparable(installed));
+        // nftables 1.1.6 counts the elements on the size line, as in #44's listing.
+        let counted = counting.replace("\t\tsize 4096\n", "\t\tsize 4096\t# count 1\n");
+        assert_eq!(counted.matches("# count 1").count(), 2);
+        assert_eq!(comparable(&counted), comparable(installed));
+        let resized = counted.replacen("size 4096\t# count 1", "size 64\t# count 1", 1);
+        assert_ne!(comparable(&resized), comparable(installed));
+        // Only the counting sets' sizes: another set's comment still counts.
+        let other_counted = installed.replace(
+            "\t\ttype ipv4_addr\n\t\telements",
+            "\t\ttype ipv4_addr\n\t\tsize 8\t# count 1\n\t\telements",
+        );
+        assert_ne!(
+            comparable(&other_counted),
+            comparable(&other_counted.replace("\t# count 1", ""))
+        );
         let no_rule = counting.replace("\t\tdrop\n", "");
         assert_ne!(comparable(&no_rule), comparable(installed));
     }
