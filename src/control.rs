@@ -528,10 +528,58 @@ pub struct Peer {
 /// The file in the runtime folder that keeps `taillightd down`'s hold over a crash (#45).
 pub const HOLD_FILE: &str = "held-down";
 /// A hold file older than this was left by a daemon that ended long before this one started: this
-/// is not a restart after a crash, which comes within seconds, but a start that the owner asked
-/// for while no daemon ran, which a hold doesn't outlast (#43). A daemon that holds keeps its file
-/// younger.
-const HOLD_FRESH: Duration = Duration::from_secs(60);
+/// is not a restart after a crash, which comes within seconds, or a few minutes with a slow core
+/// dump, but a start that the owner asked for while no daemon ran, which a hold doesn't outlast
+/// (#43, #49). A daemon that holds keeps its file younger.
+const HOLD_FRESH: Duration = Duration::from_secs(300);
+
+/// What a hold file says of when it was written: the boot, and the seconds since it as
+/// `/proc/uptime` counts them (`CLOCK_BOOTTIME`), which a step of the wall clock doesn't change
+/// (#49). Nothing where they can't be read.
+fn hold_stamp() -> String {
+    match (boot_id(), uptime()) {
+        (Some(boot), Some(up)) => format!("boot {boot} uptime {}\n", up.as_secs()),
+        _ => String::new(),
+    }
+}
+
+/// What a hold file holds: what it is, and when it was written.
+fn hold_content() -> String {
+    format!("held down by `taillightd down`\n{}", hold_stamp())
+}
+
+fn boot_id() -> Option<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(id.trim().to_owned()).filter(|id| !id.is_empty() && !id.contains(char::is_whitespace))
+}
+
+fn uptime() -> Option<Duration> {
+    let up = std::fs::read_to_string("/proc/uptime").ok()?;
+    let secs: f64 = up.split_whitespace().next()?.parse().ok()?;
+    Some(Duration::from_secs_f64(secs))
+}
+
+/// How old a hold file is, by its stamp (`content`) in this boot: as old as can be from another
+/// boot. Without a stamp, or where this boot's can't be read, by `modified`, the file's time.
+fn hold_age(
+    content: &str,
+    boot: Option<&str>,
+    up: Option<Duration>,
+    modified: Option<Duration>,
+) -> Option<Duration> {
+    let stamp = content.lines().find_map(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words[..] {
+            ["boot", boot, "uptime", secs] => Some((boot, secs.parse::<u64>().ok()?)),
+            _ => None,
+        }
+    });
+    match (stamp, boot, up) {
+        (Some((then, _)), Some(now), _) if then != now => Some(Duration::MAX),
+        (Some((_, secs)), Some(_), Some(up)) => Some(up.saturating_sub(Duration::from_secs(secs))),
+        _ => modified,
+    }
+}
 
 /// What the daemon knows of itself, for the status.
 pub struct Daemon {
@@ -659,12 +707,14 @@ impl Daemon {
     /// starts again after a crash holds back the routes too (#45). Read here, before anything
     /// offers a route: a file that is there holds them back, also if it can't be read.
     pub fn keeping_hold_in(mut self, file: PathBuf) -> Self {
-        let age = || {
+        let age = |content: &[u8]| {
             let modified = std::fs::metadata(&file).and_then(|meta| meta.modified());
-            modified.ok().and_then(|at| at.elapsed().ok())
+            let modified = modified.ok().and_then(|at| at.elapsed().ok());
+            let content = String::from_utf8_lossy(content);
+            hold_age(&content, boot_id().as_deref(), uptime(), modified)
         };
         match std::fs::read(&file) {
-            Ok(_) if age().is_some_and(|age| age > HOLD_FRESH) => {
+            Ok(content) if age(&content).is_some_and(|age| age > HOLD_FRESH) => {
                 tracing::info!(
                     file = %file.display(),
                     "`taillightd down`'s hold was left by a daemon that ended long before this start, which is not a restart after a crash: offering again"
@@ -711,10 +761,8 @@ impl Daemon {
     fn freshen_hold(&self) {
         if let Some(file) = &self.hold_file
             && *self.held.borrow()
-            && let Err(e) = std::fs::File::options()
-                .write(true)
-                .open(file)
-                .and_then(|open| open.set_modified(SystemTime::now()))
+            && file.exists()
+            && let Err(e) = std::fs::write(file, hold_content())
             && e.kind() != ErrorKind::NotFound
         {
             tracing::debug!(file = %file.display(), error = %e, "keeping `taillightd down`'s hold fresh");
@@ -737,7 +785,7 @@ impl Daemon {
             return;
         };
         let problem = match down {
-            true => std::fs::write(file, "held down by `taillightd down`\n").err().map(|e| {
+            true => std::fs::write(file, hold_content()).err().map(|e| {
                 format!(
                     "the hold couldn't be written to {} ({e}), so it lasts only while the daemon runs",
                     file.display()
@@ -1550,6 +1598,35 @@ mod tests {
         assert!(age() >= HOLD_FRESH / 2);
         daemon.freshen_hold();
         assert!(age() < HOLD_FRESH / 4, "{:?}", age());
+    }
+
+    /// A hold's age is told by its stamp, in this boot's uptime, not by the wall clock, which may
+    /// step; from another boot it is as old as can be; without a stamp, by the file's time (#49).
+    #[test]
+    fn a_hold_is_aged_by_its_stamp() {
+        let up = Some(Duration::from_secs(1000));
+        let stamped = "held down by `taillightd down`\nboot b-1 uptime 900\n";
+        let mtime = Some(Duration::from_secs(86_400));
+        assert_eq!(
+            hold_age(stamped, Some("b-1"), up, mtime),
+            Some(Duration::from_secs(100))
+        );
+        assert_eq!(
+            hold_age(stamped, Some("b-2"), up, mtime),
+            Some(Duration::MAX)
+        );
+        assert_eq!(hold_age(stamped, None, up, mtime), mtime);
+        assert_eq!(
+            hold_age("held down by `taillightd down`\n", Some("b-1"), up, mtime),
+            mtime
+        );
+        // Written at this host's uptime now: fresh, whatever the file's time says.
+        if let (Some(boot), Some(_)) = (boot_id(), uptime()) {
+            let content = hold_content();
+            assert!(content.contains(&boot));
+            let age = hold_age(&content, Some(&boot), uptime(), mtime).unwrap();
+            assert!(age < Duration::from_secs(5), "{age:?}");
+        }
     }
 
     /// A hold that can't be written says so, and holds back the routes all the same (#45).

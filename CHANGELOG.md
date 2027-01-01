@@ -22,6 +22,9 @@
 - DNS for exit node clients: each query to a resolver over UDP gets an ID of its own, and an answer counts only
   with that ID and the same question. Clients of DNS over HTTPS send ID 0, so one who could send as the resolver
   had only its port to guess. (#49)
+- `taillightd down`'s hold over a crash is now aged by the machine's uptime and boot, not by the file's time,
+  and lasts 5 minutes instead of one before a start counts as one with no daemon running: a step of the clock
+  or a slow core dump no longer ends it. (#49)
 
 ## 0.3.4 (2026-12-31)
 

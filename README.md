@@ -47,7 +47,8 @@ tailnet. What it does:
   has been told, within 6 s, and the status they print says what it was told. `down` outlasts a crash of the
   daemon, which the service starts again: it is kept in `/run/taillightd/held-down`, read before anything is
   offered. A restart or stop that you ask for, and a reboot, end it, so the routes are offered again; so does a
-  start more than a minute after the last daemon ended, as a restart while none runs. If that
+  start more than 5 minutes after the last daemon ended, as a restart while none runs, counted in the
+  machine's uptime since the hold was last written (a step of the clock or a slow core dump doesn't end it). If that
   file can't be written, `down` warns that the hold lasts only while the daemon runs, and `status` says so
   (`Hold`); a file there that can't be read holds the routes back too. All of these need root, as `status` does.
 - A second `taillightd run` refuses to start
