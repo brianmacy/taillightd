@@ -54,6 +54,10 @@ exit_node:
   # from the host's own networks get no answers while the marks are missing, so an admin's SSH
   # from there is locked out until nftables works.
   # block_without_marks: false
+  # While using an exit node, the links whose new connections the host forwards into the tunnel
+  # as this node: containers' and VMs' bridges. Left out, every link without a default route;
+  # never an uplink then, where a neighbour could send through this host.
+  # forward_from: [docker0, virbr0]
   # The routing table for the default routes, as Go's.
   # table: 52
   # With systemd-resolved, the machine's names are looked up with these, through the exit node,

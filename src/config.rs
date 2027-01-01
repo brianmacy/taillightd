@@ -75,6 +75,10 @@ pub struct ExitNode {
     /// marks can't be installed, at the cost of no answers to connections from other interfaces,
     /// an admin's SSH among them (#43). Off: it goes out directly then.
     pub block_without_marks: bool,
+    /// While using an exit node, the links whose new connections the host forwards into the
+    /// tunnel: containers' and VMs' bridges. Left out, those that carry no default route; never
+    /// an uplink then, where a neighbour could send through this host as the node (#47).
+    pub forward_from: Option<Vec<String>>,
     /// The routing table for the default routes, Go's 52.
     pub table: u32,
     /// With `firewall: external`: the host's firewall marks connections as ADR 0002 says.
@@ -95,6 +99,7 @@ impl Default for ExitNode {
             allow_lan: false,
             when_gone: WhenGone::Block,
             block_without_marks: false,
+            forward_from: None,
             table: 52,
             external_marks: false,
             resolvers: QUAD9
@@ -189,6 +194,8 @@ struct ExitNodeTable {
     #[serde(default)]
     block_without_marks: bool,
     #[serde(default)]
+    forward_from: Option<Vec<String>>,
+    #[serde(default)]
     table: Option<u32>,
     #[serde(default)]
     external_marks: bool,
@@ -228,6 +235,7 @@ impl ExitNode {
                     allow_lan: table.allow_lan,
                     when_gone: table.when_gone,
                     block_without_marks: table.block_without_marks,
+                    forward_from: table.forward_from,
                     table: table.table.unwrap_or(52),
                     external_marks: table.external_marks,
                     resolvers: table.resolvers.unwrap_or_else(|| Self::default().resolvers),
@@ -630,6 +638,14 @@ impl Config {
         }
         if let Err(why) = taillight_exitnodes::validate(&exit_node.use_nodes) {
             bail!("exit_node.use: {why}");
+        }
+        if let Some(link) = exit_node
+            .forward_from
+            .iter()
+            .flatten()
+            .find(|link| !crate::firewall::plain_link(link))
+        {
+            bail!("exit_node.forward_from: {link:?} is not a link's name");
         }
         // 0 is none, 253 to 255 are the kernel's default, main and local tables.
         if exit_node.table == 0 || (253..=255).contains(&exit_node.table) {

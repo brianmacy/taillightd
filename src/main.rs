@@ -1904,7 +1904,15 @@ async fn serve(
     // The tailnet's addresses, which the firewall keeps a gateway from having (#43).
     let (tailnet_v4_now, tailnet_v4) = tokio::sync::watch::channel(tailnet_v4_of(device).await?);
     let (tun, kept, peer_api) = loop {
-        match set_up_forwarding(config, v4, v6, tailnet_v4.borrow().clone()).await {
+        match set_up_forwarding(
+            config,
+            v4,
+            v6,
+            tailnet_v4.borrow().clone(),
+            *daemon.held_down().borrow(),
+        )
+        .await
+        {
             Ok((tun, rules)) => match start_peer_api(config, device, daemon, v4, v6).await {
                 Ok(peer_api) => break (tun, rules, peer_api),
                 Err(e) => {
@@ -2063,13 +2071,17 @@ async fn set_up_forwarding(
     v4: std::net::Ipv4Addr,
     v6: std::net::Ipv6Addr,
     tailnet_v4: std::collections::BTreeSet<std::net::Ipv4Addr>,
+    held: bool,
 ) -> anyhow::Result<(Vec<Arc<tun::Tun>>, (firewall::Rules, Option<String>))> {
     let tun = tun::Tun::open_queues(&config.tun.name, config.tun.offload, config.tun.queues())?
         .into_iter()
         .map(Arc::new)
         .collect();
     host::configure(&config.tun.name, config.tun.mtu, v4, v6).await?;
-    Ok((tun, set_up_firewall(config, v4, v6, tailnet_v4).await?))
+    Ok((
+        tun,
+        set_up_firewall(config, v4, v6, tailnet_v4, held).await?,
+    ))
 }
 
 /// Installs the rules, or with `firewall: external` only checks that the host forwards. Returns the
@@ -2080,6 +2092,7 @@ async fn set_up_firewall(
     v4: std::net::Ipv4Addr,
     v6: std::net::Ipv6Addr,
     tailnet_v4: std::collections::BTreeSet<std::net::Ipv4Addr>,
+    held: bool,
 ) -> anyhow::Result<(firewall::Rules, Option<String>)> {
     let rules = firewall::Rules {
         tun: config.tun.name.clone(),
@@ -2090,9 +2103,13 @@ async fn set_up_firewall(
         clamp_mss: config.clamp_mss,
         ssh_port: config.ssh.as_ref().map(|ssh| ssh.port),
         using: config.exit_node.uses(),
+        exit: config.exit_node.offer && !held,
+        local_links: Vec::new(),
+        forward_from: config.exit_node.forward_from.clone(),
         cgnat_gateways: firewall::cgnat_gateways(&config.tun.name, &tailnet_v4),
         tailnet_v4,
-    };
+    }
+    .following(&config.exit_node, held);
     if config.firewall == config::Firewall::External {
         let off = host::forwarding_off();
         if !off.is_empty() {
@@ -2115,8 +2132,12 @@ async fn set_up_firewall(
     // After the table, which loads conntrack.
     warn_without_loose_pickup();
     passes(config).apply().await?;
-    // Last, so that the host never forwards for the tailnet without the rules.
-    host::enable_forwarding()?;
+    // Last, so that the host never forwards for the tailnet without the rules. Only where the
+    // node offers something: a host that only uses an exit node, or only takes SSH, forwards as
+    // whoever set it up wants (#47), and what was on stays on.
+    if config.exit_node.offer || !config.advertise_routes.is_empty() {
+        host::enable_forwarding()?;
+    }
     Ok((rules, Some(installed)))
 }
 
@@ -2164,6 +2185,7 @@ async fn keep_rules(
     use tokio::time::{Instant, sleep_until};
     let (mut rules, mut installed) = kept;
     let own = installed.is_some();
+    let mut held = daemon.held_down();
     let passes = passes(config);
     let settle = config.changes.settle();
     let check = config.changes.check();
@@ -2202,22 +2224,25 @@ async fn keep_rules(
                 Some(watching) => watching.subnets().await,
                 None => host::lan_subnets(&config.tun.name).await,
             };
-            // Whether an exit node is used, as a reload may change (#43).
-            let using = exit_node.borrow_and_update().uses();
+            // Whether an exit node is used or offered, as a reload or `taillightd down` may
+            // change (#43, #49), and the links forwarded from into the tunnel (#47).
+            let settings = exit_node.borrow_and_update().clone();
+            let held_now = *held.borrow_and_update();
+            let wanted = rules.following(&settings, held_now);
             // A carrier-grade NAT uplink's gateway comes with its address, so it is looked at when
             // the networks are (#43).
             let unchanged = !due
-                && rules.using == using
+                && wanted == rules
                 && lan.as_ref().is_ok_and(|lan| *lan == rules.lan)
                 && firewall::cgnat_gateways(&rules.tun, &rules.tailnet_v4) == rules.cgnat_gateways;
             let result = match &mut installed {
                 _ if unchanged => Ok(()),
-                Some(installed) => match rules.follow_use(using, installed).await {
+                Some(installed) => match rules.follow_exit(&settings, held_now, installed).await {
                     Ok(()) => keep_round(&mut rules, installed, &passes, lan).await,
                     Err(e) => Err(e),
                 },
                 None => {
-                    rules.using = using;
+                    rules = wanted;
                     follow_networks(&mut rules, lan)
                 }
             };
@@ -2292,6 +2317,8 @@ async fn keep_rules(
         tokio::select! {
             _ = slow.tick(), if legacy => due = true,
             Ok(()) = exit_node.changed() => due = true,
+            // Held down, the node forwards no more than while it offers no exit node (#49).
+            Ok(()) = held.changed() => due = true,
             // A gateway with a node's address of the tailnet isn't let past (#43).
             Ok(()) = tailnet_v4.changed() => {
                 rules.tailnet_v4 = tailnet_v4.borrow_and_update().clone();
@@ -3272,6 +3299,7 @@ while True:
             "100.64.0.9".parse().unwrap(),
             "fd7a:115c:a1e0::9".parse().unwrap(),
             Default::default(),
+            false,
         )
         .await
         .unwrap();
@@ -3391,6 +3419,7 @@ while True:
             "100.64.0.9".parse().unwrap(),
             "fd7a:115c:a1e0::9".parse().unwrap(),
             Default::default(),
+            false,
         )
         .await
         .unwrap();
@@ -3498,6 +3527,7 @@ while True:
             "100.64.0.9".parse().unwrap(),
             "fd7a:115c:a1e0::9".parse().unwrap(),
             Default::default(),
+            false,
         )
         .await
         .unwrap();
@@ -3563,6 +3593,7 @@ while True:
             "100.64.0.9".parse().unwrap(),
             "fd7a:115c:a1e0::9".parse().unwrap(),
             Default::default(),
+            false,
         )
         .await
         .unwrap();
@@ -3725,7 +3756,7 @@ while True:
         // Forwarding off: refused, and nothing changed.
         forwarding(false);
         let before = host_state();
-        let error = set_up_firewall(&external, v4, v6, Default::default())
+        let error = set_up_firewall(&external, v4, v6, Default::default(), false)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("ip_forward"), "{error:#}");
@@ -3734,7 +3765,7 @@ while True:
         forwarding(true);
         let before = host_state();
         assert!(
-            set_up_firewall(&external, v4, v6, Default::default())
+            set_up_firewall(&external, v4, v6, Default::default(), false)
                 .await
                 .unwrap()
                 .1
@@ -3743,7 +3774,7 @@ while True:
         assert_eq!(host_state(), before);
         // Where it is ours, it changes them.
         assert!(
-            set_up_firewall(&own, v4, v6, Default::default())
+            set_up_firewall(&own, v4, v6, Default::default(), false)
                 .await
                 .unwrap()
                 .1
@@ -3764,7 +3795,7 @@ while True:
         let path = std::env::var("PATH").unwrap();
         // SAFETY: this test runs alone in its process, and nothing else uses the environment now.
         unsafe { std::env::set_var("PATH", format!("{}:{path}", dir.display())) };
-        let failed = set_up_firewall(&own, v4, v6, Default::default()).await;
+        let failed = set_up_firewall(&own, v4, v6, Default::default(), false).await;
         // SAFETY: as above.
         unsafe { std::env::set_var("PATH", path) };
         assert!(failed.is_err());

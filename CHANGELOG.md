@@ -8,6 +8,15 @@
   decided: a device that an SSH rule accepts, or whose check was pending, could make the service run out of
   memory. Now only names that some rule could let through are kept, each value up to 8 KiB, and no more than
   1000 variables and 256 KiB per connection over all its sessions; the rest are refused. (#48)
+- Using an exit node: what the host forwards goes into the tunnel as the node only from its own links, those
+  without a default route, as containers' and VMs' bridges; from an uplink, nothing. A neighbour on the same
+  Wi-Fi or LAN could send through the host into the tailnet and the internet as the node, all the way with
+  `allow_lan`. `exit_node.forward_from` names the links instead, and the log says which it forwards from.
+  taillightd now turns forwarding on only where the node offers an exit node or subnets; a machine that only
+  uses one keeps it as its owner or Docker set it. (#47)
+- A node that offers no exit node (`offer: false`), or that `taillightd down` holds back, forwarded what the
+  tailnet's rules let a client send it to the internet too. Now, in its table and in the forwarding path, only
+  the node itself and the subnets it offers are reached. (#49)
 
 ## 0.3.4 (2026-12-31)
 

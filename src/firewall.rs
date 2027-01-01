@@ -58,6 +58,16 @@ pub struct Rules {
     /// (containers, VMs) goes out through the tunnel as the node's address, and connections that
     /// come in on another interface are answered past the tunnel.
     pub using: bool,
+    /// Whether the node offers itself as an exit node now: the settings say so, and `taillightd
+    /// down` doesn't hold it back. Otherwise the tunnel reaches only the node and the subnets it
+    /// offers, as while using one (#49).
+    pub exit: bool,
+    /// While using an exit node, the links whose new connections the host may forward into the
+    /// tunnel: containers' and VMs' bridges, not the uplinks, where a neighbour could send
+    /// through this host as the node (#47). `exit_node.forward_from`, or [`local_links`].
+    pub local_links: Vec<String>,
+    /// `exit_node.forward_from`: `None` for [`local_links`].
+    pub forward_from: Option<Vec<String>>,
     /// The default gateways of the host's uplinks that are in the tailnet's range, as on a
     /// carrier-grade NAT uplink: each is let past the spoofing drop by its own uplink, for its
     /// DHCP and ICMP (#43). Everything else from that range on another interface stays dropped.
@@ -122,6 +132,98 @@ pub fn cgnat_gateways(
         .unwrap_or_default()
 }
 
+/// The links whose new connections a host that uses an exit node forwards into the tunnel, when
+/// the settings name none (#47): those that carry no default route, IPv4 or IPv6, in the main
+/// table, as a container's or a VM's bridge doesn't, and an uplink, where a neighbour could route
+/// through this host, does. Not `tun`, loopback or the exit node's drop link.
+pub fn local_links(tun: &str) -> Vec<String> {
+    let names: Vec<String> = std::fs::read_dir("/sys/class/net")
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+    local_links_in(
+        &names,
+        &read("/proc/net/route"),
+        &read("/proc/net/ipv6_route"),
+        tun,
+    )
+}
+
+/// [`local_links`] of the links' `names`, and the main table's routes as `/proc/net/route` and
+/// `/proc/net/ipv6_route` list them.
+pub fn local_links_in(
+    names: &[String],
+    routes_v4: &str,
+    routes_v6: &str,
+    tun: &str,
+) -> Vec<String> {
+    let mut uplinks: Vec<&str> = routes_v4
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            // Iface, Destination, Gateway, Flags, RefCnt, Use, Metric, Mask: a default route has
+            // a destination and a mask of 0.
+            (words.len() > 7 && words[1] == "00000000" && words[7] == "00000000")
+                .then_some(words[0])
+        })
+        .collect();
+    uplinks.extend(routes_v6.lines().filter_map(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        // Destination, its prefix length, ..., the device last; `lo`'s unreachable defaults aside.
+        (words.len() >= 10 && words[0].bytes().all(|b| b == b'0') && words[1] == "00")
+            .then(|| words[9])
+            .filter(|dev| *dev != "lo")
+    }));
+    let mut links: Vec<String> = names
+        .iter()
+        .filter(|name| {
+            let name = name.as_str();
+            name != tun
+                && name != "lo"
+                && name != crate::exit_use::DROP_LINK
+                && !uplinks.contains(&name)
+                && plain_link(name)
+        })
+        .cloned()
+        .collect();
+    links.sort();
+    links
+}
+
+/// Whether `name` can be a link's name in the table as it is: Linux allows nearly any bytes, the
+/// table's quotes would not.
+pub fn plain_link(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() < 16
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.@:+".contains(&b))
+}
+
+/// Says which links the host forwards from into the tunnel, once for each change.
+fn tell_links(using: bool, links: &[String]) {
+    if !using {
+        return;
+    }
+    if links.is_empty() {
+        tracing::info!(
+            "using an exit node: nothing the host forwards goes into the tunnel, as no link but the \
+             uplinks is there (exit_node.forward_from names them)"
+        );
+    } else {
+        tracing::info!(
+            ?links,
+            "using an exit node: what the host forwards from these links goes into the tunnel as \
+             this node; from the uplinks, nothing (exit_node.forward_from names them)"
+        );
+    }
+}
+
 impl Rules {
     /// The ruleset for `nft -f`: one transaction that replaces our table.
     pub fn ruleset(&self) -> String {
@@ -178,6 +280,30 @@ impl Rules {
         // Using an exit node: the tunnel leads nowhere but to the node and what it offers, the host's
         // forwarded traffic may go into it as the node's address (but not to the tailnet, which
         // it would reach as this node). The connection marks of ADR 0002, 4 are `exit_use`'s.
+        // From the host's own links only, not from a neighbour on an uplink (#47).
+        let from_links = if self.local_links.is_empty() {
+            String::new()
+        } else {
+            let links = self
+                .local_links
+                .iter()
+                .map(|link| format!("\"{link}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "\t\tiifname {{ {links} }} oifname \"{tun}\" ip daddr != {TAILNET_V4} ct state new accept\n\
+                 \t\tiifname {{ {links} }} oifname \"{tun}\" ip6 daddr != {TAILNET_V6} ct state new accept\n"
+            )
+        };
+        // Offering no exit node, the tunnel reaches only the node and the subnets it offers (#49).
+        let only_offered = if !self.using && !self.exit {
+            format!(
+                "\t\tiifname \"{tun}\" ip daddr != @offered_v4 drop\n\
+                 \t\tiifname \"{tun}\" ip6 daddr != @offered_v6 drop\n"
+            )
+        } else {
+            String::new()
+        };
         let (using_forward, using_masquerade) = if self.using {
             (
                 // Replies to what the host forwarded come back to its own address, which conntrack
@@ -186,8 +312,7 @@ impl Rules {
                     "\t\tiifname \"{tun}\" ct state {{ established, related }} accept\n\
                      \t\tiifname \"{tun}\" ip daddr != @offered_v4 drop\n\
                      \t\tiifname \"{tun}\" ip6 daddr != @offered_v6 drop\n\
-                     \t\tiifname != \"{tun}\" oifname \"{tun}\" ip daddr != {TAILNET_V4} ct state new accept\n\
-                     \t\tiifname != \"{tun}\" oifname \"{tun}\" ip6 daddr != {TAILNET_V6} ct state new accept\n"
+                     {from_links}"
                 ),
                 format!(
                     "\t\toifname \"{tun}\" ip saddr != {self_v4} masquerade\n\
@@ -232,6 +357,7 @@ impl Rules {
              {clamp}\
              {host_scoped}\
              \t\tiifname \"{tun}\" ct state invalid drop\n\
+             {only_offered}\
              {using_forward}\
              \t\tiifname != \"{tun}\" oifname \"{tun}\" ct state != {{ established, related }} drop\n\
              \t\tiifname \"{tun}\" ip daddr @offered_v4 {stale} goto stale\n\
@@ -278,13 +404,21 @@ impl Rules {
         let put_back = self.ensure(installed).await.map_err(Lost)?;
         let lan = lan.context("listing this machine's networks")?;
         let cgnat_gateways = cgnat_gateways(&self.tun, &self.tailnet_v4);
-        if lan == self.lan && cgnat_gateways == self.cgnat_gateways {
+        let local_links = self.links_now();
+        if lan == self.lan
+            && cgnat_gateways == self.cgnat_gateways
+            && local_links == self.local_links
+        {
             return Ok(put_back);
         }
         tracing::info!(?lan, ?cgnat_gateways, "this machine's networks changed");
+        if local_links != self.local_links {
+            tell_links(self.using, &local_links);
+        }
         let new = Self {
             lan,
             cgnat_gateways,
+            local_links,
             ..self.clone()
         };
         match new.apply().await {
@@ -302,20 +436,53 @@ impl Rules {
         }
     }
 
-    /// The table for using an exit node or not, `using`, installed if that changed, as a reload
-    /// may change it (#43). `installed` is updated.
-    pub async fn follow_use(&mut self, using: bool, installed: &mut String) -> anyhow::Result<()> {
-        if self.using == using {
+    /// The table for the exit node's settings, `exit_node`, installed if that changed, as a
+    /// reload may change it (#43): whether one is used, whether this node offers itself as one,
+    /// also as `taillightd down` holds that back (`held`, #49), and the links forwarded from
+    /// (#47). `installed` is updated.
+    pub async fn follow_exit(
+        &mut self,
+        exit_node: &crate::config::ExitNode,
+        held: bool,
+        installed: &mut String,
+    ) -> anyhow::Result<()> {
+        let new = self.following(exit_node, held);
+        if new == *self {
             return Ok(());
         }
-        let new = Self {
-            using,
-            ..self.clone()
-        };
         *installed = new.apply().await?;
-        tracing::info!(using, "the firewall rules follow the exit node's settings");
+        tracing::info!(
+            using = new.using,
+            offering = new.exit,
+            "the firewall rules follow the exit node's settings"
+        );
         *self = new;
         Ok(())
+    }
+
+    /// These rules for `exit_node`'s settings, held back by `taillightd down` or not: what
+    /// [`follow_exit`](Self::follow_exit) installs, and `firewall: external` keeps for the
+    /// forwarding path.
+    pub fn following(&self, exit_node: &crate::config::ExitNode, held: bool) -> Self {
+        let mut new = Self {
+            using: exit_node.uses(),
+            exit: exit_node.offer && !held,
+            forward_from: exit_node.forward_from.clone(),
+            ..self.clone()
+        };
+        new.local_links = new.links_now();
+        if new.local_links != self.local_links || new.using != self.using {
+            tell_links(new.using, &new.local_links);
+        }
+        new
+    }
+
+    /// The links forwarded from into the tunnel now: as the settings say, or [`local_links`].
+    pub fn links_now(&self) -> Vec<String> {
+        match &self.forward_from {
+            Some(links) => links.clone(),
+            None => local_links(&self.tun),
+        }
     }
 
     /// Puts the table back if something else took it away or changed it, as a reload of the
@@ -399,7 +566,7 @@ pub struct Destinations {
     offered_v6: Vec<(u128, u128)>,
     blocked_v4: Vec<(u32, u32)>,
     blocked_v6: Vec<(u128, u128)>,
-    /// Only the node and the offered subnets, while the host uses an exit node.
+    /// Only the node and the offered subnets, while the host uses an exit node or offers none.
     only_offered: bool,
 }
 
@@ -423,7 +590,7 @@ impl Destinations {
             offered_v6: masks_v6(v6(&rules.offered)),
             blocked_v4: masks_v4(v4(&never_v4).chain(v4(&rules.lan))),
             blocked_v6: masks_v6(v6(&never_v6).chain(v6(&rules.lan))),
-            only_offered: rules.using,
+            only_offered: rules.using || !rules.exit,
         }
     }
 
@@ -680,6 +847,9 @@ mod tests {
             clamp_mss: true,
             ssh_port: Some(5253),
             using: false,
+            exit: true,
+            local_links: Vec::new(),
+            forward_from: None,
             cgnat_gateways: Vec::new(),
             tailnet_v4: Default::default(),
         }
@@ -799,23 +969,37 @@ mod tests {
     }
 
     /// A host that uses an exit node: the tunnel reaches the node and what it offers, and replies;
-    /// what the host forwards goes into the tunnel as the node, but not to the tailnet.
+    /// what the host forwards from its own links goes into the tunnel as the node, but not to the
+    /// tailnet, and nothing from another link, as a neighbour on an uplink (#47).
     #[test]
     fn using_an_exit_node_the_tunnel_reaches_only_the_node() {
         let rules = Rules {
             using: true,
+            exit: false,
+            local_links: vec!["docker0".into(), "virbr0".into()],
             ..rules()
         };
         let ruleset = rules.ruleset();
         for expected in [
             "iifname \"taillight0\" ct state { established, related } accept\n\t\tiifname \"taillight0\" ip daddr != @offered_v4 drop\n\t\tiifname \"taillight0\" ip6 daddr != @offered_v6 drop",
-            "iifname != \"taillight0\" oifname \"taillight0\" ip daddr != 100.64.0.0/10 ct state new accept",
-            "iifname != \"taillight0\" oifname \"taillight0\" ip6 daddr != fd7a:115c:a1e0::/48 ct state new accept",
+            "iifname { \"docker0\", \"virbr0\" } oifname \"taillight0\" ip daddr != 100.64.0.0/10 ct state new accept",
+            "iifname { \"docker0\", \"virbr0\" } oifname \"taillight0\" ip6 daddr != fd7a:115c:a1e0::/48 ct state new accept",
+            "iifname != \"taillight0\" oifname \"taillight0\" ct state != { established, related } drop",
             "oifname \"taillight0\" ip saddr != 100.64.0.9 masquerade",
             "oifname \"taillight0\" ip6 saddr != fd7a:115c:a1e0::9 masquerade",
         ] {
             assert!(ruleset.contains(expected), "{expected}\n{ruleset}");
         }
+        assert!(!ruleset.contains("iifname != \"taillight0\" oifname \"taillight0\" ip daddr"));
+        // No local link: nothing new goes into the tunnel.
+        let none = Rules {
+            local_links: Vec::new(),
+            ..rules.clone()
+        }
+        .ruleset();
+        assert!(
+            !none.contains("oifname \"taillight0\" ip daddr != 100.64.0.0/10 ct state new accept")
+        );
         assert!(
             !super::Rules {
                 using: false,
@@ -835,6 +1019,85 @@ mod tests {
         ] {
             assert_eq!(destinations.allows(&to(address)), allowed, "{address}");
         }
+    }
+
+    /// A node that offers no exit node, or is held down, forwards from the tunnel only to itself
+    /// and the subnets it offers, in the table and in the forwarding path (#49).
+    #[test]
+    fn a_node_that_offers_no_exit_node_forwards_only_what_it_offers() {
+        let offering = rules();
+        let not = Rules {
+            exit: false,
+            ..rules()
+        };
+        let drop = "iifname \"taillight0\" ip daddr != @offered_v4 drop\n\t\tiifname \"taillight0\" ip6 daddr != @offered_v6 drop";
+        assert!(not.ruleset().contains(drop), "{}", not.ruleset());
+        assert!(!offering.ruleset().contains(drop));
+        for (address, as_exit) in [
+            ("100.64.0.9", true),
+            ("192.168.7.40", true),
+            ("1.1.1.1", true),
+            ("2606:4700::1111", true),
+            ("fd7a:115c:a1e0::9", true),
+            ("203.0.113.5", false),
+        ] {
+            assert_eq!(
+                Destinations::of(&offering).allows(&to(address)),
+                as_exit,
+                "{address}"
+            );
+            let only_own = address.starts_with("100.")
+                || address.starts_with("192.168.7.")
+                || address.starts_with("fd7a:");
+            assert_eq!(
+                Destinations::of(&not).allows(&to(address)),
+                only_own,
+                "{address}"
+            );
+        }
+        // `taillightd down` holds the exit node back as `offer: false` does.
+        let settings = crate::config::ExitNode::default();
+        assert!(offering.following(&settings, false).exit);
+        assert!(!offering.following(&settings, true).exit);
+        let off = crate::config::ExitNode {
+            offer: false,
+            ..settings
+        };
+        assert!(!offering.following(&off, false).exit);
+    }
+
+    /// Links that carry a default route, IPv4 or IPv6, are uplinks; the others are the host's own
+    /// (#47).
+    #[test]
+    fn local_links_are_those_without_a_default_route() {
+        let names: Vec<String> = [
+            "lo",
+            "eth0",
+            "wlan0",
+            "docker0",
+            "virbr0",
+            "taillight0",
+            "taillight-drop",
+            "bad\"name",
+        ]
+        .map(String::from)
+        .to_vec();
+        let v4 = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+                  eth0\t00000000\t0102A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+                  eth0\t0002A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n\
+                  docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
+        let v6 = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000001 00000000 00000003 wlan0\n\
+                  00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200 lo\n\
+                  fe800000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 virbr0\n";
+        assert_eq!(
+            local_links_in(&names, v4, v6, "taillight0"),
+            ["docker0", "virbr0"]
+        );
+        // No default route at all: every other link counts.
+        assert_eq!(
+            local_links_in(&names, "", "", "taillight0"),
+            ["docker0", "eth0", "virbr0", "wlan0"]
+        );
     }
 
     /// The real nft accepts the ruleset, also for a host that uses an exit node, and the table of
@@ -1200,6 +1463,9 @@ mod tests {
             clamp_mss: true,
             ssh_port: None,
             using: true,
+            exit: true,
+            local_links: Vec::new(),
+            forward_from: None,
             cgnat_gateways: cgnat_gateways("tltun", &Default::default()),
             tailnet_v4: Default::default(),
         };
@@ -1291,6 +1557,9 @@ mod tests {
             clamp_mss: true,
             ssh_port: None,
             using: false,
+            exit: true,
+            local_links: Vec::new(),
+            forward_from: None,
             cgnat_gateways: Vec::new(),
             tailnet_v4: Default::default(),
         };
@@ -1487,6 +1756,9 @@ mod tests {
             clamp_mss: true,
             ssh_port: None,
             using: false,
+            exit: true,
+            local_links: Vec::new(),
+            forward_from: None,
             cgnat_gateways: Vec::new(),
             tailnet_v4: Default::default(),
         };
@@ -1617,6 +1889,9 @@ mod tests {
             clamp_mss: true,
             ssh_port: None,
             using: false,
+            exit: true,
+            local_links: Vec::new(),
+            forward_from: None,
             cgnat_gateways: Vec::new(),
             tailnet_v4: Default::default(),
         };
@@ -1666,6 +1941,192 @@ mod tests {
             "without loose pickup"
         );
         remove().await.unwrap();
+        drop(bench);
+    }
+
+    /// With real packets (#47, #49): a host that uses an exit node forwards into the tunnel what
+    /// comes from a local link, as a container's bridge, but nothing from a neighbour on the
+    /// uplink, whether the host's `rp_filter` is loose or off, and whether replies could come back
+    /// to it (as `allow_lan` lets them: here they could). And a node that offers no exit node,
+    /// or is held down, forwards from the tunnel only to what it offers. In a namespace of its own.
+    #[test]
+    #[ignore = "needs root, nftables, iproute2 and ping, and adds namespaces: only in a throwaway Linux"]
+    fn forwarding_follows_what_the_node_offers_and_uses() {
+        crate::testing::in_own_namespace("firewall::tests::forwarding_in_this_namespace");
+    }
+
+    /// Pings that reached namespace `ns`, as its table `tlcount`, which `count_pings` adds, counts them.
+    fn pings_in(ns: &str) -> u64 {
+        let out = std::process::Command::new("ip")
+            .args([
+                "netns", "exec", ns, "nft", "list", "counter", "ip", "tlcount", "seen",
+            ])
+            .output()
+            .unwrap();
+        let listing = String::from_utf8_lossy(&out.stdout).into_owned();
+        let words: Vec<&str> = listing.split_whitespace().collect();
+        let at = words
+            .iter()
+            .position(|w| *w == "packets")
+            .expect("a counter");
+        words[at + 1].parse().unwrap()
+    }
+
+    fn count_pings(ns: &str) {
+        must(&format!(
+            "ip netns exec {ns} nft add table ip tlcount ; add counter ip tlcount seen ; \
+             add chain ip tlcount pre {{ type filter hook prerouting priority -300 ; }} ; \
+             add rule ip tlcount pre icmp type echo-request counter name seen"
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "run by forwarding_follows_what_the_node_offers_and_uses, in a namespace of its own"]
+    async fn forwarding_in_this_namespace() {
+        if !crate::testing::own_process() {
+            return;
+        }
+        // The LAN link is the uplink, with the default route; the internet is beyond its
+        // gateway, 192.0.2.2. A container behind a link of the host's own, with no default route.
+        let bench = Bench::new();
+        must("ip route add default via 192.0.2.2 dev tllan0");
+        must("ip -n tllan addr add 198.18.5.5/32 dev l0");
+        sh("ip netns del tlbox");
+        must("ip netns add tlbox");
+        must("ip link add tlbr0 type veth peer name b0 netns tlbox");
+        must("ip addr add 10.88.0.1/24 dev tlbr0");
+        must("ip link set tlbr0 up");
+        must("ip -n tlbox link set lo up");
+        must("ip -n tlbox link set b0 up");
+        must("ip -n tlbox addr add 10.88.0.2/24 dev b0");
+        must("ip -n tlbox route add default via 10.88.0.1");
+        // Through the exit node, as table 52 would send it: 198.51.100.0/24 into the tunnel, where
+        // the client stands in for the exit node and answers.
+        must("ip route add 198.51.100.0/24 dev tltun");
+        must("ip -n tlclient addr add 198.51.100.1/32 dev c0");
+        count_pings("tlclient");
+        must("ip -n tllan route add 198.51.100.0/24 via 192.0.2.1");
+        crate::host::enable_forwarding().unwrap();
+        assert_eq!(local_links("tltun"), ["tlbr0"]);
+
+        let using = Rules {
+            tun: "tltun".into(),
+            self_v4: "100.64.0.9".parse().unwrap(),
+            self_v6: "fd7a:115c:a1e0::9".parse().unwrap(),
+            lan: crate::host::lan_subnets("tltun").await.unwrap(),
+            offered: vec![],
+            clamp_mss: true,
+            ssh_port: None,
+            using: false,
+            exit: true,
+            local_links: Vec::new(),
+            forward_from: None,
+            cgnat_gateways: Vec::new(),
+            tailnet_v4: Default::default(),
+        }
+        .following(
+            &crate::config::ExitNode {
+                offer: false,
+                use_nodes: vec!["exit".into()],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(using.using && !using.exit);
+        assert_eq!(using.local_links, ["tlbr0"]);
+        // As the rule was before: from any link.
+        let before = Rules {
+            local_links: vec!["tlbr0".into(), "tllan0".into()],
+            ..using.clone()
+        };
+        before.apply().await.unwrap();
+        assert!(
+            answered("tllan", "192.0.2.2", "198.51.100.1"),
+            "the neighbour, before"
+        );
+        using.apply().await.unwrap();
+        assert!(
+            answered("tlbox", "10.88.0.2", "198.51.100.1"),
+            "the container"
+        );
+        for rp_filter in ["0", "2"] {
+            must(&format!(
+                "sysctl -qw net.ipv4.conf.tllan0.rp_filter={rp_filter}"
+            ));
+            must(&format!(
+                "sysctl -qw net.ipv4.conf.all.rp_filter={rp_filter}"
+            ));
+            let got = pings_in("tlclient");
+            assert!(
+                !answered("tllan", "192.0.2.2", "198.51.100.1"),
+                "the neighbour, rp_filter {rp_filter}"
+            );
+            assert_eq!(
+                pings_in("tlclient"),
+                got,
+                "into the tunnel, rp_filter {rp_filter}"
+            );
+        }
+        // Named in the settings, a link is forwarded from whatever its routes.
+        let named = using.following(
+            &crate::config::ExitNode {
+                offer: false,
+                use_nodes: vec!["exit".into()],
+                forward_from: Some(vec!["tllan0".into()]),
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(named.local_links, ["tllan0"]);
+        named.apply().await.unwrap();
+        assert!(
+            answered("tllan", "192.0.2.2", "198.51.100.1"),
+            "the named link"
+        );
+        assert!(!answered("tlbox", "10.88.0.2", "198.51.100.1"), "not named");
+
+        // Offering: a client reaches the internet through the host. Offering nothing, or held
+        // down, it reaches only what the node offers.
+        sh("ip route del 198.51.100.0/24 dev tltun");
+        let offering = Rules {
+            offered: vec!["10.88.0.0/24".parse().unwrap()],
+            ..using.following(&crate::config::ExitNode::default(), false)
+        };
+        assert!(offering.exit && !offering.using);
+        offering.apply().await.unwrap();
+        assert!(answered("tlclient", "100.64.0.2", "198.18.5.5"), "offering");
+        assert!(
+            answered("tlclient", "100.64.0.2", "10.88.0.2"),
+            "a subnet, offering"
+        );
+        for (why, not) in [
+            (
+                "held down",
+                offering.following(&crate::config::ExitNode::default(), true),
+            ),
+            (
+                "offer: false",
+                offering.following(
+                    &crate::config::ExitNode {
+                        offer: false,
+                        ..Default::default()
+                    },
+                    false,
+                ),
+            ),
+        ] {
+            assert!(!not.exit, "{why}");
+            not.apply().await.unwrap();
+            assert!(!answered("tlclient", "100.64.0.2", "198.18.5.5"), "{why}");
+            assert!(
+                answered("tlclient", "100.64.0.2", "10.88.0.2"),
+                "a subnet, {why}"
+            );
+            assert!(!Destinations::of(&not).allows(&to("198.18.5.5")), "{why}");
+        }
+
+        remove().await.unwrap();
+        sh("ip netns del tlbox");
         drop(bench);
     }
 }

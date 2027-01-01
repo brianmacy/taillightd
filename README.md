@@ -107,7 +107,11 @@ systemd starts it again when it ends, and also when it hangs: it has to say it m
 (`WatchdogSec`), which it does only while it keeps checking its uplink. The programs it runs (`ip`, `nft`,
 `iptables`) get 10 s each. When it turns IPv6 forwarding on, interfaces that take router advertisements are set to
 `accept_ra = 2`, so that one that gets its IPv6 route that way keeps it. A host that already forwards
-IPv6 keeps its `accept_ra` as it is. Forwarding is turned on after its firewall rules are in, and the
+IPv6 keeps its `accept_ra` as it is. Forwarding is turned on only where the node offers an exit node or
+subnets, never turned off, and left as it is on a machine that only uses an exit node or only takes SSH: there
+whoever runs containers or VMs on it turns it on, as Docker and libvirt do. A node that offers no exit node, or
+that `taillightd down` holds back, forwards from the tailnet only to the subnets it offers, whatever the
+tailnet's rules let a client send it. Forwarding is turned on after its firewall rules are in, and the
 package no longer turns it on at boot: upgrading removes `/usr/lib/sysctl.d/99-taillightd.conf`, which
 changes nothing for taillightd itself, but with `firewall: external` the host now has to turn it on
 ([docs/firewall.md](docs/firewall.md)).
@@ -209,8 +213,12 @@ own traffic (control, DERP, its peers, its uplink checks and its own DNS) goes p
 by the mark `0x80000`. Connections that come in on another interface, an admin's SSH among them, are
 answered past the tunnel too, where a program of the machine's takes them (a TCP or UDP socket), for pings,
 and for ports that the machine forwards to a container or VM; others, such as IPsec's ESP or GRE ended on the
-machine, aren't answered while it uses an exit node. What the machine forwards (containers, VMs) goes through
-the tunnel as the node. Link-local addresses (a cloud's metadata service), multicast and broadcast never go into it.
+machine, aren't answered while it uses an exit node. What the machine forwards from its own links (containers'
+and VMs' bridges) goes through the tunnel as the node; from an uplink, nothing, so that a neighbour on the same
+Wi-Fi or LAN can't send through this machine as the node. An uplink is a link with a default route, IPv4 or IPv6;
+`exit_node.forward_from` names the links instead, as for VMs on a bridge that also holds the uplink, whose neighbours then
+get through too. The log says which links it forwards from. Link-local addresses (a cloud's metadata service),
+multicast and broadcast never go into it.
 
 With `when_gone: block`, nothing leaves the machine but through the exit node: while that node is gone,
 and also while taillightd is stopped, when what isn't routed past the tunnel goes into a TUN device of
