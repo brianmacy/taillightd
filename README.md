@@ -301,7 +301,9 @@ sudo systemctl restart taillightd && sudo systemctl enable --now taillightd-ssh
   them (`*` and `?` match), and never those that steer the dynamic linker, glibc or the resolver (`LD_*`,
   `GLIBC_TUNABLES`, `GCONV_PATH`, `RES_OPTIONS` and the like), as in Go, nor those that `su`'s PAM session
   may take for the login's own (`XDG_SEAT`, `XDG_VTNR`, `XDG_SESSION_*`, `XDG_RUNTIME_DIR`, `KRB5*`). `su` sets `HOME`, `SHELL`, `USER`,
-  `LOGNAME` and `PATH` itself.
+  `LOGNAME` and `PATH` itself. Before the login is decided, only variables that some rule could let through
+  are kept, each value up to 8 KiB, and no more than 1000 variables and 256 KiB per connection, over all its
+  sessions; the others are refused as they come.
 - It refuses rules that want sessions recorded, as it can't do that.
 - It needs util-linux's `su`, which starts the sessions through PAM, `getent` and `id`. Alpine's BusyBox `su` will
   not do: there, install `util-linux-login` and `musl-utils`.

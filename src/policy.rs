@@ -58,42 +58,44 @@ pub fn accepted_env<'a>(
     accept: &[String],
     variables: &'a [(String, String)],
 ) -> Vec<&'a (String, String)> {
-    let dangerous = |name: &str| {
-        let upper = name.to_ascii_uppercase();
-        upper.starts_with("LD_")
-            || upper.starts_with("DYLD_")
-            || upper.starts_with("XDG_SESSION_")
-            || upper.starts_with("KRB5")
-            || [
-                "XDG_SEAT",
-                "XDG_VTNR",
-                "XDG_RUNTIME_DIR",
-                "GOTRACEBACK",
-                "GCONV_PATH",
-                "LOCPATH",
-                "NLSPATH",
-                "HOSTALIASES",
-                "RES_OPTIONS",
-                "GLIBC_TUNABLES",
-            ]
-            .contains(&upper.as_str())
-    };
-    let plain = |name: &str| {
-        !name.is_empty()
-            && name.len() <= LONGEST_NAME
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    };
     variables
         .iter()
-        .filter(|(name, value)| {
-            plain(name)
-                && !value.contains('\0')
-                && !dangerous(name)
-                && accept.iter().any(|pattern| matches_pattern(pattern, name))
-        })
+        .filter(|(name, value)| may_keep(name, value) && accepts(accept, name))
         .collect()
+}
+
+/// Whether a variable could be passed on by some rule: the checks of [`accepted_env`] that
+/// don't depend on the rule's patterns, which the SSH server makes as the client sends it.
+pub fn may_keep(name: &str, value: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    let dangerous = upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("XDG_SESSION_")
+        || upper.starts_with("KRB5")
+        || [
+            "XDG_SEAT",
+            "XDG_VTNR",
+            "XDG_RUNTIME_DIR",
+            "GOTRACEBACK",
+            "GCONV_PATH",
+            "LOCPATH",
+            "NLSPATH",
+            "HOSTALIASES",
+            "RES_OPTIONS",
+            "GLIBC_TUNABLES",
+        ]
+        .contains(&upper.as_str());
+    let plain = !name.is_empty()
+        && name.len() <= LONGEST_NAME
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    plain && !value.contains('\0') && !dangerous
+}
+
+/// Whether one of the rule's patterns lets `name` through.
+pub fn accepts(accept: &[String], name: &str) -> bool {
+    accept.iter().any(|pattern| matches_pattern(pattern, name))
 }
 
 /// Whether `name` matches `pattern`, whose `*` stands for any characters and `?` for one. One

@@ -296,6 +296,7 @@ async fn connection(
         forwarded: Arc::new(Semaphore::new(FORWARDED)),
         listening: HashMap::new(),
         unshown: Unshown::default(),
+        variables: Arc::default(),
     };
     let mut running = std::pin::pin!(async {
         // Not spawned: the connection ends with this.
@@ -422,6 +423,8 @@ struct Connection {
     listening: HashMap<(String, u32), tokio::task::AbortHandle>,
     /// The last check's message, until a session has shown it.
     unshown: Unshown,
+    /// The client's variables, over all sessions.
+    variables: Arc<std::sync::Mutex<VariableBudget>>,
 }
 
 /// A check's message that no session has shown yet. The login may be allowed before any session
@@ -557,6 +560,7 @@ impl Handler for Connection {
             login: self.login.subscribe(),
             unshown: self.unshown.clone(),
             settings: self.settings.clone(),
+            variables: self.variables.clone(),
             peer: self.peer,
             own: self.own,
         };
@@ -799,8 +803,40 @@ async fn watch(socket: &Path, request: &Request, without_daemon: Duration) -> St
     }
 }
 
-/// The most variables kept from one client's session: OpenSSH's own server keeps 1000.
+/// The most variables kept from one connection, over all its sessions: OpenSSH's own server
+/// keeps 1000 a session.
 const MOST_VARIABLES: usize = 1000;
+/// The longest value kept of a variable the client sends.
+const LONGEST_VALUE: usize = 8 << 10;
+/// The most bytes of names and values kept from one connection, over all its sessions.
+const MOST_VARIABLE_BYTES: usize = 256 << 10;
+
+/// What is kept of the variables that a connection's clients send, over all its sessions, before
+/// the login is decided (#48): only those some rule could pass on, and of those only what is
+/// within [`LONGEST_VALUE`], [`MOST_VARIABLES`] and [`MOST_VARIABLE_BYTES`].
+#[derive(Default)]
+struct VariableBudget {
+    count: usize,
+    bytes: usize,
+}
+
+impl VariableBudget {
+    /// Whether to keep `name`, taking its place if so. `accept`: the login's patterns, once it
+    /// is allowed.
+    fn take(&mut self, name: &str, value: &str, accept: Option<&[String]>) -> bool {
+        let bytes = name.len() + value.len();
+        let keep = value.len() <= LONGEST_VALUE
+            && policy::may_keep(name, value)
+            && accept.is_none_or(|accept| policy::accepts(accept, name))
+            && self.count < MOST_VARIABLES
+            && self.bytes + bytes <= MOST_VARIABLE_BYTES;
+        if keep {
+            self.count += 1;
+            self.bytes += bytes;
+        }
+        keep
+    }
+}
 
 /// The terminal that a client asked for.
 #[derive(Debug, Clone)]
@@ -844,6 +880,7 @@ struct SessionTask {
     login: watch::Receiver<Option<Login>>,
     unshown: Unshown,
     settings: Arc<Settings>,
+    variables: Arc<std::sync::Mutex<VariableBudget>>,
     peer: SocketAddr,
     own: SocketAddr,
 }
@@ -915,17 +952,26 @@ impl SessionTask {
                     let server = quoted(&server.to_string_lossy());
                     (Program::Command(format!("exec {server}")), want_reply)
                 }
-                // Kept for the policy, which decides once the login is: OpenSSH's client does
-                // not wait for an answer.
+                // Kept for the policy, which decides once the login is, if some rule could
+                // pass it on: OpenSSH's client does not wait for an answer.
                 ChannelMsg::SetEnv {
                     want_reply,
                     variable_name,
                     variable_value,
                 } => {
-                    if sent_env.len() < MOST_VARIABLES {
+                    let accept = match &*self.login.borrow() {
+                        Some(Login::Allowed(grant)) => Some(grant.accept_env.clone()),
+                        _ => None,
+                    };
+                    let keep = self.variables.lock().expect("variables").take(
+                        &variable_name,
+                        &variable_value,
+                        accept.as_deref(),
+                    );
+                    if keep {
                         sent_env.push((variable_name, variable_value));
                     }
-                    self.reply(want_reply, true).await?;
+                    self.reply(want_reply, keep).await?;
                     continue;
                 }
                 // The agent and X11 are not passed on.
@@ -1288,6 +1334,39 @@ fn quoted(word: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn variables_are_kept_within_bounds_before_the_login() {
+        let accept = vec!["LC_*".to_string()];
+        let big = "x".repeat(64 << 10);
+        // Names the login's rule doesn't accept, once it is allowed: none kept.
+        let mut budget = super::VariableBudget::default();
+        for i in 0..1000 {
+            assert!(!budget.take(&format!("FOO{i}"), "1", Some(&accept)));
+        }
+        // Values over the limit, before the login is decided: none kept, whatever the name.
+        for i in 0..1000 {
+            assert!(!budget.take(&format!("LC_{i}"), &big, None));
+        }
+        // Names no rule could pass on, or a NUL: not kept either.
+        assert!(!budget.take("LD_PRELOAD", "/tmp/x.so", None));
+        assert!(!budget.take("LC_A", "a\0b", None));
+        assert_eq!((budget.count, budget.bytes), (0, 0));
+        // Fitting ones until the connection's total, which its sessions share: one budget.
+        let value = "y".repeat(super::LONGEST_VALUE - 8);
+        let fit = super::MOST_VARIABLE_BYTES / super::LONGEST_VALUE;
+        for i in 0..fit {
+            assert!(budget.take(&format!("LC_{i:05}"), &value, None), "{i}");
+        }
+        assert!(!budget.take("LC_LAST", &value, None));
+        assert!(budget.bytes <= super::MOST_VARIABLE_BYTES);
+        // And no more than MOST_VARIABLES of small ones.
+        let mut budget = super::VariableBudget::default();
+        let kept = (0..2000)
+            .filter(|i| budget.take(&format!("LC_{i}"), "", None))
+            .count();
+        assert_eq!(kept, super::MOST_VARIABLES);
+    }
+
     use super::*;
 
     #[test]

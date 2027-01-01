@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- SSH kept up to 1000 of a client's environment variables per session, of any size, before the login was
+  decided: a device that an SSH rule accepts, or whose check was pending, could make the service run out of
+  memory. Now only names that some rule could let through are kept, each value up to 8 KiB, and no more than
+  1000 variables and 256 KiB per connection over all its sessions; the rest are refused. (#48)
+
 ## 0.3.4 (2026-12-31)
 
 ### Fixed
