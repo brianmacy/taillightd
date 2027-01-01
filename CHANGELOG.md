@@ -14,6 +14,9 @@
 
 ### Fixed
 
+- When something keeps taking the exit node's rules or the block before it away, taillightd puts them back
+  at once up to five times in a row, then once a second, instead of after pauses that grew up to a minute,
+  while traffic went out directly. (#43)
 - SSH kept up to 1000 of a client's environment variables per session, of any size, before the login was
   decided: a device that an SSH rule accepts, or whose check was pending, could make the service run out of
   memory. Now only names that some rule could let through are kept, each value up to 8 KiB, and no more than

@@ -1176,8 +1176,8 @@ async fn use_while_named(
     // and put back, with what lacked the last time (#40).
     let mut applied = std::collections::BTreeSet::new();
     let mut put_back = control::PutBack::default();
-    // Repairs come at once at first, then after pauses that grow while something keeps taking the
-    // rules away, so that the two don't take turns as fast as they can (#43).
+    // Repairs come at once at first, then no more than once a second while something keeps taking
+    // the rules away, so that the two don't take turns as fast as they can (#43).
     let mut repairs = Repairs::new(tokio::time::Instant::now());
     loop {
         let exit = exit_node.borrow_and_update().clone();
@@ -1523,27 +1523,32 @@ async fn use_while_named(
     }
 }
 
-/// When the exit node's rules may be put back again, after they were taken away (#43): at once the
-/// first time, then after a pause twice as long as the last, up to a minute, while they keep being
-/// taken away; at once again after a minute with nothing to put back.
+/// When the exit node's rules may be put back again, after they were taken away (#43): at once up
+/// to [`BURST`](Self::BURST) times in a row, then once each [`EVERY`](Self::EVERY) while they keep
+/// being taken away, so that the two don't take turns as fast as they can, and nothing goes out
+/// directly for longer than that; each quiet `EVERY` gives one at once back.
 #[derive(Debug)]
 struct Repairs {
     /// The earliest time for the next.
     next: tokio::time::Instant,
-    pause: Duration,
+    /// When the repairs so far, one `EVERY` each, are paid for.
+    paid: tokio::time::Instant,
     /// Whether a look at the rules waits for `next`.
     held: bool,
+    /// Whether repairs wait now; said once when they begin to.
+    limited: bool,
 }
 
 impl Repairs {
-    const FIRST_PAUSE: Duration = Duration::from_secs(1);
-    const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+    const BURST: u32 = 5;
+    const EVERY: Duration = Duration::from_secs(1);
 
     fn new(now: tokio::time::Instant) -> Self {
         Self {
             next: now,
-            pause: Duration::ZERO,
+            paid: now,
             held: false,
+            limited: false,
         }
     }
 
@@ -1559,15 +1564,19 @@ impl Repairs {
 
     /// The rules were put back at `now`.
     fn repaired(&mut self, now: tokio::time::Instant) {
-        let quiet = now.saturating_duration_since(self.next) >= Self::LONGEST_PAUSE;
-        self.pause = match self.pause.is_zero() || quiet {
-            true => Self::FIRST_PAUSE,
-            false => (self.pause * 2).min(Self::LONGEST_PAUSE),
-        };
-        self.next = now + self.pause;
-        if self.pause > Self::FIRST_PAUSE {
-            tracing::warn!(again_in = ?self.pause, "the exit node's rules keep being taken away: put back after a pause");
+        self.paid = self.paid.max(now) + Self::EVERY;
+        self.next = self
+            .paid
+            .checked_sub(Self::EVERY * (Self::BURST - 1))
+            .unwrap_or(now);
+        let limited = self.next > now;
+        if limited && !self.limited {
+            tracing::warn!(
+                every = ?Self::EVERY,
+                "the exit node's rules keep being taken away: put back no more often than this"
+            );
         }
+        self.limited = limited;
     }
 }
 
@@ -3023,10 +3032,11 @@ while True:
         assert!(again.is_err(), "woken again at once");
     }
 
-    /// The exit node's rules are put back at once the first time, then after pauses that grow while
-    /// they keep being taken away, and at once again after a quiet minute (#43).
+    /// The exit node's rules are put back at once up to five times in a row, then at most once a
+    /// second while they keep being taken away, so that nothing goes out directly for longer than
+    /// that, and at once again after a few quiet seconds (#43).
     #[test]
-    fn repairs_wait_longer_while_they_keep_coming() {
+    fn repairs_come_at_most_once_a_second_while_they_keep_coming() {
         let start = tokio::time::Instant::now();
         let mut repairs = Repairs::new(start);
         let (mut now, mut waits) = (start, Vec::new());
@@ -3036,12 +3046,14 @@ while True:
             waits.push(now.duration_since(start).as_secs());
             repairs.repaired(now);
         }
-        assert_eq!(waits, [0, 1, 3, 7, 15, 31, 63, 123, 183]);
-        // A minute after the time it could have come, with nothing to put back: at once again,
-        // and the next after a second.
-        now = repairs.next + Duration::from_secs(60);
-        assert!(now >= repairs.next);
-        repairs.repaired(now);
+        assert_eq!(waits, [0, 0, 0, 0, 0, 1, 2, 3, 4]);
+        assert_eq!(repairs.next - now, Duration::from_secs(1));
+        // Quiet for five seconds after the time it could have come: five at once again.
+        now = repairs.next + Duration::from_secs(5);
+        for _ in 0..5 {
+            assert!(repairs.next <= now);
+            repairs.repaired(now);
+        }
         assert_eq!(repairs.next - now, Duration::from_secs(1));
     }
 
