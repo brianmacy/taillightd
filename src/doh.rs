@@ -505,7 +505,8 @@ enum Said {
     Found(Vec<u8>),
     /// That the name, or the type for it, has none (`NXDOMAIN`, or `NOERROR` without answers).
     Nothing(Vec<u8>),
-    /// That it couldn't or wouldn't answer (`SERVFAIL`, `NOTIMP`, `REFUSED`): another may.
+    /// That it couldn't or wouldn't answer (`FORMERR`, `SERVFAIL`, `NOTIMP`, `REFUSED`): another
+    /// may.
     Failed(Vec<u8>),
     /// No answer at all: an error or a timeout.
     Error(anyhow::Error),
@@ -521,7 +522,7 @@ impl Said {
             .get(6..8)
             .map(|count| u16::from_be_bytes([count[0], count[1]]));
         match (rcode, answers) {
-            (Some(2 | 4 | 5), _) => Self::Failed(answer),
+            (Some(1 | 2 | 4 | 5), _) => Self::Failed(answer),
             (Some(0), Some(1..)) => Self::Found(answer),
             _ => Self::Nothing(answer),
         }
@@ -648,11 +649,18 @@ async fn over_udp(query: &[u8], resolver: SocketAddr) -> anyhow::Result<Vec<u8>>
     }
 }
 
-/// Whether `answer` is the answer to `query`: the same ID, and the same question (#49). A query
-/// that has more than one question, or none, matches on its ID and count only.
+/// Whether `answer` is the answer to `query`: the same ID, and the same question, its name in
+/// any ASCII case, as some resolvers change it (#49). A query that has more than one question, or
+/// none, matches on its ID and count only. An error without the question (`FORMERR`, `NOTIMP`,
+/// `REFUSED`, as some resolvers send them) counts too: [`Said::of`] takes it as a failure, which
+/// only sends the query on to the next resolver, and is given only when none answers, where a
+/// timeout would have given an error.
 fn answers(query: &[u8], answer: &[u8]) -> bool {
     if answer.len() < HEADER || query.len() < HEADER || answer[..2] != query[..2] {
         return false;
+    }
+    if answer[4..6] == [0, 0] && matches!(answer[3] & 0x0f, 1 | 4 | 5) {
+        return true;
     }
     if answer[4..6] != query[4..6] {
         return false;
@@ -661,7 +669,11 @@ fn answers(query: &[u8], answer: &[u8]) -> bool {
         .then(|| question_end(query))
         .flatten()
     {
-        Some(end) => answer.get(HEADER..end) == query.get(HEADER..end),
+        Some(end) => answer.get(HEADER..end).is_some_and(|asked| {
+            let name = end - 4;
+            asked[..name - HEADER].eq_ignore_ascii_case(&query[HEADER..name])
+                && asked[name - HEADER..] == query[name..end]
+        }),
         None => true,
     }
 }
@@ -707,6 +719,27 @@ mod tests {
         other_type[end - 3] = 28;
         assert!(!answers(&asked, &other_type));
         assert!(!answers(&asked, &answer[..HEADER]));
+        // Some resolvers give the name in another case.
+        let mut other_case = answer.clone();
+        other_case[HEADER..end - 4].make_ascii_uppercase();
+        assert_ne!(other_case, answer);
+        assert!(answers(&asked, &other_case));
+        let mut other_class = answer.clone();
+        other_class[end - 1] ^= 0x20;
+        assert!(!answers(&asked, &other_class));
+        // An error without the question, as FORMERR, NOTIMP and REFUSED may come, counts; it
+        // is taken as a failure, so it can only send us on to the next resolver.
+        for rcode in [1, 4, 5] {
+            let mut error = answer[..HEADER].to_vec();
+            error[3] = (error[3] & 0xf0) | rcode;
+            error[4..6].copy_from_slice(&[0, 0]);
+            assert!(answers(&asked, &error), "{rcode}");
+            assert!(matches!(Said::of(Ok(error)), Said::Failed(_)), "{rcode}");
+        }
+        // Not so without an error.
+        let mut empty = answer[..HEADER].to_vec();
+        empty[4..6].copy_from_slice(&[0, 0]);
+        assert!(!answers(&asked, &empty));
     }
 
     /// A forged answer with the client's ID, sent before the real one, is passed over.
