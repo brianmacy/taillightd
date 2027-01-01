@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.5 (2027-01-01)
 
 ### Changed
 
@@ -52,6 +52,10 @@
   longer go on for ever by opening new sessions. (#49)
 - `auto` no longer takes an exit node shared in from another tailnet unless control marks it as a suggested
   exit node, as Taillight does; one named in `use` is still taken.
+- The tailscale-rs fork is now `0.8.0+brianmacy.42`. ICMP errors about the node's own connections are taken only
+  from the node they are about, and the table of pings no longer grows without bound (brianmacy/tailscale-rs#82).
+  A daemon whose data plane fails now always ends, so that the service starts it again; now and then it went on
+  without traffic (brianmacy/tailscale-rs#87).
 
 ## 0.3.4 (2026-12-31)
 
