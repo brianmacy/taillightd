@@ -219,10 +219,12 @@ by the mark `0x80000`. Connections that come in on another interface, an admin's
 answered past the tunnel too, where a program of the machine's takes them (a TCP or UDP socket), for pings,
 and for ports that the machine forwards to a container or VM; others, such as IPsec's ESP or GRE ended on the
 machine, aren't answered while it uses an exit node. What the machine forwards from its own links (containers'
-and VMs' bridges) goes through the tunnel as the node; from an uplink, nothing, so that a neighbour on the same
-Wi-Fi or LAN can't send through this machine as the node. An uplink is a link with a default route, IPv4 or IPv6;
-`exit_node.forward_from` names the links instead, as for VMs on a bridge that also holds the uplink, whose neighbours then
-get through too. The log says which links it forwards from. Link-local addresses (a cloud's metadata service),
+and VMs' bridges) goes through the tunnel as the node; from a network card or a link on one, nothing, so that a
+neighbour on the same Wi-Fi or LAN can't send through this machine as the node. Its own links are the virtual
+ones without a default route, IPv4 or IPv6; a card, or a VLAN, bond or bridge on a
+card, never is, with or without a default route. A machine that routes a LAN through the exit node names that
+link in `exit_node.forward_from`, which lists the links instead; so does one with VMs on a bridge that holds the
+uplink, whose neighbours then get through too. The log says which links it forwards from. Link-local addresses (a cloud's metadata service),
 multicast and broadcast never go into it.
 
 With `when_gone: block`, nothing leaves the machine but through the exit node: while that node is gone,

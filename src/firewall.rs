@@ -133,34 +133,66 @@ pub fn cgnat_gateways(
 }
 
 /// The links whose new connections a host that uses an exit node forwards into the tunnel, when
-/// the settings name none (#47): those that carry no default route, IPv4 or IPv6, in the main
-/// table, as a container's or a VM's bridge doesn't, and an uplink, where a neighbour could route
-/// through this host, does. Not `tun`, loopback or the exit node's drop link.
+/// the settings name none (#47): virtual links that carry no default route, IPv4 or IPv6, in the
+/// main table, as a container's or a VM's bridge doesn't. Not a network card or a link on one (a
+/// VLAN, a bond, a bridge with a card as its port), where a LAN's neighbours could route through
+/// this host even without a default route there, as on a second card, or one whose default route
+/// is in another table or gone for a moment; not an uplink; not `tun`, loopback or the exit
+/// node's drop link. A host that routes a
+/// LAN through the exit node names its link in `exit_node.forward_from`.
 pub fn local_links(tun: &str) -> Vec<String> {
-    let names: Vec<String> = std::fs::read_dir("/sys/class/net")
+    let net = std::path::Path::new("/sys/class/net");
+    let links: Vec<Link> = std::fs::read_dir(net)
         .map(|entries| {
             entries
                 .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                .map(|name| Link {
+                    hardware: on_hardware(net, &name, 0),
+                    name,
+                })
                 .collect()
         })
         .unwrap_or_default();
     let read = |path| std::fs::read_to_string(path).unwrap_or_default();
     local_links_in(
-        &names,
+        &links,
         &read("/proc/net/route"),
         &read("/proc/net/ipv6_route"),
         tun,
     )
 }
 
-/// [`local_links`] of the links' `names`, and the main table's routes as `/proc/net/route` and
+/// A link as [`local_links`] sees it.
+#[derive(Debug, Clone)]
+pub struct Link {
+    pub name: String,
+    /// A network card, or a link on one: [`on_hardware`].
+    pub hardware: bool,
+}
+
+/// Whether the link `name` in `net` (`/sys/class/net`) is a device's, a card's, or stands on such
+/// a link through its `lower_*` links, as a VLAN, a bond or a bridge does on its card.
+fn on_hardware(net: &std::path::Path, name: &str, depth: usize) -> bool {
+    let dir = net.join(name);
+    if dir.join("device").exists() {
+        return true;
+    }
+    // Stacks are shallow; a loop can't go on for ever.
+    depth < 8
+        && std::fs::read_dir(&dir).is_ok_and(|entries| {
+            entries.filter_map(Result::ok).any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|file| file.strip_prefix("lower_"))
+                    .is_some_and(|lower| on_hardware(net, lower, depth + 1))
+            })
+        })
+}
+
+/// [`local_links`] of the `links`, and the main table's routes as `/proc/net/route` and
 /// `/proc/net/ipv6_route` list them.
-pub fn local_links_in(
-    names: &[String],
-    routes_v4: &str,
-    routes_v6: &str,
-    tun: &str,
-) -> Vec<String> {
+pub fn local_links_in(links: &[Link], routes_v4: &str, routes_v6: &str, tun: &str) -> Vec<String> {
     let mut uplinks: Vec<&str> = routes_v4
         .lines()
         .skip(1)
@@ -179,20 +211,21 @@ pub fn local_links_in(
             .then(|| words[9])
             .filter(|dev| *dev != "lo")
     }));
-    let mut links: Vec<String> = names
+    let mut names: Vec<String> = links
         .iter()
-        .filter(|name| {
-            let name = name.as_str();
-            name != tun
+        .filter(|link| {
+            let name = link.name.as_str();
+            !link.hardware
+                && name != tun
                 && name != "lo"
                 && name != crate::exit_use::DROP_LINK
                 && !uplinks.contains(&name)
                 && plain_link(name)
         })
-        .cloned()
+        .map(|link| link.name.clone())
         .collect();
-    links.sort();
-    links
+    names.sort();
+    names
 }
 
 /// Whether `name` can be a link's name in the table as it is: Linux allows nearly any bytes, the
@@ -212,14 +245,16 @@ fn tell_links(using: bool, links: &[String]) {
     }
     if links.is_empty() {
         tracing::info!(
-            "using an exit node: nothing the host forwards goes into the tunnel, as no link but the \
-             uplinks is there (exit_node.forward_from names them)"
+            "using an exit node: nothing the host forwards goes into the tunnel, as it has no \
+             virtual link without a default route; not from network cards or the links on them \
+             either: a LAN routed through the exit node needs its link in exit_node.forward_from"
         );
     } else {
         tracing::info!(
             ?links,
             "using an exit node: what the host forwards from these links goes into the tunnel as \
-             this node; from the uplinks, nothing (exit_node.forward_from names them)"
+             this node; not from network cards, the links on them or the uplinks: a LAN routed \
+             through the exit node needs its link in exit_node.forward_from"
         );
     }
 }
@@ -1066,38 +1101,74 @@ mod tests {
         assert!(!offering.following(&off, false).exit);
     }
 
-    /// Links that carry a default route, IPv4 or IPv6, are uplinks; the others are the host's own
-    /// (#47).
+    /// Links that carry a default route, IPv4 or IPv6, are uplinks; cards and links on them are
+    /// not the host's own either; the other links are (#47).
     #[test]
-    fn local_links_are_those_without_a_default_route() {
-        let names: Vec<String> = [
-            "lo",
-            "eth0",
-            "wlan0",
-            "docker0",
-            "virbr0",
-            "taillight0",
-            "taillight-drop",
-            "bad\"name",
-        ]
-        .map(String::from)
-        .to_vec();
+    fn local_links_are_virtual_ones_without_a_default_route() {
+        let link = |name: &str| Link {
+            name: name.into(),
+            hardware: false,
+        };
+        let links = [
+            link("lo"),
+            link("wg0"),
+            Link {
+                hardware: true,
+                ..link("eth0")
+            },
+            Link {
+                hardware: true,
+                ..link("eth1")
+            },
+            Link {
+                hardware: true,
+                ..link("br-lan")
+            },
+            link("docker0"),
+            link("virbr0"),
+            link("taillight0"),
+            link("taillight-drop"),
+            link("bad\"name"),
+        ];
         let v4 = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
                   eth0\t00000000\t0102A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
                   eth0\t0002A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n\
                   docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
-        let v6 = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000001 00000000 00000003 wlan0\n\
+        let v6 = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000001 00000000 00000003 wg0\n\
                   00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200 lo\n\
                   fe800000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 virbr0\n";
         assert_eq!(
-            local_links_in(&names, v4, v6, "taillight0"),
+            local_links_in(&links, v4, v6, "taillight0"),
             ["docker0", "virbr0"]
         );
-        // No default route at all: every other link counts.
+        // No default route at all, as when it is in another table or gone for a moment: still
+        // not the cards or what stands on them.
         assert_eq!(
-            local_links_in(&names, "", "", "taillight0"),
-            ["docker0", "eth0", "virbr0", "wlan0"]
+            local_links_in(&links, "", "", "taillight0"),
+            ["docker0", "virbr0", "wg0"]
         );
+    }
+
+    /// A link is a card's if it has a device, or stands on one through its lower links.
+    #[test]
+    fn links_on_a_card_are_the_card_s() {
+        let net = tempfile::tempdir().unwrap();
+        let dir = |name: &str| {
+            let path = net.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            path
+        };
+        std::fs::create_dir(dir("eth0").join("device")).unwrap();
+        std::os::unix::fs::symlink("../eth0", dir("bond0").join("lower_eth0")).unwrap();
+        std::os::unix::fs::symlink("../bond0", dir("br-lan").join("lower_bond0")).unwrap();
+        std::os::unix::fs::symlink("../vethab", dir("docker0").join("lower_vethab")).unwrap();
+        dir("vethab");
+        // A loop, as sysfs never has, still ends.
+        std::os::unix::fs::symlink("../loop1", dir("loop0").join("lower_loop1")).unwrap();
+        std::os::unix::fs::symlink("../loop0", dir("loop1").join("lower_loop0")).unwrap();
+        let on = |name| on_hardware(net.path(), name, 0);
+        assert!(on("eth0") && on("bond0") && on("br-lan"));
+        assert!(!on("docker0") && !on("vethab") && !on("loop0"));
     }
 
     /// The real nft accepts the ruleset, also for a host that uses an exit node, and the table of

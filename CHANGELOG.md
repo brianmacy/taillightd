@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Changed
+
+- A machine that uses an exit node and routes a LAN through it must now name the LAN's link in
+  `exit_node.forward_from`: without that setting, nothing from a network card, or a VLAN, bond or bridge on one,
+  goes into the tunnel, with or without a default route there. Containers' and VMs' own bridges need no
+  setting. (#47)
+
 ### Fixed
 
 - SSH kept up to 1000 of a client's environment variables per session, of any size, before the login was
@@ -9,7 +16,7 @@
   memory. Now only names that some rule could let through are kept, each value up to 8 KiB, and no more than
   1000 variables and 256 KiB per connection over all its sessions; the rest are refused. (#48)
 - Using an exit node: what the host forwards goes into the tunnel as the node only from its own links, those
-  without a default route, as containers' and VMs' bridges; from an uplink, nothing. A neighbour on the same
+  as containers' and VMs' bridges; from a network card, nothing. A neighbour on the same
   Wi-Fi or LAN could send through the host into the tailnet and the internet as the node, all the way with
   `allow_lan`. `exit_node.forward_from` names the links instead, and the log says which it forwards from.
   taillightd now turns forwarding on only where the node offers an exit node or subnets; a machine that only
