@@ -383,7 +383,7 @@ enum Login {
 struct Grant {
     local_user: String,
     message: String,
-    /// How long a session may last, from its start.
+    /// How long the login may last, from `allowed_at`.
     limit: Option<Duration>,
     /// When the login was allowed: forwarding, which isn't a session, ends at this and `limit`.
     allowed_at: Instant,
@@ -469,8 +469,8 @@ impl Unshown {
 }
 
 impl Grant {
-    /// Until when the policy lets forwarding go on, if it limits it: the forwarded connections and
-    /// the ports listened on end then.
+    /// Until when the policy lets the login go on, if it limits it, from when it was allowed: the
+    /// sessions, the forwarded connections and the ports listened on end then.
     fn forwarding_until(&self) -> Option<Instant> {
         self.limit.map(|limit| self.allowed_at + limit)
     }
@@ -1096,12 +1096,9 @@ impl SessionTask {
                 _ => "the connection has ended".into(),
             }
         };
-        let too_long = async {
-            match grant.limit {
-                Some(limit) => sleep(limit).await,
-                None => std::future::pending().await,
-            }
-        };
+        // From the login, not from this session: else one checked connection could open fresh
+        // sessions for ever (#49).
+        let too_long = until(grant.forwarding_until());
         let why = tokio::select! {
             status = ended => {
                 group.ended();
@@ -1879,6 +1876,15 @@ mod tests {
                         local_forwarding: true,
                         remote_forwarding: true,
                     }],
+                    // Sessions that the policy lets last a second from the login (#49).
+                    Request::Ssh { user, .. } if user == "brief-session" => vec![Verdict::Yes {
+                        local_user: "root".into(),
+                        message: String::new(),
+                        session_secs: 1,
+                        accept_env: Vec::new(),
+                        local_forwarding: false,
+                        remote_forwarding: false,
+                    }],
                     // Done after twice the tests' login time, within the time for a check.
                     Request::Ssh { user, .. } if user == "slow-check" => {
                         let line = serde_json::to_string(&wait()).unwrap() + "\n";
@@ -2064,6 +2070,39 @@ mod tests {
             ("again\n", ""),
             "{ran:?}"
         );
+        master.kill().await.unwrap();
+        // The policy's time limit counts from the login, not from each session: a session opened
+        // later over the same connection ends once that time is up (#49).
+        let brief_mux = dir.path().join("brief.sock");
+        let brief_option = format!("ControlPath={}", brief_mux.display());
+        let mut master = Command::new("ssh")
+            .args(["-F", "none", "-o", "UserKnownHostsFile=/dev/null"])
+            .args(["-o", "StrictHostKeyChecking=no", "-o", "LogLevel=ERROR"])
+            .args(["-o", "BatchMode=yes", "-p", &port.to_string()])
+            .args(["-M", "-N", "-o", &brief_option, "brief-session@127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !brief_mux.exists() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(brief_mux.exists(), "the shared connection is up");
+        let options = ["-o", &brief_option];
+        let ran = client
+            .run(&options, "brief-session", "echo first", "")
+            .await;
+        assert_eq!(ran.out, "first\n", "{ran:?}");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let started = Instant::now();
+        let ran = client
+            .run(&options, "brief-session", "sleep 3; echo late", "")
+            .await;
+        assert!(!ran.out.contains("late"), "{ran:?}");
+        assert!(started.elapsed() < Duration::from_secs(3), "{ran:?}");
         master.kill().await.unwrap();
 
         // A file transfer.

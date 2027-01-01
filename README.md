@@ -287,7 +287,8 @@ sudo systemctl restart taillightd && sudo systemctl enable --now taillightd-ssh
   other networks, but the tailnet no longer reaches it.
 - Rules with `"action": "check"` work: the user gets a link to sign in again.
 - Sessions end within a few seconds when the policy no longer allows them, and within a minute when taillightd
-  can't check them any more, as when it keeps restarting without the tailnet's rules.
+  can't check them any more, as when it keeps restarting without the tailnet's rules. A rule's time limit counts
+  from the login, so a session opened later in the same connection ends with the others.
 - One device may hold 8 of the 64 connections at once, over both of its addresses; so may all of IPv4's loopback
   addresses together, where the daemon can't place the source. A connection is closed when it
   hasn't logged in and started a session within a minute, or been allowed within 10 minutes (a check done, which

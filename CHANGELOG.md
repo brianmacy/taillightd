@@ -33,6 +33,8 @@
   `DBUS_SYSTEM_BUS_ADDRESS`, `SYSTEMD_*`, `DISPLAY` and `XAUTHORITY`, whatever the rule's `acceptEnv`. (#49)
 - SSH: sources in IPv4's loopback range that the daemon can't place share one device's 8 places, so that a
   local user connecting from many of its addresses can't take all 64. (#49)
+- SSH: a rule's time limit now counts from the login, not from each session, so one checked connection can no
+  longer go on for ever by opening new sessions. (#49)
 
 ## 0.3.4 (2026-12-31)
 
