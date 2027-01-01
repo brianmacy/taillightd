@@ -51,7 +51,9 @@ const LONGEST_NAME: usize = 256;
 /// a pattern is a name, or one with `*` (any characters) and `?` (one character). Whatever the
 /// patterns, a name is refused that steers the dynamic linker, glibc or the resolver in the
 /// user's processes, or that `su`'s PAM session may read as the login's own: the seat, terminal,
-/// class and runtime folder that `pam_systemd` registers, and Kerberos's settings (#43). And one
+/// class and runtime folder that `pam_systemd` registers, and Kerberos's settings (#43); and those
+/// that name files, folders or sockets to trust, as `TMPDIR`, `TZDIR`, `XAUTHORITY`, `SYSTEMD_*`,
+/// or a `TZ` with a path (#49). And one
 /// that has characters other than letters, digits, `_` and `-` (they would
 /// break `su`'s list of names to keep), as is a value with a NUL.
 pub fn accepted_env<'a>(
@@ -72,6 +74,10 @@ pub fn may_keep(name: &str, value: &str) -> bool {
         || upper.starts_with("DYLD_")
         || upper.starts_with("XDG_SESSION_")
         || upper.starts_with("KRB5")
+        || upper.starts_with("SYSTEMD_")
+        // A zone by its name, as `Europe/Berlin`, is read from the system's zones; an absolute
+        // path, or one that climbs out of them, reads a file that the client names.
+        || upper == "TZ" && (value.trim_start_matches(':').starts_with('/') || value.contains(".."))
         || [
             "XDG_SEAT",
             "XDG_VTNR",
@@ -83,6 +89,13 @@ pub fn may_keep(name: &str, value: &str) -> bool {
             "HOSTALIASES",
             "RES_OPTIONS",
             "GLIBC_TUNABLES",
+            "TZDIR",
+            "LOCALDOMAIN",
+            "RESOLV_HOST_CONF",
+            "TMPDIR",
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            "DISPLAY",
+            "XAUTHORITY",
         ]
         .contains(&upper.as_str());
     let plain = !name.is_empty()
@@ -364,6 +377,33 @@ mod tests {
         // The session's own names, as `pam_systemd` may read them, not even when named.
         assert_eq!(accept(&["XDG_*", "KRB5*"]), ["XDG_CONFIG_HOME"]);
         assert!(accept(&[]).is_empty());
+    }
+
+    /// Names that root's `su`, PAM or libc may read as files, folders or sockets to trust, and a
+    /// `TZ` that names a file, don't go through even with `*` (#49).
+    #[test]
+    fn names_that_point_at_files_are_refused() {
+        let pair = |n: &str, v: &str| (n.to_owned(), v.to_owned());
+        let sent = [
+            pair("TZ", "Europe/Berlin"),
+            pair("TZ", ":/tmp/zone"),
+            pair("TZ", "UTC"),
+            pair("TZ", "../../tmp/zone"),
+            pair("TZDIR", "/tmp"),
+            pair("LOCALDOMAIN", "evil.example"),
+            pair("RESOLV_HOST_CONF", "/tmp/h"),
+            pair("TMPDIR", "/tmp/x"),
+            pair("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/tmp/bus"),
+            pair("SYSTEMD_PAGER", "sh"),
+            pair("systemd_log_level", "debug"),
+            pair("DISPLAY", ":0"),
+            pair("XAUTHORITY", "/tmp/xa"),
+        ];
+        let kept: Vec<(&str, &str)> = accepted_env(&["*".into()], &sent)
+            .into_iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(kept, [("TZ", "Europe/Berlin"), ("TZ", "UTC")]);
     }
 
     #[test]

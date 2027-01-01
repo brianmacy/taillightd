@@ -29,6 +29,8 @@
   after a first `taillightd run` by hand, another local user could hold it, and no daemon would start. (#49)
 - `taillightd check`, as root on a machine that uses an exit node, says whether the kernel takes the connection
   marks, and names what it likely lacks (`nft_socket`) when it doesn't. (#49)
+- SSH also refuses the client's `TZ` with a path, `TZDIR`, `LOCALDOMAIN`, `RESOLV_HOST_CONF`, `TMPDIR`,
+  `DBUS_SYSTEM_BUS_ADDRESS`, `SYSTEMD_*`, `DISPLAY` and `XAUTHORITY`, whatever the rule's `acceptEnv`. (#49)
 
 ## 0.3.4 (2026-12-31)
 
