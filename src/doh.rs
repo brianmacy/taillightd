@@ -623,6 +623,8 @@ fn truncated(answer: &[u8]) -> bool {
     answer.get(2).is_some_and(|flags| flags & 0x02 != 0)
 }
 
+/// Over UDP with an ID of its own, as DNS over HTTPS clients send 0: one who can send as the
+/// resolver would otherwise only have to hit the port (#49). The answer gets the client's ID back.
 async fn over_udp(query: &[u8], resolver: SocketAddr) -> anyhow::Result<Vec<u8>> {
     let any: SocketAddr = match resolver {
         SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
@@ -631,16 +633,36 @@ async fn over_udp(query: &[u8], resolver: SocketAddr) -> anyhow::Result<Vec<u8>>
     let socket = UdpSocket::bind(any).await?;
     crate::exit_use::own(&socket)?;
     socket.connect(resolver).await?;
-    socket.send(query).await?;
+    let mut sent = query.to_vec();
+    sent[..2].copy_from_slice(&rand::random::<u16>().to_be_bytes());
+    socket.send(&sent).await?;
     // One byte more, to tell an answer that didn't fit.
     let mut buf = vec![0; UDP_ANSWER + 1];
     loop {
         let len = socket.recv(&mut buf).await?;
-        // Only the answer to this query: the same ID.
-        if len >= HEADER && buf[..2] == query[..2] {
+        if answers(&sent, &buf[..len]) {
             buf.truncate(len);
+            buf[..2].copy_from_slice(&query[..2]);
             return Ok(buf);
         }
+    }
+}
+
+/// Whether `answer` is the answer to `query`: the same ID, and the same question (#49). A query
+/// that has more than one question, or none, matches on its ID and count only.
+fn answers(query: &[u8], answer: &[u8]) -> bool {
+    if answer.len() < HEADER || query.len() < HEADER || answer[..2] != query[..2] {
+        return false;
+    }
+    if answer[4..6] != query[4..6] {
+        return false;
+    }
+    match (query[4..6] == [0, 1])
+        .then(|| question_end(query))
+        .flatten()
+    {
+        Some(end) => answer.get(HEADER..end) == query.get(HEADER..end),
+        None => true,
     }
 }
 
@@ -665,6 +687,51 @@ mod tests {
     use tokio::net::TcpStream;
 
     use super::*;
+
+    /// An answer counts only with the ID that was sent upstream and the same question, and the
+    /// client gets its own ID back (#49).
+    #[test]
+    fn answers_are_matched_on_id_and_question() {
+        let asked = query();
+        let mut answer = asked.clone();
+        answer[2] |= 0x80;
+        assert!(answers(&asked, &answer));
+        let mut other_id = answer.clone();
+        other_id[1] ^= 1;
+        assert!(!answers(&asked, &other_id));
+        let mut other_name = answer.clone();
+        other_name[HEADER + 1] = b'x';
+        assert!(!answers(&asked, &other_name));
+        let mut other_type = answer.clone();
+        let end = question_end(&asked).unwrap();
+        other_type[end - 3] = 28;
+        assert!(!answers(&asked, &other_type));
+        assert!(!answers(&asked, &answer[..HEADER]));
+    }
+
+    /// A forged answer with the client's ID, sent before the real one, is passed over.
+    #[tokio::test]
+    async fn the_upstream_id_is_its_own() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let resolver = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0; 512];
+            let (len, from) = socket.recv_from(&mut buf).await.unwrap();
+            let mut answer = buf[..len].to_vec();
+            answer[2] |= 0x80;
+            let mut forged = answer.clone();
+            forged[..2].copy_from_slice(&[0x12, 0x34]);
+            forged.extend([0xde, 0xad]);
+            // The upstream ID is random: one in 65536 is the client's own.
+            if buf[..2] != [0x12, 0x34] {
+                socket.send_to(&forged, from).await.unwrap();
+            }
+            socket.send_to(&answer, from).await.unwrap();
+        });
+        let got = over_udp(&query(), resolver).await.unwrap();
+        assert_eq!(got[..2], [0x12, 0x34]);
+        assert_eq!(got.len(), query().len(), "not the forged answer");
+    }
 
     /// A query for `example.com` A, with ID 0x1234.
     fn query() -> Vec<u8> {

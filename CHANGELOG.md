@@ -19,6 +19,9 @@
   the node itself and the subnets it offers are reached. (#49)
 - Before the sign-in under `when_gone: block`, the watch over the block could keep one core busy once the
   settings stopped blocking while a repair waited for its pause; it now wakes once when the pause is over. (#49)
+- DNS for exit node clients: each query to a resolver over UDP gets an ID of its own, and an answer counts only
+  with that ID and the same question. Clients of DNS over HTTPS send ID 0, so one who could send as the resolver
+  had only its port to guess. (#49)
 
 ## 0.3.4 (2026-12-31)
 
