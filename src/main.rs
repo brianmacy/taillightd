@@ -187,18 +187,7 @@ fn main() -> anyhow::Result<()> {
             _ if rules_only => block_on(exit_node_rules_off(&path)),
             _ => block_on(set_exit_node(&path, None)),
         },
-        "check" => {
-            let config = Config::load(&path)?;
-            println!("{} is valid; offers {:?}", path.display(), config.routes());
-            // Whether the kernel takes the connection marks that using an exit node needs (#49).
-            if config.exit_node.uses() && config.firewall == config::Firewall::Own {
-                match block_on(exit_use::check_marks(&config.tun.name))? {
-                    None => println!("the kernel takes the connection marks"),
-                    Some(why) => println!("the connection marks: {why}"),
-                }
-            }
-            Ok(())
-        }
+        "check" => check(&path),
         "status" => {
             let config = Config::load(&path)?;
             let status = block_on(control::status(&config.socket))?;
@@ -287,6 +276,23 @@ fn log() {
 /// spans are kept only when some part logs at debug or finer; lines then lose their prefixes.
 fn spans_wanted(levels: &EnvFilter) -> bool {
     levels.max_level_hint() >= Some(LevelFilter::DEBUG)
+}
+
+/// `taillightd check`: whether the settings at `path` are valid, and with them, whether the kernel
+/// takes the connection marks that using an exit node needs (#49). It fails only for settings
+/// that aren't valid: it is the service's `ExecStartPre`, and a daemon that can't mark connections
+/// still runs and says so, so a refusal is only a warning.
+fn check(path: &std::path::Path) -> anyhow::Result<()> {
+    let config = Config::load(path)?;
+    println!("{} is valid; offers {:?}", path.display(), config.routes());
+    if config.exit_node.uses() && config.firewall == config::Firewall::Own {
+        match block_on(exit_use::check_marks(&config.tun.name)) {
+            Ok(None) => println!("the kernel takes the connection marks"),
+            Ok(Some(why)) => println!("the connection marks: {why}"),
+            Err(error) => eprintln!("warning: {error:#}"),
+        }
+    }
+    Ok(())
 }
 
 fn block_on<T>(work: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
@@ -3671,6 +3677,52 @@ while True:
         }
         firewall::remove().await.unwrap();
         pass::remove().await.unwrap();
+    }
+
+    /// `taillightd check` is the service's `ExecStartPre`: a kernel that refuses the connection
+    /// marks, or an nft that can't be run, makes it warn, not fail, so the daemon still starts.
+    #[test]
+    fn check_warns_of_refused_marks_but_passes() {
+        crate::testing::in_own_process("tests::check_in_this_process");
+    }
+
+    #[test]
+    #[ignore = "run by check_warns_of_refused_marks_but_passes, in a process of its own"]
+    fn check_in_this_process() {
+        use std::os::unix::fs::PermissionsExt;
+        if !crate::testing::own_process() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let example = include_str!("../config/taillightd.example.yaml");
+        let settings = dir.path().join("taillightd.yaml");
+        std::fs::write(
+            &settings,
+            example
+                .replace("  offer: true\n", "  offer: false\n")
+                .replace("  # use: egress-2\n", "  use: egress-2\n"),
+        )
+        .unwrap();
+        assert!(Config::load(&settings).unwrap().exit_node.uses());
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let nft = bin.join("nft");
+        std::fs::write(
+            &nft,
+            "#!/bin/sh\necho 'Error: Could not process rule: No such file or directory' >&2\n\
+             echo 'socket transparent 1' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&nft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // SAFETY: this test runs alone in its process.
+        unsafe { std::env::set_var("PATH", &bin) };
+        check(&settings).expect("refused marks");
+        // No nft at all.
+        std::fs::remove_file(&nft).unwrap();
+        check(&settings).expect("no nft");
+        // Settings that aren't valid still fail.
+        std::fs::write(&settings, "tun: [\n").unwrap();
+        assert!(check(&settings).is_err());
     }
 
     #[test]
