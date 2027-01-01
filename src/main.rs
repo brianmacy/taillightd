@@ -1187,7 +1187,9 @@ async fn use_while_named(
         }
         let nodes = device.peers().await?;
         let paths = device.peer_paths().await.unwrap_or_default();
-        let peers = exit_auto::peers(&nodes, &paths, exit_auto::measures(&exit.use_nodes));
+        let mut peers = exit_auto::peers(&nodes, &paths, exit_auto::measures(&exit.use_nodes));
+        let ours = device.self_node().await?.tailnet;
+        exit_auto::keep_auto_off_shared(&mut peers, &nodes, ours.as_deref(), &exit.use_nodes);
         let at = tokio::time::Instant::now();
         let busy = traffic.note(daemon.counters.to_tailnet.load(Relaxed), at);
         let choice = failover.choose(&exit.wanted(), &peers, traffic.quiet(at), at.into_std());

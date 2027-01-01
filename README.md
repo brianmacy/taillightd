@@ -192,7 +192,8 @@ exit_node:
 ```
 
 `use` may also be a list, tried in order, with `auto` for any other node that offers itself:
-`use: [egress-2, egress-3, auto]`. The choice is Taillight's (its ADR 0007, through the
+`use: [egress-2, egress-3, auto]`. `auto` leaves out nodes shared in from another tailnet unless control marks them
+as suggested exit nodes (`suggest-exit-node`); named in the list, they are used. The choice is Taillight's (its ADR 0007, through the
 `taillight-exitnodes` crate). A round of DNS probes through the node in use (a query for the root's
 name servers to `exit_node.resolvers`, every 2 s while the machine sends, every 10 s while it is quiet)
 fails it after two rounds without an answer, or at once when the tunnel says the node is gone; a round

@@ -35,6 +35,8 @@
   local user connecting from many of its addresses can't take all 64. (#49)
 - SSH: a rule's time limit now counts from the login, not from each session, so one checked connection can no
   longer go on for ever by opening new sessions. (#49)
+- `auto` no longer takes an exit node shared in from another tailnet unless control marks it as a suggested
+  exit node, as Taillight does; one named in `use` is still taken.
 
 ## 0.3.4 (2026-12-31)
 

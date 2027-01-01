@@ -77,6 +77,38 @@ pub fn peers(
         .collect()
 }
 
+/// The node capability with which control marks a suggested exit node, Go's
+/// `nodecap.SuggestExitNode`.
+const SUGGEST_EXIT_NODE: &str = "suggest-exit-node";
+
+/// Keeps `auto` off peers shared in from another tailnet, those whose tailnet isn't `ours` (all,
+/// without `ours`), unless control marked them as suggested exit nodes: all traffic would go
+/// through a device of somebody else's that the user never chose. One that `list` names is still
+/// taken, as Taillight does. `peers` are those of `nodes`, in order.
+pub fn keep_auto_off_shared(
+    peers: &mut [Peer],
+    nodes: &[tailscale::NodeInfo],
+    ours: Option<&str>,
+    list: &[String],
+) {
+    if !list.iter().any(|name| name == taillight_exitnodes::AUTO) {
+        return;
+    }
+    let named: Vec<String> = list
+        .iter()
+        .filter(|name| *name != taillight_exitnodes::AUTO)
+        .filter_map(|name| taillight_exitnodes::find(peers, name).ok())
+        .map(|peer| peer.id.clone())
+        .collect();
+    for (peer, node) in peers.iter_mut().zip(nodes) {
+        let shared_in = ours.is_none() || node.tailnet.as_deref() != ours;
+        let suggested = node.node_capabilities.contains_key(SUGGEST_EXIT_NODE);
+        if shared_in && !suggested && !named.contains(&peer.id) {
+            peer.offers_exit_node = false;
+        }
+    }
+}
+
 /// Whether the exit nodes of `list` are probed and pinged: when there is a choice, more than one
 /// name or `auto`. One name alone stays in use while it is online, as before lists, however slow
 /// it is or whatever DNS its owner lets through.
@@ -468,6 +500,40 @@ mod tests {
         let text = node.to_string();
         let wire: ts_control_serde::Node = serde_json::from_str(&text).unwrap();
         tailscale::NodeInfo::from(&wire)
+    }
+
+    /// `auto` takes a node shared in from another tailnet only where control suggests it, or the
+    /// list names it; a list without `auto` is left as it is.
+    #[test]
+    fn auto_takes_a_shared_in_node_only_where_control_suggests_it() {
+        let nodes = [
+            node(serde_json::json!({})),
+            node(
+                serde_json::json!({"ID": 2, "StableID": "n2", "Name": "far.other.ts.net.",
+                "Key": "nodekey:0000000000000000000000000000000000000000000000000000000000000002"}),
+            ),
+            node(
+                serde_json::json!({"ID": 3, "StableID": "n3", "Name": "kind.other.ts.net.",
+                "Key": "nodekey:0000000000000000000000000000000000000000000000000000000000000003",
+                "CapMap": {"suggest-exit-node": null}}),
+            ),
+        ];
+        let offered = |list: &[&str], ours: Option<&str>| {
+            let list: Vec<String> = list.iter().map(|name| name.to_string()).collect();
+            let mut peers = peers(&nodes, &[], true);
+            keep_auto_off_shared(&mut peers, &nodes, ours, &list);
+            peers
+                .iter()
+                .filter(|peer| peer.offers_exit_node)
+                .map(|peer| peer.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let ours = Some("example.ts.net");
+        assert_eq!(offered(&["auto"], ours), ["n1", "n3"]);
+        assert_eq!(offered(&["far", "auto"], ours), ["n1", "n2", "n3"]);
+        assert_eq!(offered(&["egress-1", "far"], ours), ["n1", "n2", "n3"]);
+        // Without our own tailnet's name, every node counts as shared in.
+        assert_eq!(offered(&["auto"], None), ["n3"]);
     }
 
     #[test]
