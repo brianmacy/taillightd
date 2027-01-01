@@ -3003,8 +3003,6 @@ while True:
         }
     }
 
-    /// The exit node's rules are put back at once the first time, then after pauses that grow while
-    /// they keep being taken away, and at once again after a quiet minute (#43).
     /// A held look wakes once when its pause is over, not again and again while nothing takes it
     /// (#49): the settings may have stopped blocking meanwhile.
     #[tokio::test]
@@ -3019,6 +3017,8 @@ while True:
         assert!(again.is_err(), "woken again at once");
     }
 
+    /// The exit node's rules are put back at once the first time, then after pauses that grow while
+    /// they keep being taken away, and at once again after a quiet minute (#43).
     #[test]
     fn repairs_wait_longer_while_they_keep_coming() {
         let start = tokio::time::Instant::now();

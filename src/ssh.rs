@@ -1345,13 +1345,15 @@ fn quoted(word: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// Loopback sources that the daemon can't place share one source's places, whatever their
     /// addresses; a device and other sources keep their own (#49).
     #[test]
     fn unplaced_loopback_sources_share_one_source_s_places() {
-        let counts = super::Counts::default();
+        let counts = Counts::default();
         let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
-        let unplaced: Vec<_> = (0..super::PER_PEER)
+        let unplaced: Vec<_> = (0..PER_PEER)
             .map(|i| {
                 counts
                     .device_place(None, ip(&format!("127.0.0.{}", i + 2)))
@@ -1375,7 +1377,7 @@ mod tests {
         let accept = vec!["LC_*".to_string()];
         let big = "x".repeat(64 << 10);
         // Names the login's rule doesn't accept, once it is allowed: none kept.
-        let mut budget = super::VariableBudget::default();
+        let mut budget = VariableBudget::default();
         for i in 0..1000 {
             assert!(!budget.take(&format!("FOO{i}"), "1", Some(&accept)));
         }
@@ -1388,22 +1390,20 @@ mod tests {
         assert!(!budget.take("LC_A", "a\0b", None));
         assert_eq!((budget.count, budget.bytes), (0, 0));
         // Fitting ones until the connection's total, which its sessions share: one budget.
-        let value = "y".repeat(super::LONGEST_VALUE - 8);
-        let fit = super::MOST_VARIABLE_BYTES / super::LONGEST_VALUE;
+        let value = "y".repeat(LONGEST_VALUE - 8);
+        let fit = MOST_VARIABLE_BYTES / LONGEST_VALUE;
         for i in 0..fit {
             assert!(budget.take(&format!("LC_{i:05}"), &value, None), "{i}");
         }
         assert!(!budget.take("LC_LAST", &value, None));
-        assert!(budget.bytes <= super::MOST_VARIABLE_BYTES);
+        assert!(budget.bytes <= MOST_VARIABLE_BYTES);
         // And no more than MOST_VARIABLES of small ones.
-        let mut budget = super::VariableBudget::default();
+        let mut budget = VariableBudget::default();
         let kept = (0..2000)
             .filter(|i| budget.take(&format!("LC_{i}"), "", None))
             .count();
-        assert_eq!(kept, super::MOST_VARIABLES);
+        assert_eq!(kept, MOST_VARIABLES);
     }
-
-    use super::*;
 
     #[test]
     fn the_host_key_stays_the_same_and_private() {

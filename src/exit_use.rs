@@ -841,7 +841,6 @@ pub fn marks_ruleset(tun: &str, gateways: &[Gateway]) -> String {
 static INSTALLED: std::sync::Mutex<Option<(String, Vec<serde_json::Value>)>> =
     std::sync::Mutex::new(None);
 
-/// Installs the marks table, replacing it, with the refusals of `gateways`.
 /// What `taillightd check` says of the connection marks: whether the kernel takes their table,
 /// which nft only checks (`-c`), changing nothing (#49). `Ok(None)`: it does. `Ok(Some(why))`:
 /// not checked, as without root. An error: it doesn't, with the kernel's part that is likely
@@ -877,6 +876,7 @@ fn marks_refused(error: &str) -> anyhow::Result<Option<String>> {
     )
 }
 
+/// Installs the marks table, replacing it, with the refusals of `gateways`.
 pub async fn mark_connections(tun: &str, gateways: &[Gateway]) -> anyhow::Result<()> {
     let ruleset = marks_ruleset(tun, gateways);
     crate::firewall::nft(&ruleset)
@@ -1004,21 +1004,21 @@ pub async fn unmark_connections() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// `taillightd check` names what the kernel likely lacks when it refuses the marks (#49).
     #[test]
     fn refused_marks_name_the_missing_module() {
-        let socket = super::marks_refused("Error: Could not process rule: No such file or directory\n  socket transparent { 0, 1 }").unwrap_err();
+        let socket = marks_refused("Error: Could not process rule: No such file or directory\n  socket transparent { 0, 1 }").unwrap_err();
         assert!(format!("{socket:#}").contains("nft_socket"), "{socket:#}");
-        let other = super::marks_refused("Error: syntax error").unwrap_err();
+        let other = marks_refused("Error: syntax error").unwrap_err();
         assert!(format!("{other:#}").contains("nft_ct"), "{other:#}");
         assert!(
-            super::marks_refused("Error: Operation not permitted")
+            marks_refused("Error: Operation not permitted")
                 .unwrap()
                 .is_some()
         );
     }
-
-    use super::*;
 
     fn net(s: &str) -> IpNet {
         s.parse().unwrap()
