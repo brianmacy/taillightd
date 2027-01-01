@@ -842,6 +842,41 @@ static INSTALLED: std::sync::Mutex<Option<(String, Vec<serde_json::Value>)>> =
     std::sync::Mutex::new(None);
 
 /// Installs the marks table, replacing it, with the refusals of `gateways`.
+/// What `taillightd check` says of the connection marks: whether the kernel takes their table,
+/// which nft only checks (`-c`), changing nothing (#49). `Ok(None)`: it does. `Ok(Some(why))`:
+/// not checked, as without root. An error: it doesn't, with the kernel's part that is likely
+/// missing named.
+pub async fn check_marks(tun: &str) -> anyhow::Result<Option<String>> {
+    let out = crate::host::output(
+        tokio::process::Command::new("nft").args(["-c", "-f", "-"]),
+        Some(marks_ruleset(tun, &[]).as_bytes()),
+    )
+    .await
+    .context("running nft")?;
+    if out.status.success() {
+        return Ok(None);
+    }
+    marks_refused(&String::from_utf8_lossy(&out.stderr))
+}
+
+/// [`check_marks`] of nft's answer when it refused the table.
+fn marks_refused(error: &str) -> anyhow::Result<Option<String>> {
+    let error = error.trim();
+    if error.contains("Operation not permitted") {
+        return Ok(Some("not checked: nft needs root for that".into()));
+    }
+    let missing = if error.contains("socket") {
+        "nft_socket (CONFIG_NFT_SOCKET)"
+    } else {
+        "nftables' conntrack or socket matches (nft_ct, nft_socket)"
+    };
+    anyhow::bail!(
+        "the kernel refuses the connection marks, so `when_gone: block` blocks nothing before the \
+         exit node is up unless `block_without_marks` is on, and connections from this machine's \
+         networks get no answers; it likely lacks {missing}: {error}"
+    )
+}
+
 pub async fn mark_connections(tun: &str, gateways: &[Gateway]) -> anyhow::Result<()> {
     let ruleset = marks_ruleset(tun, gateways);
     crate::firewall::nft(&ruleset)
@@ -969,6 +1004,20 @@ pub async fn unmark_connections() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// `taillightd check` names what the kernel likely lacks when it refuses the marks (#49).
+    #[test]
+    fn refused_marks_name_the_missing_module() {
+        let socket = super::marks_refused("Error: Could not process rule: No such file or directory\n  socket transparent { 0, 1 }").unwrap_err();
+        assert!(format!("{socket:#}").contains("nft_socket"), "{socket:#}");
+        let other = super::marks_refused("Error: syntax error").unwrap_err();
+        assert!(format!("{other:#}").contains("nft_ct"), "{other:#}");
+        assert!(
+            super::marks_refused("Error: Operation not permitted")
+                .unwrap()
+                .is_some()
+        );
+    }
+
     use super::*;
 
     fn net(s: &str) -> IpNet {

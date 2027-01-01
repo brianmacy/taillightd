@@ -27,6 +27,8 @@
   or a slow core dump no longer ends it. (#49)
 - The instance lock and a folder made for it are now root's alone (0600 and 0700), also a lock made before:
   after a first `taillightd run` by hand, another local user could hold it, and no daemon would start. (#49)
+- `taillightd check`, as root on a machine that uses an exit node, says whether the kernel takes the connection
+  marks, and names what it likely lacks (`nft_socket`) when it doesn't. (#49)
 
 ## 0.3.4 (2026-12-31)
 

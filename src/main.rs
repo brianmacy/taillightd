@@ -190,6 +190,13 @@ fn main() -> anyhow::Result<()> {
         "check" => {
             let config = Config::load(&path)?;
             println!("{} is valid; offers {:?}", path.display(), config.routes());
+            // Whether the kernel takes the connection marks that using an exit node needs (#49).
+            if config.exit_node.uses() && config.firewall == config::Firewall::Own {
+                match block_on(exit_use::check_marks(&config.tun.name))? {
+                    None => println!("the kernel takes the connection marks"),
+                    Some(why) => println!("the connection marks: {why}"),
+                }
+            }
             Ok(())
         }
         "status" => {

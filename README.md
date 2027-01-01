@@ -54,6 +54,8 @@ tailnet. What it does:
 - A second `taillightd run` refuses to start
   beside a running one, whatever its state folder: they would share the firewall rules. Its lock and a folder
   it makes for it are root's alone, so that no other user can hold it.
+- `taillightd check` checks the settings, and on a machine that uses an exit node, as root, whether the kernel
+  takes the connection marks, naming what it likely lacks (`nft_socket`) when it doesn't.
 - Lets the tailnet log in with SSH, as its policy allows, if you turn that on.
 - Or uses another node as this machine's exit node, instead of being one (see below).
 - Uses post-quantum handshakes only, checked at compile time. Tailscale clients older than 1.106, or
