@@ -1785,16 +1785,27 @@ fn runs(dir: &std::path::Path) -> bool {
     )
 }
 
+/// Takes the lock in `dir`. A folder it makes is root's alone, and so is the lock, also one made
+/// before: a local user who could open it could hold it, and no daemon would start (#49).
 fn lock(dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
     use rustix::fs::{FlockOperation, flock};
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(INSTANCE_LOCK);
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
+        .mode(0o600)
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("making {} root's alone", path.display()))?;
     match flock(&file, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(file),
         Err(rustix::io::Errno::WOULDBLOCK) => bail!(
@@ -3692,6 +3703,29 @@ while True:
         assert!(!runs(dir.path()), "stopped");
         // Seeing it didn't take it.
         let _again = lock(dir.path()).unwrap();
+    }
+
+    /// The lock and a folder made for it are the owner's alone, also a lock made before (#49).
+    #[test]
+    fn the_lock_is_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let made = dir.path().join("run");
+        drop(lock(&made).unwrap());
+        assert_eq!(mode(&made), 0o700);
+        assert_eq!(mode(&made.join(INSTANCE_LOCK)), 0o600);
+        let before = dir.path().join("before");
+        std::fs::create_dir(&before).unwrap();
+        std::fs::write(before.join(INSTANCE_LOCK), "").unwrap();
+        std::fs::set_permissions(
+            before.join(INSTANCE_LOCK),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        drop(lock(&before).unwrap());
+        assert_eq!(mode(&before.join(INSTANCE_LOCK)), 0o600);
     }
 
     #[test]

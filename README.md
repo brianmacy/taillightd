@@ -52,7 +52,8 @@ tailnet. What it does:
   file can't be written, `down` warns that the hold lasts only while the daemon runs, and `status` says so
   (`Hold`); a file there that can't be read holds the routes back too. All of these need root, as `status` does.
 - A second `taillightd run` refuses to start
-  beside a running one, whatever its state folder: they would share the firewall rules.
+  beside a running one, whatever its state folder: they would share the firewall rules. Its lock and a folder
+  it makes for it are root's alone, so that no other user can hold it.
 - Lets the tailnet log in with SSH, as its policy allows, if you turn that on.
 - Or uses another node as this machine's exit node, instead of being one (see below).
 - Uses post-quantum handshakes only, checked at compile time. Tailscale clients older than 1.106, or

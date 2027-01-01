@@ -25,6 +25,8 @@
 - `taillightd down`'s hold over a crash is now aged by the machine's uptime and boot, not by the file's time,
   and lasts 5 minutes instead of one before a start counts as one with no daemon running: a step of the clock
   or a slow core dump no longer ends it. (#49)
+- The instance lock and a folder made for it are now root's alone (0600 and 0700), also a lock made before:
+  after a first `taillightd run` by hand, another local user could hold it, and no daemon would start. (#49)
 
 ## 0.3.4 (2026-12-31)
 
