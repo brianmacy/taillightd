@@ -133,13 +133,15 @@ pub fn cgnat_gateways(
 }
 
 /// The links whose new connections a host that uses an exit node forwards into the tunnel, when
-/// the settings name none (#47): virtual links that carry no default route, IPv4 or IPv6, in the
-/// main table, as a container's or a VM's bridge doesn't. Not a network card or a link on one (a
-/// VLAN, a bond, a bridge with a card as its port), where a LAN's neighbours could route through
-/// this host even without a default route there, as on a second card, or one whose default route
-/// is in another table or gone for a moment; not an uplink; not a bridge's port, whose traffic
-/// comes in on the bridge; not `tun`, loopback or the exit node's drop link. A host that routes a
-/// LAN through the exit node names its link in `exit_node.forward_from`.
+/// the settings name none (#47): virtual Ethernet links that carry no default route, IPv4 or IPv6,
+/// in the main table, as a container's or a VM's bridge doesn't. Not a network card or a link on
+/// one (a VLAN, a bond, a bridge with a card as its port), where a LAN's neighbours could route
+/// through this host even without a default route there, as on a second card, or one whose default
+/// route is in another table or gone for a moment; not a VPN's link or another that isn't
+/// Ethernet (tun, WireGuard, PPP, IP tunnels), which has other people's machines on its far side;
+/// not an uplink; not a bridge's port, whose traffic comes in on the bridge; not `tun`, loopback
+/// or the exit node's drop link. A host that routes a LAN or a VPN through the exit node names its
+/// link in `exit_node.forward_from`.
 pub fn local_links(tun: &str) -> Vec<String> {
     let net = std::path::Path::new("/sys/class/net");
     let links: Vec<Link> = std::fs::read_dir(net)
@@ -149,6 +151,8 @@ pub fn local_links(tun: &str) -> Vec<String> {
                 .map(|name| Link {
                     hardware: on_hardware(net, &name, 0),
                     bridge_port: net.join(&name).join("brport").exists(),
+                    ethernet: std::fs::read_to_string(net.join(&name).join("type"))
+                        .is_ok_and(|kind| kind.trim() == ETHERNET),
                     name,
                 })
                 .collect()
@@ -163,6 +167,9 @@ pub fn local_links(tun: &str) -> Vec<String> {
     )
 }
 
+/// `/sys/class/net/X/type` of an Ethernet link (`ARPHRD_ETHER`).
+const ETHERNET: &str = "1";
+
 /// A link as [`local_links`] sees it.
 #[derive(Debug, Clone)]
 pub struct Link {
@@ -171,6 +178,9 @@ pub struct Link {
     pub hardware: bool,
     /// A bridge's port.
     pub bridge_port: bool,
+    /// Of type Ethernet, as bridges, veth and a VM's tap are; a tun or WireGuard link, PPP or an
+    /// IP tunnel is not.
+    pub ethernet: bool,
 }
 
 /// Whether the link `name` in `net` (`/sys/class/net`) is a device's, a card's, or stands on such
@@ -218,7 +228,8 @@ pub fn local_links_in(links: &[Link], routes_v4: &str, routes_v6: &str, tun: &st
         .iter()
         .filter(|link| {
             let name = link.name.as_str();
-            !link.hardware
+            link.ethernet
+                && !link.hardware
                 && !link.bridge_port
                 && name != tun
                 && name != "lo"
@@ -250,15 +261,16 @@ fn tell_links(using: bool, links: &[String]) {
     if links.is_empty() {
         tracing::info!(
             "using an exit node: nothing the host forwards goes into the tunnel, as it has no \
-             virtual link without a default route; not from network cards or the links on them \
-             either: a LAN routed through the exit node needs its link in exit_node.forward_from"
+             virtual Ethernet link without a default route; not from network cards, the links on \
+             them or VPNs either: a LAN or VPN routed through the exit node needs its link in \
+             exit_node.forward_from"
         );
     } else {
         tracing::info!(
             ?links,
             "using an exit node: what the host forwards from these links goes into the tunnel as \
-             this node; not from network cards, the links on them or the uplinks: a LAN routed \
-             through the exit node needs its link in exit_node.forward_from"
+             this node; not from network cards, the links on them, VPNs or the uplinks: a LAN or \
+             VPN routed through the exit node needs its link in exit_node.forward_from"
         );
     }
 }
@@ -1105,18 +1117,27 @@ mod tests {
         assert!(!offering.following(&off, false).exit);
     }
 
-    /// Links that carry a default route, IPv4 or IPv6, are uplinks; cards and links on them, and
-    /// bridges' ports, are not the host's own either; the other links are (#47).
+    /// Links that carry a default route, IPv4 or IPv6, are uplinks; cards and links on them,
+    /// bridges' ports and links that aren't Ethernet, as a VPN's, are not the host's own either;
+    /// the other links are (#47).
     #[test]
     fn local_links_are_virtual_ones_without_a_default_route() {
         let link = |name: &str| Link {
             name: name.into(),
             hardware: false,
             bridge_port: false,
+            ethernet: true,
         };
         let links = [
             link("lo"),
-            link("wg0"),
+            Link {
+                ethernet: false,
+                ..link("wg0")
+            },
+            Link {
+                ethernet: false,
+                ..link("tun1")
+            },
             Link {
                 hardware: true,
                 ..link("eth0")
@@ -1154,7 +1175,7 @@ mod tests {
         // not the cards or what stands on them.
         assert_eq!(
             local_links_in(&links, "", "", "taillight0"),
-            ["docker0", "virbr0", "wg0"]
+            ["docker0", "virbr0"]
         );
     }
 
@@ -2098,6 +2119,19 @@ mod tests {
         must("ip link del tlport0");
         assert_eq!(local_links("tltun"), ["tlbr0", "tlbr1"]);
         must("ip link del tlbr1");
+        // A VPN's link, as WireGuard's or another tun, has other people's machines on its far
+        // side: never the host's own, with no device and no default route as it may be.
+        must("ip tuntap add dev tlvpn0 mode tun");
+        must("ip link set tlvpn0 up");
+        for kind in ["wireguard", "ipip"] {
+            if !sh(&format!("ip link add tl{kind}0 type {kind}")) {
+                println!("no {kind} links in this kernel: not tried");
+            }
+        }
+        assert_eq!(local_links("tltun"), ["tlbr0"]);
+        for link in ["tlvpn0", "tlwireguard0", "tlipip0"] {
+            sh(&format!("ip link del {link}"));
+        }
 
         let using = Rules {
             tun: "tltun".into(),

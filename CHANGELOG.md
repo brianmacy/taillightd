@@ -4,10 +4,10 @@
 
 ### Changed
 
-- A machine that uses an exit node and routes a LAN through it must now name the LAN's link in
-  `exit_node.forward_from`: without that setting, nothing from a network card, or a VLAN, bond or bridge on one,
-  goes into the tunnel, with or without a default route there. Containers' and VMs' own bridges need no
-  setting. (#47)
+- A machine that uses an exit node and routes a LAN or a VPN through it must now name that link in
+  `exit_node.forward_from`: without that setting, nothing from a network card, a VLAN, bond or bridge on one,
+  or a link that isn't Ethernet (WireGuard, tun, PPP, IP tunnels) goes into the tunnel, with or without a
+  default route there. Containers' and VMs' own bridges need no setting. (#47)
 
 ### Fixed
 
