@@ -574,7 +574,7 @@ impl Handler for Connection {
             login: self.login.subscribe(),
             unshown: self.unshown.clone(),
             settings: self.settings.clone(),
-            variables: self.variables.clone(),
+            variables: VariableShare::new(self.variables.clone()),
             peer: self.peer,
             own: self.own,
         };
@@ -852,6 +852,48 @@ impl VariableBudget {
     }
 }
 
+/// A session's share of its connection's [`VariableBudget`]: what it took is given back when it
+/// ends, or its task is dropped, so that a connection that opens many sessions one after another
+/// (OpenSSH's `ControlMaster`, Ansible) keeps their variables, while those open at once stay within
+/// the connection's bounds.
+struct VariableShare {
+    budget: Arc<std::sync::Mutex<VariableBudget>>,
+    count: usize,
+    bytes: usize,
+}
+
+impl VariableShare {
+    fn new(budget: Arc<std::sync::Mutex<VariableBudget>>) -> Self {
+        Self {
+            budget,
+            count: 0,
+            bytes: 0,
+        }
+    }
+
+    /// As [`VariableBudget::take`], counted as this session's.
+    fn take(&mut self, name: &str, value: &str, accept: Option<&[String]>) -> bool {
+        let keep = self
+            .budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(name, value, accept);
+        if keep {
+            self.count += 1;
+            self.bytes += name.len() + value.len();
+        }
+        keep
+    }
+}
+
+impl Drop for VariableShare {
+    fn drop(&mut self) {
+        let mut budget = self.budget.lock().unwrap_or_else(|e| e.into_inner());
+        budget.count -= self.count;
+        budget.bytes -= self.bytes;
+    }
+}
+
 /// The terminal that a client asked for.
 #[derive(Debug, Clone)]
 struct Terminal {
@@ -894,7 +936,7 @@ struct SessionTask {
     login: watch::Receiver<Option<Login>>,
     unshown: Unshown,
     settings: Arc<Settings>,
-    variables: Arc<std::sync::Mutex<VariableBudget>>,
+    variables: VariableShare,
     peer: SocketAddr,
     own: SocketAddr,
 }
@@ -925,7 +967,7 @@ impl SessionTask {
     /// What the client wants to run, and the variables it sent meanwhile (which the policy
     /// decides about later). `None` if it goes away before it says so.
     async fn wanted(
-        &self,
+        &mut self,
         requests: &mut ChannelReadHalf,
         sent_env: &mut Vec<(String, String)>,
     ) -> anyhow::Result<Option<(Program, Option<Terminal>)>> {
@@ -977,11 +1019,9 @@ impl SessionTask {
                         Some(Login::Allowed(grant)) => Some(grant.accept_env.clone()),
                         _ => None,
                     };
-                    let keep = self.variables.lock().expect("variables").take(
-                        &variable_name,
-                        &variable_value,
-                        accept.as_deref(),
-                    );
+                    let keep =
+                        self.variables
+                            .take(&variable_name, &variable_value, accept.as_deref());
                     if keep {
                         sent_env.push((variable_name, variable_value));
                     }
@@ -1403,6 +1443,34 @@ mod tests {
             .filter(|i| budget.take(&format!("LC_{i}"), "", None))
             .count();
         assert_eq!(kept, MOST_VARIABLES);
+    }
+
+    /// A session's variables count against its connection only while it lasts: many sessions one
+    /// after another over one connection keep theirs, and those open at once stay within the
+    /// connection's bound (#48).
+    #[test]
+    fn a_session_gives_its_variables_back_when_it_ends() {
+        let budget = Arc::new(std::sync::Mutex::new(super::VariableBudget::default()));
+        for session in 0..3000 {
+            let mut share = super::VariableShare::new(budget.clone());
+            for name in ["LANG", "LC_ALL", "LC_CTYPE"] {
+                assert!(share.take(name, "C.UTF-8", None), "session {session}");
+            }
+        }
+        let left = budget.lock().unwrap();
+        assert_eq!((left.count, left.bytes), (0, 0));
+        drop(left);
+        let mut open: Vec<_> = (0..2000)
+            .map(|_| super::VariableShare::new(budget.clone()))
+            .collect();
+        let kept = open
+            .iter_mut()
+            .map(|share| share.take("LANG", "C.UTF-8", None))
+            .filter(|kept| *kept)
+            .count();
+        assert_eq!(kept, super::MOST_VARIABLES);
+        open.truncate(10);
+        assert!(super::VariableShare::new(budget.clone()).take("LANG", "C", None));
     }
 
     #[test]
