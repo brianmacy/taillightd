@@ -17,6 +17,8 @@
 - A node that offers no exit node (`offer: false`), or that `taillightd down` holds back, forwarded what the
   tailnet's rules let a client send it to the internet too. Now, in its table and in the forwarding path, only
   the node itself and the subnets it offers are reached. (#49)
+- Before the sign-in under `when_gone: block`, the watch over the block could keep one core busy once the
+  settings stopped blocking while a repair waited for its pause; it now wakes once when the pause is over. (#49)
 
 ## 0.3.4 (2026-12-31)
 

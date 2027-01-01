@@ -602,12 +602,7 @@ async fn keep_the_block(
                 None => std::future::pending().await,
             }
         };
-        let repair_again = async {
-            match repairs.held {
-                true => tokio::time::sleep_until(repairs.next).await,
-                false => std::future::pending().await,
-            }
-        };
+        let repair_again = repairs.wait();
         let look = tokio::select! {
             _ = every.tick() => networks.is_none() || (own && ruleset.is_none()),
             seen = networks_changed => {
@@ -1392,12 +1387,7 @@ async fn use_while_named(
                 None => std::future::pending().await,
             }
         };
-        let repair_again = async {
-            match repairs.held {
-                true => tokio::time::sleep_until(repairs.next).await,
-                false => std::future::pending().await,
-            }
-        };
+        let repair_again = repairs.wait();
         let marks_again = async {
             match &unmarked {
                 Some(unmarked) => tokio::time::sleep_until(unmarked.at).await,
@@ -1540,6 +1530,16 @@ impl Repairs {
             pause: Duration::ZERO,
             held: false,
         }
+    }
+
+    /// Until a held look may be taken, then no longer held; never while none is. So a look that
+    /// isn't taken then, as the settings stop blocking, doesn't wake it at once again (#49).
+    async fn wait(&mut self) {
+        if !self.held {
+            return std::future::pending().await;
+        }
+        tokio::time::sleep_until(self.next).await;
+        self.held = false;
     }
 
     /// The rules were put back at `now`.
@@ -2985,6 +2985,20 @@ while True:
 
     /// The exit node's rules are put back at once the first time, then after pauses that grow while
     /// they keep being taken away, and at once again after a quiet minute (#43).
+    /// A held look wakes once when its pause is over, not again and again while nothing takes it
+    /// (#49): the settings may have stopped blocking meanwhile.
+    #[tokio::test]
+    async fn a_held_repair_wakes_once() {
+        let mut repairs = Repairs::new(tokio::time::Instant::now());
+        repairs.held = true;
+        tokio::time::timeout(Duration::from_secs(1), repairs.wait())
+            .await
+            .expect("woken when its pause is over");
+        assert!(!repairs.held);
+        let again = tokio::time::timeout(Duration::from_millis(100), repairs.wait()).await;
+        assert!(again.is_err(), "woken again at once");
+    }
+
     #[test]
     fn repairs_wait_longer_while_they_keep_coming() {
         let start = tokio::time::Instant::now();
