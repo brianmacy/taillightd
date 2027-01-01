@@ -137,8 +137,8 @@ pub fn cgnat_gateways(
 /// main table, as a container's or a VM's bridge doesn't. Not a network card or a link on one (a
 /// VLAN, a bond, a bridge with a card as its port), where a LAN's neighbours could route through
 /// this host even without a default route there, as on a second card, or one whose default route
-/// is in another table or gone for a moment; not an uplink; not `tun`, loopback or the exit
-/// node's drop link. A host that routes a
+/// is in another table or gone for a moment; not an uplink; not a bridge's port, whose traffic
+/// comes in on the bridge; not `tun`, loopback or the exit node's drop link. A host that routes a
 /// LAN through the exit node names its link in `exit_node.forward_from`.
 pub fn local_links(tun: &str) -> Vec<String> {
     let net = std::path::Path::new("/sys/class/net");
@@ -148,6 +148,7 @@ pub fn local_links(tun: &str) -> Vec<String> {
                 .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
                 .map(|name| Link {
                     hardware: on_hardware(net, &name, 0),
+                    bridge_port: net.join(&name).join("brport").exists(),
                     name,
                 })
                 .collect()
@@ -168,6 +169,8 @@ pub struct Link {
     pub name: String,
     /// A network card, or a link on one: [`on_hardware`].
     pub hardware: bool,
+    /// A bridge's port.
+    pub bridge_port: bool,
 }
 
 /// Whether the link `name` in `net` (`/sys/class/net`) is a device's, a card's, or stands on such
@@ -216,6 +219,7 @@ pub fn local_links_in(links: &[Link], routes_v4: &str, routes_v6: &str, tun: &st
         .filter(|link| {
             let name = link.name.as_str();
             !link.hardware
+                && !link.bridge_port
                 && name != tun
                 && name != "lo"
                 && name != crate::exit_use::DROP_LINK
@@ -1101,13 +1105,14 @@ mod tests {
         assert!(!offering.following(&off, false).exit);
     }
 
-    /// Links that carry a default route, IPv4 or IPv6, are uplinks; cards and links on them are
-    /// not the host's own either; the other links are (#47).
+    /// Links that carry a default route, IPv4 or IPv6, are uplinks; cards and links on them, and
+    /// bridges' ports, are not the host's own either; the other links are (#47).
     #[test]
     fn local_links_are_virtual_ones_without_a_default_route() {
         let link = |name: &str| Link {
             name: name.into(),
             hardware: false,
+            bridge_port: false,
         };
         let links = [
             link("lo"),
@@ -1125,6 +1130,10 @@ mod tests {
                 ..link("br-lan")
             },
             link("docker0"),
+            Link {
+                bridge_port: true,
+                ..link("veth1a2b3c")
+            },
             link("virbr0"),
             link("taillight0"),
             link("taillight-drop"),
@@ -2079,6 +2088,16 @@ mod tests {
         must("ip -n tllan route add 198.51.100.0/24 via 192.0.2.1");
         crate::host::enable_forwarding().unwrap();
         assert_eq!(local_links("tltun"), ["tlbr0"]);
+        // A bridge's ports are not links of their own: a container's start and stop, which adds
+        // and takes away its veth, leaves the list as it was (#47).
+        must("ip link add tlbr1 type bridge");
+        assert_eq!(local_links("tltun"), ["tlbr0", "tlbr1"]);
+        must("ip link add tlport0 type veth peer name p0 netns tlbox");
+        must("ip link set tlport0 master tlbr1");
+        assert_eq!(local_links("tltun"), ["tlbr0", "tlbr1"]);
+        must("ip link del tlport0");
+        assert_eq!(local_links("tltun"), ["tlbr0", "tlbr1"]);
+        must("ip link del tlbr1");
 
         let using = Rules {
             tun: "tltun".into(),
