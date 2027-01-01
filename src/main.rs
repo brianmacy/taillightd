@@ -3633,15 +3633,17 @@ while True:
             tokio::sync::watch::channel(Arc::new(firewall::Destinations::of(&kept.0)));
         let daemon = Daemon::new(&config, "egress-1".into());
         let (exit_node, followed) = tokio::sync::watch::channel(config.exit_node.clone());
-        let using = "@offered_v4 drop";
+        // Only while using: what the host forwards goes into the tunnel as the node.
+        let using = "saddr != 100.64.0.9 masquerade";
         let checks = async {
             tokio::time::sleep(Duration::from_millis(500)).await;
             assert!(!table().contains(using), "{}", table());
-            // To one only allowed what it offers.
+            // A node that offers no exit node reaches only what it offers, using one or not (#49).
             let to_the_internet: &[u8] = &[
                 0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 100, 64, 0, 7, 192, 0, 2, 9,
             ];
-            assert!(told.borrow_and_update().allows(to_the_internet));
+            assert!(!told.borrow_and_update().allows(to_the_internet));
+            assert!(table().contains("@offered_v4 drop"), "{}", table());
             for (uses, there) in [(true, true), (false, false)] {
                 let mut next = config.exit_node.clone();
                 if uses {
@@ -3658,11 +3660,7 @@ while True:
                     );
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                tokio::time::timeout(Duration::from_secs(3), told.changed())
-                    .await
-                    .expect("the forwarding path told")
-                    .unwrap();
-                assert_eq!(told.borrow_and_update().allows(to_the_internet), !uses);
+                assert!(!told.borrow_and_update().allows(to_the_internet));
             }
         };
         tokio::select! {
