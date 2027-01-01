@@ -322,8 +322,8 @@ sudo systemctl restart taillightd && sudo systemctl enable --now taillightd-ssh
   that name files, folders or sockets to trust (`TMPDIR`, `TZDIR`, `XAUTHORITY`, `DISPLAY`, `LOCALDOMAIN`,
   `RESOLV_HOST_CONF`, `DBUS_SYSTEM_BUS_ADDRESS`, `SYSTEMD_*`, and a `TZ` with a path). `su` sets `HOME`, `SHELL`, `USER`,
   `LOGNAME` and `PATH` itself. Before the login is decided, only variables that some rule could let through
-  are kept, each value up to 8 KiB, and no more than 1000 variables and 256 KiB per connection, over all its
-  sessions; the others are refused as they come.
+  are kept, each value up to 8 KiB, and no more than 1000 variables and 256 KiB per connection, over the
+  sessions open at once; the others are refused as they come.
 - It refuses rules that want sessions recorded, as it can't do that.
 - It needs util-linux's `su`, which starts the sessions through PAM, `getent` and `id`. Alpine's BusyBox `su` will
   not do: there, install `util-linux-login` and `musl-utils`.
