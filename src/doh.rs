@@ -651,15 +651,15 @@ async fn over_udp(query: &[u8], resolver: SocketAddr) -> anyhow::Result<Vec<u8>>
 
 /// Whether `answer` is the answer to `query`: the same ID, and the same question, its name in
 /// any ASCII case, as some resolvers change it (#49). A query that has more than one question, or
-/// none, matches on its ID and count only. An error without the question (`FORMERR`, `NOTIMP`,
-/// `REFUSED`, as some resolvers send them) counts too: [`Said::of`] takes it as a failure, which
+/// none, matches on its ID and count only. An error without the question (`FORMERR`, `SERVFAIL`,
+/// `NOTIMP`, `REFUSED`, as some resolvers send them) counts too: [`Said::of`] takes it as a failure, which
 /// only sends the query on to the next resolver, and is given only when none answers, where a
 /// timeout would have given an error.
 fn answers(query: &[u8], answer: &[u8]) -> bool {
     if answer.len() < HEADER || query.len() < HEADER || answer[..2] != query[..2] {
         return false;
     }
-    if answer[4..6] == [0, 0] && matches!(answer[3] & 0x0f, 1 | 4 | 5) {
+    if answer[4..6] == [0, 0] && matches!(answer[3] & 0x0f, 1 | 2 | 4 | 5) {
         return true;
     }
     if answer[4..6] != query[4..6] {
@@ -727,14 +727,20 @@ mod tests {
         let mut other_class = answer.clone();
         other_class[end - 1] ^= 0x20;
         assert!(!answers(&asked, &other_class));
-        // An error without the question, as FORMERR, NOTIMP and REFUSED may come, counts; it
-        // is taken as a failure, so it can only send us on to the next resolver.
-        for rcode in [1, 4, 5] {
+        // An error without the question, as FORMERR, SERVFAIL, NOTIMP and REFUSED may come,
+        // counts; it is taken as a failure, so it can only send us on to the next resolver.
+        for rcode in [1, 2, 4, 5] {
             let mut error = answer[..HEADER].to_vec();
             error[3] = (error[3] & 0xf0) | rcode;
             error[4..6].copy_from_slice(&[0, 0]);
             assert!(answers(&asked, &error), "{rcode}");
-            assert!(matches!(Said::of(Ok(error)), Said::Failed(_)), "{rcode}");
+            assert!(
+                matches!(Said::of(Ok(error.clone())), Said::Failed(_)),
+                "{rcode}"
+            );
+            // Only with the query's ID.
+            error[1] ^= 1;
+            assert!(!answers(&asked, &error), "{rcode}");
         }
         // Not so without an error.
         let mut empty = answer[..HEADER].to_vec();
