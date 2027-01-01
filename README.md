@@ -219,13 +219,16 @@ by the mark `0x80000`. Connections that come in on another interface, an admin's
 answered past the tunnel too, where a program of the machine's takes them (a TCP or UDP socket), for pings,
 and for ports that the machine forwards to a container or VM; others, such as IPsec's ESP or GRE ended on the
 machine, aren't answered while it uses an exit node. What the machine forwards from its own links (containers'
-and VMs' bridges) goes through the tunnel as the node; from a network card or a link on one, nothing, so that a
+bridges) goes through the tunnel as the node; from a network card or a link on one, nothing, so that a
 neighbour on the same Wi-Fi or LAN can't send through this machine as the node. Its own links are the virtual
-Ethernet ones (bridges, veth, a VM's tap) without a default route, IPv4 or IPv6, and not a bridge's ports; a
+Ethernet ones (bridges, veth) without a default route, IPv4 or IPv6, and not a bridge's ports; a
 card, or a VLAN, bond or bridge on a card, never is, with or without a default route, nor a VPN's link or
-another that isn't Ethernet (WireGuard, tun, PPP, IP tunnels), whose far side has other people's machines. A
-machine that routes a LAN or a VPN through the exit node names that link in `exit_node.forward_from`, which lists the links instead; so does one with VMs on a bridge that holds the
-uplink, whose neighbours then get through too. The log says which links it forwards from. Link-local addresses (a cloud's metadata service),
+another that isn't Ethernet (WireGuard, tun, PPP, IP tunnels), whose far side has other people's machines.
+Nor is a tap, or a bridge with a tap as a port: a VM's tap (libvirt's `vnet0`, Proxmox's `tap100i0`) looks
+the same as a layer 2 VPN's (OpenVPN's `tap`), and the log names the ones left out. A machine that routes a
+LAN or a VPN through the exit node names that link in `exit_node.forward_from`, which lists the links
+instead; so does a VM host whose VMs use the exit node, with their bridge (`virbr0`, `vmbr0`), and one with
+VMs on a bridge that holds the uplink, whose neighbours then get through too. The log says which links it forwards from. Link-local addresses (a cloud's metadata service),
 multicast and broadcast never go into it.
 
 With `when_gone: block`, nothing leaves the machine but through the exit node: while that node is gone,

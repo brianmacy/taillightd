@@ -55,8 +55,10 @@ exit_node:
   # from there is locked out until nftables works.
   # block_without_marks: false
   # While using an exit node, the links whose new connections the host forwards into the tunnel
-  # as this node: containers' and VMs' bridges. Left out, every link without a default route;
-  # never an uplink then, where a neighbour could send through this host.
+  # as this node: containers' and VMs' bridges. Left out, the virtual Ethernet links without a
+  # default route, but not taps or bridges with a tap as a port, as a VM's tap looks the same as a
+  # layer 2 VPN's: a VM host names its VMs' bridge here. Never an uplink then, where a neighbour
+  # could send through this host.
   # forward_from: [docker0, virbr0]
   # The routing table for the default routes, as Go's.
   # table: 52

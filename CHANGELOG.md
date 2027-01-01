@@ -7,7 +7,10 @@
 - A machine that uses an exit node and routes a LAN or a VPN through it must now name that link in
   `exit_node.forward_from`: without that setting, nothing from a network card, a VLAN, bond or bridge on one,
   or a link that isn't Ethernet (WireGuard, tun, PPP, IP tunnels) goes into the tunnel, with or without a
-  default route there. Containers' and VMs' own bridges need no setting. (#47)
+  default route there. Containers' bridges need no setting. Neither does a tap or a bridge with a tap as a
+  port count, as a VM's tap looks the same as a layer 2 VPN's (OpenVPN's `tap`): a VM host whose VMs use the
+  exit node names their bridge (`virbr0`, `vmbr0`) in `exit_node.forward_from`; the log names the links left
+  out. (#47)
 
 ### Fixed
 
@@ -17,7 +20,7 @@
   1000 variables and 256 KiB per connection over the sessions open at once, as a session gives its share
   back when it ends; the rest are refused. (#48)
 - Using an exit node: what the host forwards goes into the tunnel as the node only from its own links, such
-  as containers' and VMs' bridges; from a network card, nothing. A neighbour on the same
+  as containers' bridges; from a network card, nothing. A neighbour on the same
   Wi-Fi or LAN could send through the host into the tailnet and the internet as the node, all the way with
   `allow_lan`. `exit_node.forward_from` names the links instead, and the log says which it forwards from.
   taillightd now turns forwarding on only where the node offers an exit node or subnets; a machine that only

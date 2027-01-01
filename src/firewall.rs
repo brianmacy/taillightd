@@ -139,11 +139,27 @@ pub fn cgnat_gateways(
 /// through this host even without a default route there, as on a second card, or one whose default
 /// route is in another table or gone for a moment; not a VPN's link or another that isn't
 /// Ethernet (tun, WireGuard, PPP, IP tunnels), which has other people's machines on its far side;
-/// not an uplink; not a bridge's port, whose traffic comes in on the bridge; not `tun`, loopback
-/// or the exit node's drop link. A host that routes a LAN or a VPN through the exit node names its
-/// link in `exit_node.forward_from`.
+/// not a tap or a bridge with a tap as a port, as a layer 2 VPN's (OpenVPN's `tap`) can't be told
+/// from a VM's: [`taps_left_out`]; not an uplink; not a bridge's port, whose traffic comes in on
+/// the bridge; not `tun`, loopback or the exit node's drop link. A host that routes a LAN, a VPN
+/// or its VMs' taps through the exit node names their link in `exit_node.forward_from`.
 pub fn local_links(tun: &str) -> Vec<String> {
+    let (links, v4, v6) = links_and_routes();
+    local_links_in(&links, &v4, &v6, tun)
+}
+
+/// The links that [`local_links`] would take but leaves out as taps, or bridges with a tap as a
+/// port: a VM's and a layer 2 VPN's look the same.
+pub fn taps_left_out(tun: &str) -> Vec<String> {
+    let (links, v4, v6) = links_and_routes();
+    taps_left_out_in(&links, &v4, &v6, tun)
+}
+
+/// The links in `/sys/class/net`, and the main table's routes, IPv4 and IPv6.
+fn links_and_routes() -> (Vec<Link>, String, String) {
     let net = std::path::Path::new("/sys/class/net");
+    // The tun driver's links, tun and tap, have its flags.
+    let tap = |name: &std::ffi::OsStr| net.join(name).join("tun_flags").exists();
     let links: Vec<Link> = std::fs::read_dir(net)
         .map(|entries| {
             entries
@@ -153,18 +169,19 @@ pub fn local_links(tun: &str) -> Vec<String> {
                     bridge_port: net.join(&name).join("brport").exists(),
                     ethernet: std::fs::read_to_string(net.join(&name).join("type"))
                         .is_ok_and(|kind| kind.trim() == ETHERNET),
+                    tap: tap(name.as_ref()),
+                    tap_port: std::fs::read_dir(net.join(&name).join("brif")).is_ok_and(|ports| {
+                        ports
+                            .filter_map(Result::ok)
+                            .any(|port| tap(&port.file_name()))
+                    }),
                     name,
                 })
                 .collect()
         })
         .unwrap_or_default();
     let read = |path| std::fs::read_to_string(path).unwrap_or_default();
-    local_links_in(
-        &links,
-        &read("/proc/net/route"),
-        &read("/proc/net/ipv6_route"),
-        tun,
-    )
+    (links, read("/proc/net/route"), read("/proc/net/ipv6_route"))
 }
 
 /// `/sys/class/net/X/type` of an Ethernet link (`ARPHRD_ETHER`).
@@ -178,9 +195,13 @@ pub struct Link {
     pub hardware: bool,
     /// A bridge's port.
     pub bridge_port: bool,
-    /// Of type Ethernet, as bridges, veth and a VM's tap are; a tun or WireGuard link, PPP or an
-    /// IP tunnel is not.
+    /// Of type Ethernet, as bridges, veth and taps are; a tun or WireGuard link, PPP or an IP
+    /// tunnel is not.
     pub ethernet: bool,
+    /// The tun driver's, in tap mode: a VM's or a layer 2 VPN's, as OpenVPN's `tap`.
+    pub tap: bool,
+    /// A bridge with a tap among its ports.
+    pub tap_port: bool,
 }
 
 /// Whether the link `name` in `net` (`/sys/class/net`) is a device's, a card's, or stands on such
@@ -206,6 +227,32 @@ fn on_hardware(net: &std::path::Path, name: &str, depth: usize) -> bool {
 /// [`local_links`] of the `links`, and the main table's routes as `/proc/net/route` and
 /// `/proc/net/ipv6_route` list them.
 pub fn local_links_in(links: &[Link], routes_v4: &str, routes_v6: &str, tun: &str) -> Vec<String> {
+    candidates(links, routes_v4, routes_v6, tun)
+        .filter(|link| !link.tap && !link.tap_port)
+        .map(|link| link.name.clone())
+        .collect()
+}
+
+/// [`taps_left_out`] of the `links` and the routes, as [`local_links_in`] takes them.
+pub fn taps_left_out_in(
+    links: &[Link],
+    routes_v4: &str,
+    routes_v6: &str,
+    tun: &str,
+) -> Vec<String> {
+    candidates(links, routes_v4, routes_v6, tun)
+        .filter(|link| link.tap || link.tap_port)
+        .map(|link| link.name.clone())
+        .collect()
+}
+
+/// The virtual Ethernet links without a default route, taps among them, sorted by name.
+fn candidates<'a>(
+    links: &'a [Link],
+    routes_v4: &str,
+    routes_v6: &str,
+    tun: &str,
+) -> impl Iterator<Item = &'a Link> {
     let mut uplinks: Vec<&str> = routes_v4
         .lines()
         .skip(1)
@@ -224,7 +271,7 @@ pub fn local_links_in(links: &[Link], routes_v4: &str, routes_v6: &str, tun: &st
             .then(|| words[9])
             .filter(|dev| *dev != "lo")
     }));
-    let mut names: Vec<String> = links
+    let mut kept: Vec<&Link> = links
         .iter()
         .filter(|link| {
             let name = link.name.as_str();
@@ -237,10 +284,9 @@ pub fn local_links_in(links: &[Link], routes_v4: &str, routes_v6: &str, tun: &st
                 && !uplinks.contains(&name)
                 && plain_link(name)
         })
-        .map(|link| link.name.clone())
         .collect();
-    names.sort();
-    names
+    kept.sort_by(|a, b| a.name.cmp(&b.name));
+    kept.into_iter()
 }
 
 /// Whether `name` can be a link's name in the table as it is: Linux allows nearly any bytes, the
@@ -251,6 +297,27 @@ pub fn plain_link(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.@:+".contains(&b))
+}
+
+/// Says which taps, and bridges with a tap as a port, the host doesn't forward from into the
+/// tunnel, once for each change.
+fn tell_taps(taps: Vec<String>) {
+    static TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut told = TOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *told == taps {
+        return;
+    }
+    if !taps.is_empty() {
+        tracing::info!(
+            links = ?taps,
+            "using an exit node: nothing the host forwards from these goes into the tunnel, as \
+             a tap, or a bridge with one as a port, may be a layer 2 VPN's as well as a VM's: a \
+             VM host whose VMs use the exit node names their bridge in exit_node.forward_from"
+        );
+    }
+    *told = taps;
 }
 
 /// Says which links the host forwards from into the tunnel, once for each change.
@@ -532,7 +599,12 @@ impl Rules {
     pub fn links_now(&self) -> Vec<String> {
         match &self.forward_from {
             Some(links) => links.clone(),
-            None => local_links(&self.tun),
+            None => {
+                if self.using {
+                    tell_taps(taps_left_out(&self.tun));
+                }
+                local_links(&self.tun)
+            }
         }
     }
 
@@ -1127,6 +1199,8 @@ mod tests {
             hardware: false,
             bridge_port: false,
             ethernet: true,
+            tap: false,
+            tap_port: false,
         };
         let links = [
             link("lo"),
@@ -1156,6 +1230,20 @@ mod tests {
                 ..link("veth1a2b3c")
             },
             link("virbr0"),
+            // A tap, as OpenVPN's and a VM's are alike, and a bridge with one as a port.
+            Link {
+                tap: true,
+                ..link("tap0")
+            },
+            Link {
+                tap_port: true,
+                ..link("br-vpn")
+            },
+            Link {
+                bridge_port: true,
+                tap: true,
+                ..link("vnet0")
+            },
             link("taillight0"),
             link("taillight-drop"),
             link("bad\"name"),
@@ -1176,6 +1264,11 @@ mod tests {
         assert_eq!(
             local_links_in(&links, "", "", "taillight0"),
             ["docker0", "virbr0"]
+        );
+        // Taps and their bridges are left out, and said to be.
+        assert_eq!(
+            taps_left_out_in(&links, v4, v6, "taillight0"),
+            ["br-vpn", "tap0"]
         );
     }
 
@@ -2132,6 +2225,28 @@ mod tests {
         for link in ["tlvpn0", "tlwireguard0", "tlipip0"] {
             sh(&format!("ip link del {link}"));
         }
+        // A layer 2 VPN's tap, as OpenVPN's, can't be told from a VM's: neither counts, alone or
+        // as the only port of a bridge, and both are named as left out.
+        must("ip tuntap add dev tltap0 mode tap");
+        must("ip link set tltap0 up");
+        assert_eq!(local_links("tltun"), ["tlbr0"]);
+        assert_eq!(taps_left_out("tltun"), ["tltap0"]);
+        must("ip link add tlbr2 type bridge");
+        must("ip link set tlbr2 up");
+        assert_eq!(local_links("tltun"), ["tlbr0", "tlbr2"]);
+        must("ip link set tltap0 master tlbr2");
+        assert_eq!(local_links("tltun"), ["tlbr0"]);
+        assert_eq!(taps_left_out("tltun"), ["tlbr2"]);
+        // Named in forward_from, it is forwarded from as any link.
+        let named = Rules {
+            tun: "tltun".into(),
+            forward_from: Some(vec!["tlbr2".into()]),
+            ..rules()
+        };
+        assert_eq!(named.links_now(), ["tlbr2"]);
+        must("ip link del tlbr2");
+        must("ip link del tltap0");
+        assert_eq!(taps_left_out("tltun"), Vec::<String>::new());
 
         let using = Rules {
             tun: "tltun".into(),

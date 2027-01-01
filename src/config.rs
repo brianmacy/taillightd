@@ -76,7 +76,8 @@ pub struct ExitNode {
     /// an admin's SSH among them (#43). Off: it goes out directly then.
     pub block_without_marks: bool,
     /// While using an exit node, the links whose new connections the host forwards into the
-    /// tunnel: containers' and VMs' bridges. Left out, those that carry no default route; never
+    /// tunnel: containers' and VMs' bridges. Left out, the virtual Ethernet links that carry no
+    /// default route, not taps or bridges with a tap as a port (a VM's or a layer 2 VPN's); never
     /// an uplink then, where a neighbour could send through this host as the node (#47).
     pub forward_from: Option<Vec<String>>,
     /// The routing table for the default routes, Go's 52.
