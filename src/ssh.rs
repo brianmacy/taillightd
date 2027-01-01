@@ -216,6 +216,27 @@ struct Counts {
     checks: Arc<Semaphore>,
 }
 
+impl Counts {
+    /// A place of `device`'s; for a source `from` that the daemon can't place, one of its own,
+    /// but all of IPv4's loopback range counts as one source: a local user could connect from
+    /// as many of its addresses as it likes, and take every place (#49).
+    fn device_place(
+        &self,
+        device: Option<IpAddr>,
+        from: IpAddr,
+    ) -> Option<crate::peers::PeerPlace> {
+        let unplaced = match from {
+            IpAddr::V4(v4) if v4.is_loopback() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) if v4.is_loopback() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                _ => from,
+            },
+            other => other,
+        };
+        self.devices.enter(device.unwrap_or(unplaced), PER_PEER)
+    }
+}
+
 impl Default for Counts {
     fn default() -> Self {
         Self {
@@ -251,18 +272,11 @@ async fn accept(
         };
         let (settings, server, counts) = (settings.clone(), server.clone(), counts.clone());
         tokio::spawn(async move {
-            // A device's addresses are counted together too; one the daemon can't place, by its
-            // address alone.
+            // A device's addresses are counted together too.
             let device = control::device(&settings.socket, peer.ip()).await;
-            let device_place = match device {
-                Some(device) => match counts.devices.enter(device, PER_PEER) {
-                    Some(place) => Some(place),
-                    None => {
-                        tracing::debug!(%peer, "too many SSH connections from one device");
-                        return;
-                    }
-                },
-                None => None,
+            let Some(device_place) = counts.device_place(device, peer.ip()) else {
+                tracing::debug!(%peer, ?device, "too many SSH connections from one device");
+                return;
             };
             let who = device.unwrap_or(peer.ip());
             if let Err(e) = connection(conn, peer, settings, server, &counts, who).await {
@@ -1334,6 +1348,31 @@ fn quoted(word: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Loopback sources that the daemon can't place share one source's places, whatever their
+    /// addresses; a device and other sources keep their own (#49).
+    #[test]
+    fn unplaced_loopback_sources_share_one_source_s_places() {
+        let counts = super::Counts::default();
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let unplaced: Vec<_> = (0..super::PER_PEER)
+            .map(|i| {
+                counts
+                    .device_place(None, ip(&format!("127.0.0.{}", i + 2)))
+                    .expect("a place")
+            })
+            .collect();
+        assert!(counts.device_place(None, ip("127.9.9.9")).is_none());
+        assert!(counts.device_place(None, ip("::ffff:127.0.0.5")).is_none());
+        assert!(counts.device_place(None, ip("::1")).is_some());
+        assert!(
+            counts
+                .device_place(Some(ip("100.64.0.3")), ip("127.0.0.3"))
+                .is_some()
+        );
+        drop(unplaced);
+        assert!(counts.device_place(None, ip("127.0.0.2")).is_some());
+    }
+
     #[test]
     fn variables_are_kept_within_bounds_before_the_login() {
         let accept = vec!["LC_*".to_string()];

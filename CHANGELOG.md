@@ -31,6 +31,8 @@
   marks, and names what it likely lacks (`nft_socket`) when it doesn't. (#49)
 - SSH also refuses the client's `TZ` with a path, `TZDIR`, `LOCALDOMAIN`, `RESOLV_HOST_CONF`, `TMPDIR`,
   `DBUS_SYSTEM_BUS_ADDRESS`, `SYSTEMD_*`, `DISPLAY` and `XAUTHORITY`, whatever the rule's `acceptEnv`. (#49)
+- SSH: sources in IPv4's loopback range that the daemon can't place share one device's 8 places, so that a
+  local user connecting from many of its addresses can't take all 64. (#49)
 
 ## 0.3.4 (2026-12-31)
 
